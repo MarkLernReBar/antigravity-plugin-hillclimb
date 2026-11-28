@@ -1882,6 +1882,44 @@ interface FrameDraft {
 
 type ViewportPreset = "auto" | "mobile" | "laptop" | "desktop";
 
+function parseFrameNotes(raw: string): {
+  action: string | null;
+  score: string | null;
+  axes: Array<{ name: string; val: string }>;
+  settle: string | null;
+  plain: string | null;
+} {
+  const parts = raw.split(" · ").map((p) => p.trim()).filter(Boolean);
+  let action: string | null = null;
+  let score: string | null = null;
+  let settle: string | null = null;
+  const axes: Array<{ name: string; val: string }> = [];
+  const rest: string[] = [];
+  for (const part of parts) {
+    if (/^Action:\s*/i.test(part)) {
+      action = part.replace(/^Action:\s*/i, "").trim();
+    } else if (/^score=/i.test(part)) {
+      score = part.replace(/^score=/i, "").trim();
+    } else if (/^axes=/i.test(part)) {
+      const pairs = part.replace(/^axes=/i, "").split(",");
+      for (const pair of pairs) {
+        const [k, v] = pair.split(":");
+        if (k && v) {
+          const label = k.charAt(0).toUpperCase() + k.slice(1);
+          axes.push({ name: label, val: v });
+        }
+      }
+    } else if (/^\d+ms settle$/i.test(part)) {
+      settle = part;
+    } else if (/^(?:completed|steps|backtracks|dead_ends)=/i.test(part)) {
+      if (/^(?:backtracks|dead_ends)=[1-9]/i.test(part)) rest.push(part.replace("=", ": "));
+    } else {
+      rest.push(part);
+    }
+  }
+  return { action, score, axes, settle, plain: rest.length > 0 ? rest.join(" · ") : null };
+}
+
 function FrameCard({
   frame,
   index,
@@ -1917,7 +1955,12 @@ function FrameCard({
   const [forAgents, setForAgents] = useState(true);
   const [selector, setSelector] = useState("");
   const [openPin, setOpenPin] = useState<string | null>(null);
+  const [compareVer, setCompareVer] = useState<number | null>(null);
   const textId = useId();
+  const historyList = frame.history ?? [];
+  const latestPrev = historyList.length > 0 ? historyList[historyList.length - 1]! : null;
+  const comparedRev = compareVer !== null ? historyList.find((r) => r.version === compareVer) ?? latestPrev : null;
+  const parsedNotes = frame.notes ? parseFrameNotes(frame.notes) : null;
   const criterion = criterionFor(data, frame.key, frame.criterionId);
   const group = pinsByCriterion(
     { name: flowName, frames: [frame] },
@@ -1951,35 +1994,46 @@ function FrameCard({
         <code className="pf-criterion-id" style={{ borderColor: `hsl(${hue} 65% 45%)` }}>
           {frame.criterionId}
         </code>
-        {frame.history && frame.history.length > 0 ? (
-          <select
-            aria-label={`Restore previous version of ${frame.title}`}
-            className="pf-select"
-            style={{ width: "auto", minHeight: 24, fontSize: 11.5, padding: "1px 6px" }}
-            value=""
-            disabled={busy !== null}
-            onChange={(e) => {
-              const ver = Number(e.target.value);
-              if (!Number.isInteger(ver) || ver < 1) return;
-              void run(
-                `restore:${flowName}:${index}:${ver}`,
-                async () => {
-                  await act({ op: "restore_frame_version", flowName, frameIndex: index, version: ver });
-                },
-                `Restored frame ${index + 1} from v${ver}.`,
-              );
-            }}
-          >
-            <option value="">History ({frame.history.length})…</option>
-            {frame.history
-              .slice()
-              .reverse()
-              .map((rev) => (
-                <option key={rev.version} value={rev.version}>
-                  Restore v{rev.version} ({rev.title})
-                </option>
-              ))}
-          </select>
+        {historyList.length > 0 && latestPrev ? (
+          <>
+            <button
+              type="button"
+              className={`pf-btn${comparedRev ? " pf-btn-primary" : ""}`}
+              style={{ minHeight: 24, fontSize: 11.5, padding: "2px 9px" }}
+              aria-pressed={Boolean(comparedRev)}
+              onClick={() => setCompareVer((cur) => (cur !== null ? null : latestPrev.version))}
+            >
+              {comparedRev ? `Hide compare (v${comparedRev.version} vs v${frame.version ?? 1})` : `Compare v${latestPrev.version} ↔ v${frame.version ?? 1}`}
+            </button>
+            <select
+              aria-label={`Restore previous version of ${frame.title}`}
+              className="pf-select"
+              style={{ width: "auto", minHeight: 24, fontSize: 11.5, padding: "1px 6px" }}
+              value=""
+              disabled={busy !== null}
+              onChange={(e) => {
+                const ver = Number(e.target.value);
+                if (!Number.isInteger(ver) || ver < 1) return;
+                void run(
+                  `restore:${flowName}:${index}:${ver}`,
+                  async () => {
+                    await act({ op: "restore_frame_version", flowName, frameIndex: index, version: ver });
+                  },
+                  `Restored frame ${index + 1} from v${ver}.`,
+                );
+              }}
+            >
+              <option value="">History ({historyList.length})…</option>
+              {historyList
+                .slice()
+                .reverse()
+                .map((rev) => (
+                  <option key={rev.version} value={rev.version}>
+                    Restore v{rev.version} ({rev.title})
+                  </option>
+                ))}
+            </select>
+          </>
         ) : null}
       </header>
       {criterion !== null && (
@@ -1987,7 +2041,19 @@ function FrameCard({
           Given {criterion.given}, when {criterion.when}, then {criterion.then}.
         </p>
       )}
-      {frame.notes ? <p className="pf-muted pf-small">Notes: {frame.notes}</p> : null}
+      {parsedNotes ? (
+        <div className="pf-telemetry-strip">
+          {parsedNotes.score ? <span className="pf-badge pf-tone-ready">UX {parsedNotes.score}</span> : null}
+          {parsedNotes.axes.map((ax) => (
+            <span key={ax.name} className="pf-pill">
+              {ax.name} {ax.val}
+            </span>
+          ))}
+          {parsedNotes.action ? <span className="pf-muted pf-small">Step action: {parsedNotes.action}</span> : null}
+          {parsedNotes.settle ? <span className="pf-muted pf-small">{parsedNotes.settle}</span> : null}
+          {parsedNotes.plain ? <span className="pf-muted pf-small">{parsedNotes.plain}</span> : null}
+        </div>
+      ) : null}
       {frame.componentRefs && frame.componentRefs.length > 0 ? (
         <div className="pf-actions" aria-label="Pulled UI components">
           <span className="pf-muted pf-small">Components:</span>
@@ -2034,28 +2100,6 @@ function FrameCard({
         </div>
       ) : null}
 
-      <FrameAnnotator
-        title={`${frame.title} (${frame.key} / ${frame.criterionId})`}
-        kind={frame.kind}
-        html={frame.html}
-        imagePath={frame.imagePath}
-        pins={frame.pins}
-        draftPins={
-          pendingDraw
-            ? [{ kind: pendingDraw.kind, x: pendingDraw.x, y: pendingDraw.y, geometry: pendingDraw.geometry, text: "New annotation" }]
-            : []
-        }
-        drawTool={drawTool}
-        accentHue={hue}
-        canvasStyle={canvasStyle}
-        onSelectPin={(pinIndex) => {
-          const id = `${index}:${pinIndex}`;
-          setOpenPin((current) => (current === id ? null : id));
-        }}
-        onDrawComplete={(drawn) => setPendingDraw(drawn)}
-        resolveImage={onResolveImage}
-      />
-
       <div className="pf-frame-tools">
         <div className="cl-seg" role="group" aria-label="Annotation drawing tools">
           <button
@@ -2087,11 +2131,103 @@ function FrameCard({
         <span className="pf-muted pf-small">
           {drawTool
             ? drawTool === "point" || drawTool === "step"
-              ? "Click on the screen to place."
-              : "Click and drag on the screen to draw."
+              ? `Click on v${frame.version ?? 1} to place.`
+              : `Click and drag on v${frame.version ?? 1} to draw.`
             : `${openPinsCount} open (${frame.pins.length} total)${agentPinsCount > 0 ? ` · ${agentPinsCount} for agents` : ""}`}
         </span>
       </div>
+
+      {comparedRev ? (
+        <div className="pf-compare-grid" aria-label={`Side-by-side comparison v${comparedRev.version} vs v${frame.version ?? 1}`}>
+          <div className="pf-compare-pane">
+            <div className="pf-compare-head">
+              <span className="pf-badge pf-tone-warn">Before · v{comparedRev.version}</span>
+              <span className="pf-muted pf-small">{comparedRev.title} (read-only)</span>
+              {historyList.length > 1 ? (
+                <select
+                  aria-label="Choose previous version to compare"
+                  className="pf-select"
+                  style={{ width: "auto", minHeight: 22, fontSize: 11, padding: "1px 6px", marginLeft: "auto" }}
+                  value={comparedRev.version}
+                  onChange={(e) => setCompareVer(Number(e.target.value))}
+                >
+                  {historyList
+                    .slice()
+                    .reverse()
+                    .map((rev) => (
+                      <option key={rev.version} value={rev.version}>
+                        v{rev.version} — {rev.title}
+                      </option>
+                    ))}
+                </select>
+              ) : null}
+            </div>
+            <FrameAnnotator
+              title={`Before v${comparedRev.version}: ${comparedRev.title}`}
+              kind={comparedRev.kind}
+              html={comparedRev.html}
+              imagePath={comparedRev.imagePath}
+              pins={[]}
+              drawTool={null}
+              accentHue={hue}
+              compact
+              frameNumber={index + 1}
+              resolveImage={onResolveImage}
+            />
+          </div>
+          <div className="pf-compare-pane is-current">
+            <div className="pf-compare-head">
+              <span className="pf-badge pf-tone-ready">After · v{frame.version ?? 1} (current)</span>
+              <span className="pf-muted pf-small">Annotations apply here</span>
+            </div>
+            <FrameAnnotator
+              title={`${frame.title} (${frame.key} / ${frame.criterionId})`}
+              kind={frame.kind}
+              html={frame.html}
+              imagePath={frame.imagePath}
+              pins={frame.pins}
+              draftPins={
+                pendingDraw
+                  ? [{ kind: pendingDraw.kind, x: pendingDraw.x, y: pendingDraw.y, geometry: pendingDraw.geometry, text: "New annotation" }]
+                  : []
+              }
+              drawTool={drawTool}
+              accentHue={hue}
+              compact
+              frameNumber={index + 1}
+              onSelectPin={(pinIndex) => {
+                const id = `${index}:${pinIndex}`;
+                setOpenPin((current) => (current === id ? null : id));
+              }}
+              onDrawComplete={(drawn) => setPendingDraw(drawn)}
+              resolveImage={onResolveImage}
+            />
+          </div>
+        </div>
+      ) : (
+        <FrameAnnotator
+          title={`${frame.title} (${frame.key} / ${frame.criterionId})`}
+          kind={frame.kind}
+          html={frame.html}
+          imagePath={frame.imagePath}
+          pins={frame.pins}
+          draftPins={
+            pendingDraw
+              ? [{ kind: pendingDraw.kind, x: pendingDraw.x, y: pendingDraw.y, geometry: pendingDraw.geometry, text: "New annotation" }]
+              : []
+          }
+          drawTool={drawTool}
+          accentHue={hue}
+          canvasStyle={canvasStyle}
+          frameNumber={index + 1}
+          onSelectPin={(pinIndex) => {
+            const id = `${index}:${pinIndex}`;
+            setOpenPin((current) => (current === id ? null : id));
+          }}
+          onDrawComplete={(drawn) => setPendingDraw(drawn)}
+          resolveImage={onResolveImage}
+        />
+      )}
 
       {pendingDraw !== null && (
         <form
@@ -2753,10 +2889,11 @@ function Flows({
                       <button
                         key={`${flow.name}:dot:${idx}`}
                         type="button"
-                        className={`pf-chip${idx === playerStep ? " is-active" : ""}`}
+                        title={`${idx + 1}. ${fr.title}`}
+                        className={`pf-chip pf-player-chip${idx === playerStep ? " is-active" : ""}`}
                         onClick={() => setPlayerStep(idx)}
                       >
-                        {idx + 1}. {fr.title.slice(0, 14)}
+                        {idx + 1}. {fr.title}
                       </button>
                     ))}
                   </div>

@@ -53444,13 +53444,18 @@ ${drift.hint}` : "";
           if (sourceFrames.length === 0) {
             throw new Error("sync_filmstrip requires `frames` or a `tracePath` containing a non-empty `frames` array.");
           }
+          const judgeAxes = judge?.axes && typeof judge.axes === "object" && !Array.isArray(judge.axes) ? judge.axes : null;
+          const axesSummary = judgeAxes ? ["clarity", "continuity", "trust", "craft", "story_alignment"].map((k2) => {
+            const v2 = judgeAxes[k2];
+            return typeof v2 === "number" && Number.isFinite(v2) ? `${k2 === "story_alignment" ? "story" : k2}:${v2}` : null;
+          }).filter(Boolean).join(",") : "";
           const traceSummary = trace ? [
+            scoreVal !== null ? `score=${scoreVal}/10` : null,
+            axesSummary ? `axes=${axesSummary}` : null,
             trace.completed !== void 0 ? `completed=${String(trace.completed)}` : null,
-            typeof trace.steps === "number" ? `steps=${trace.steps}` : null,
             typeof trace.backtracks === "number" && trace.backtracks > 0 ? `backtracks=${trace.backtracks}` : null,
-            typeof trace.dead_ends === "number" && trace.dead_ends > 0 ? `dead_ends=${trace.dead_ends}` : null,
-            scoreVal !== null ? `score=${scoreVal}/10` : null
-          ].filter(Boolean).join(" \xB7 ") : scoreVal !== null ? `score=${scoreVal}/10` : "";
+            typeof trace.dead_ends === "number" && trace.dead_ends > 0 ? `dead_ends=${trace.dead_ends}` : null
+          ].filter(Boolean).join(" \xB7 ") : [scoreVal !== null ? `score=${scoreVal}/10` : null, axesSummary ? `axes=${axesSummary}` : null].filter(Boolean).join(" \xB7 ");
           const normalizedFrames = sourceFrames.map((raw, idx) => {
             const imgPath = String(raw.imagePath ?? raw.image ?? "").trim();
             const hydratedImg = imgPath ? readWorkspaceImageDataUri(dir, imgPath) ?? imgPath : null;
