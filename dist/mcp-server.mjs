@@ -51451,7 +51451,7 @@ function createHillClimbServer(repo, runtime) {
     return projects[0]?.id ?? repo.resolveProjectId();
   };
   const server = new McpServer(
-    { name: "hillclimb", version: "0.11.1" },
+    { name: "hillclimb", version: "0.11.2" },
     {
       capabilities: {
         tools: {},
@@ -53454,7 +53454,8 @@ ${drift.hint}` : "";
             axesSummary ? `axes=${axesSummary}` : null,
             trace.completed !== void 0 ? `completed=${String(trace.completed)}` : null,
             typeof trace.backtracks === "number" && trace.backtracks > 0 ? `backtracks=${trace.backtracks}` : null,
-            typeof trace.dead_ends === "number" && trace.dead_ends > 0 ? `dead_ends=${trace.dead_ends}` : null
+            typeof trace.dead_ends === "number" && trace.dead_ends > 0 ? `dead_ends=${trace.dead_ends}` : null,
+            typeof trace.repro_video === "string" && trace.repro_video.trim() ? `video=${trace.repro_video.trim()}` : null
           ].filter(Boolean).join(" \xB7 ") : [scoreVal !== null ? `score=${scoreVal}/10` : null, axesSummary ? `axes=${axesSummary}` : null].filter(Boolean).join(" \xB7 ");
           const normalizedFrames = sourceFrames.map((raw, idx) => {
             const imgPath = String(raw.imagePath ?? raw.image ?? "").trim();
@@ -53489,12 +53490,13 @@ ${drift.hint}` : "";
               const itext = String(iss.text ?? "").trim();
               if (!itext || !Number.isFinite(ix) || !Number.isFinite(iy)) continue;
               const sev = String(iss.severity ?? "medium").toUpperCase();
+              const cat = typeof iss.category === "string" && iss.category.trim() ? `\xB7${iss.category.trim().toLowerCase()}` : "";
               autoPins.push({
                 x: Math.max(0, Math.min(1, ix)),
                 y: Math.max(0, Math.min(1, iy)),
                 kind: "point",
                 forAgents: true,
-                text: `[judge:${sev}] ${itext}`
+                text: `[judge:${sev}${cat}] ${itext}`
               });
             }
             const vp = raw.viewport ?? trace?.viewport;

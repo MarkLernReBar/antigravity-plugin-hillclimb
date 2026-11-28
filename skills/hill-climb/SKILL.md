@@ -303,7 +303,8 @@ Blockers: <exact blocker, or "none">
 | `references/tracks.md` | Parallel rewrite tracks (`create_track`, `promote_track`) |
 | `references/roadmaps.md` | Dated releases and scenarios (`create_release`, Roadmap UI) |
 | `references/flows.md` | Criterion-linked HTML frames and coordinate pins (`create_flow`, `pin`) |
-| `references/benchmark-kits.md` | 5 bundled benchmark kits, `preflight.py`, custom `--data` layout |
+| `references/flow-ux.md` | 3-phase visual user-story climb (`issue-taxonomy.md`, `capture.py` auth/`@N` overlays/`.webm` repro, `judge.py --mode filmstrip`, `sync_filmstrip`) |
+| `references/benchmark-kits.md` | 6 bundled benchmark kits, `preflight.py`, custom `--data` layout |
 | `references/studies.md` | Equal-budget study preview & report workflow |
 | `references/PROVENANCE.md` | Upstream attribution (`Desiderata-Labs/hillclimb-skills`, MIT in `references/LICENSE-mit`) |
 | `assets/ci/README.md` | CI test tag grammar, `--contract-frozen-at`, GitHub Actions workflow |

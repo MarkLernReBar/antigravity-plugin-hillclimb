@@ -34,7 +34,7 @@
     "holdout": "holdout.json",
     "sample": true,
     "label": "SAMPLE FIXTURE — replace with real user-story flow traces, screenshots, and blind holdout personas",
-    "resultFormat": "JSONL rows: {\"flow\": \"...\", \"completed\": true, \"outcome\": \"...\", \"steps\": 4, \"backtracks\": 0, \"dead_ends\": 0, \"dead_air_s\": 0.5, \"max_settle_ms\": 600, \"console_errors\": 0, \"network_errors\": 0, \"overflow_px\": 0, \"overlap_count\": 0, \"a11y_critical\": 0, \"frames\": [{\"step\": 1, \"title\": \"...\", \"image\": \"frames/step_01.png\", \"action\": \"...\", \"click\": {\"x\": 0.5, \"y\": 0.6}}], \"visual_score\": 8.5}"
+    "resultFormat": "JSONL rows: {\"flow\": \"...\", \"completed\": true, \"outcome\": \"...\", \"steps\": 4, \"backtracks\": 0, \"dead_ends\": 0, \"dead_air_s\": 0.5, \"max_settle_ms\": 600, \"console_errors\": 0, \"network_errors\": 0, \"overflow_px\": 0, \"overlap_count\": 0, \"a11y_critical\": 0, \"repro_video\": \"frames/repro.webm\", \"frames\": [{\"step\": 1, \"title\": \"...\", \"image\": \"frames/step_01.png\", \"action\": \"...\", \"click\": {\"x\": 0.5, \"y\": 0.6}, \"refs\": [{\"ref\": \"@1\", \"role\": \"button\", \"name\": \"Save\", \"x\": 0.8, \"y\": 0.9}]}], \"visual_score\": 8.5}"
   },
   "baseline": {
     "fixture": "fixtures/sample-good.jsonl",
@@ -107,5 +107,5 @@
     "maxSpread": 0,
     "why": "The adapter is deterministic; for live visual judging use judge.py --mode filmstrip --rounds 2+ and set --min-gain above judge variance."
   },
-  "notes": "Combine naive-user blind walkthroughs (zero codebase hints) with judge.py --mode filmstrip and hillclimb_design(mode='sync_filmstrip') so every kept step updates the visual Before/After storyboard in Hill Climb Flows."
+  "notes": "Follow the 3-phase flow-ux loop: (0) blind zero-source-code discovery using issue-taxonomy.md (plus capture.py auth for authenticated apps), (1) locked Playwright climb using capture.py (optional @N element overlays + failure .webm video) + judge.py --mode filmstrip + hillclimb_design(mode='sync_filmstrip'), and (2) post-climb blind exploratory QA after BAR REACHED."
 }

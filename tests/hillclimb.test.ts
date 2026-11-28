@@ -3521,4 +3521,184 @@ print(json.dumps({
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("v0.11.2 flow-ux exploratory taxonomy, capture.py helper (auth/video/@N overlays), categorized judge pins, and sync_filmstrip video notes", async () => {
+    const repoDir = tempDir("hc-v0112-");
+    const dataDir = tempDir("hc-v0112-data-");
+    const binDir = tempDir("hc-v0112-bin-");
+    try {
+      initGitRepo(repoDir);
+      installEngine(repoDir);
+
+      // 1. Verify issue-taxonomy.md and capture.py are installed automatically by installEngine
+      const taxonomyPath = join(repoDir, ".hill-climb", "kits", "flow-ux", "issue-taxonomy.md");
+      const capturePath = join(repoDir, ".hill-climb", "kits", "flow-ux", "capture.py");
+      assert.ok(existsSync(taxonomyPath), "installEngine must bundle flow-ux/issue-taxonomy.md");
+      assert.ok(existsSync(capturePath), "installEngine must bundle flow-ux/capture.py");
+      const taxText = readFileSync(taxonomyPath, "utf8");
+      assert.ok(taxText.includes("8-Point Exploration Checklist") && taxText.includes("State lost on refresh"));
+
+      // 2. Verify capture.py CLI help and FlowSession trace + context_options + video retention/cleanup (zero __pycache__)
+      const helpOut = execFileSync("python3", [capturePath, "--help"], { cwd: repoDir, encoding: "utf8" });
+      assert.ok(helpOut.includes("auth"), "capture.py CLI must expose auth subcommand");
+
+      const pyProbe = execFileSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          `
+import importlib.util, json, pathlib
+spec = importlib.util.spec_from_file_location("capture", ${JSON.stringify(capturePath)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+repo = pathlib.Path(${JSON.stringify(repoDir)})
+auth_file = repo / ".hill-climb" / "auth-state.json"
+auth_file.write_text(json.dumps({"cookies": [], "origins": []}))
+
+out_dir = repo / "flow-frames"
+sess = mod.FlowSession(
+    "checkout-flow", "Finish checkout", "first-time buyer", 2, "order_confirmed",
+    {"width": 1280, "height": 800}, out_dir, workspace_root=repo, record_video=True, video_on_failure=True
+)
+opts = sess.context_options(storage_state=auth_file)
+assert opts["storage_state"] == str(auth_file)
+assert "record_video_dir" in opts
+
+class FakePage:
+    def screenshot(self, path):
+        pathlib.Path(path).write_bytes(
+            bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8cf00000201010085d221320000000049454e44ae426082")
+        )
+    def evaluate(self, js):
+        if "__hc_flow_ux_overlay" in js and "refs" in js:
+            return [{"ref": "@1", "role": "button", "name": "Pay now", "x": 0.5, "y": 0.8}]
+        return {"overflow_px": 0, "overlap_count": 0, "a11y_critical": 0}
+
+p = FakePage()
+fr = sess.snap(p, p, "Checkout", "Click @1 Pay now", click={"x": 0.5, "y": 0.8}, settle_ms=210, annotate=True)
+assert fr["refs"][0]["ref"] == "@1"
+sess.completed = False
+sess.dead_ends = 1
+
+# Simulate failure video retention via finalize_video
+vid_tmp = out_dir / "_video_tmp" / "raw.webm"
+vid_tmp.parent.mkdir(parents=True, exist_ok=True)
+vid_tmp.write_bytes(b"WEBM_MOCK")
+class FakeVideo:
+    def path(self): return str(vid_tmp)
+class FakeCtx:
+    def close(self): pass
+p.video = FakeVideo()
+rel_vid = sess.finalize_video(p, FakeCtx())
+assert rel_vid == "flow-frames/repro.webm", f"unexpected video path: {rel_vid}"
+assert (out_dir / "repro.webm").exists()
+trace_file = sess.save_trace()
+print(trace_file)
+`,
+        ],
+        { cwd: repoDir, encoding: "utf8" },
+      ).trim();
+      assert.ok(existsSync(pyProbe));
+      assert.equal(existsSync(join(repoDir, ".hill-climb", "kits", "flow-ux", "__pycache__")), false);
+
+      // 3. Verify judge.py --mode filmstrip preserves category + refs + repro_video
+      const fakeJudge = join(binDir, "claude");
+      writeFileSync(
+        fakeJudge,
+        `#!/usr/bin/env python3
+import json, sys
+prompt = sys.stdin.read()
+assert "@1" in prompt, "trace refs must reach filmstrip judge prompt"
+assert "repro.webm" in prompt, "repro_video must reach filmstrip judge prompt"
+print(json.dumps({
+  "score": 6.4,
+  "axes": {"clarity": 7.0, "continuity": 6.0, "trust": 6.5, "craft": 7.0, "story_alignment": 5.5},
+  "worst": "Pay button @1 failed to submit on first click.",
+  "fix": "Ensure @1 submits cleanly and displays confirmation.",
+  "frame_issues": [{"frame": 1, "x": 0.5, "y": 0.8, "severity": "high", "category": "functional", "text": "Control @1 dead-clicks"}]
+}))
+`,
+        { encoding: "utf8", mode: 0o755 },
+      );
+      const judgeOut = join(repoDir, "flow-frames", "judge.json");
+      execFileSync(
+        "python3",
+        [
+          join(repoDir, ".hill-climb", "engine", "judge.py"),
+          "--mode", "filmstrip",
+          "--panel", "claude",
+          "--rounds", "1",
+          "--rubric", join(repoDir, ".hill-climb", "kits", "flow-ux", "rubric.md"),
+          "--candidate", join(repoDir, "flow-frames", "step_01.png"),
+          "--trace", join(repoDir, "flow-frames", "trace.json"),
+          "--out-json", judgeOut,
+        ],
+        { cwd: repoDir, encoding: "utf8", env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` } },
+      );
+      const parsedJudge = JSON.parse(readFileSync(judgeOut, "utf8")) as { frame_issues: Array<{ category?: string; severity: string }> };
+      assert.equal(parsedJudge.frame_issues[0]?.category, "functional");
+
+      // 4. Verify hillclimb_design(mode="sync_filmstrip") emits categorized judge pin + repro video telemetry
+      const db = openDatabase(dataDir);
+      const repo = createRepository(db);
+      repo.registerProject({ id: "v0112-proj", name: "UX v0.11.2", directory: repoDir });
+      repo.act("v0112-proj", { op: "create_goal", key: "G-1", parentGoalKey: null, title: "Smooth checkout", brief: "Zero dead clicks", rank: 1 });
+      repo.act("v0112-proj", {
+        op: "create_outcome",
+        key: "UX-PAY",
+        goalKey: "G-1",
+        contract: {
+          title: "Pay CTA works cleanly",
+          story: "Buyer finishes payment cleanly.",
+          criteria: [{ id: "c1", given: "cart", when: "click Pay", then: "confirmed" }],
+          dependsOn: [],
+          rank: 1,
+          recheckDays: null,
+        },
+      });
+      repo.close();
+
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [join(PLUGIN_ROOT, "dist", "mcp-server.mjs"), "--data-dir", dataDir],
+        env: { ...process.env, HILLCLIMB_DISABLE_CONVERSATION_SERVICE: "1" },
+      });
+      const client = new Client({ name: "v0112-test-client", version: "1.0.0" });
+      await client.connect(transport);
+      try {
+        const synced = await client.callTool({
+          name: "hillclimb_design",
+          arguments: {
+            mode: "sync_filmstrip",
+            projectId: "v0112-proj",
+            flowName: "Checkout Pay",
+            outcomeKey: "UX-PAY",
+            criterionId: "c1",
+            climbName: "checkout-ux",
+            step: 1,
+            tracePath: "flow-frames/trace.json",
+            judgeJsonPath: "flow-frames/judge.json",
+          },
+        });
+        assert.ok(!synced.isError, `sync_filmstrip failed: ${JSON.stringify(synced)}`);
+        const sc = synced.structuredContent as {
+          inlineDecision?: { flow: { frames: Array<{ notes?: string; pins: Array<{ text: string }> }> } };
+        };
+        const f0 = sc.inlineDecision?.flow.frames[0];
+        assert.ok(f0?.notes?.includes("video=flow-frames/repro.webm"), `Expected video note, got: ${f0?.notes}`);
+        assert.ok(
+          f0?.pins.some((p) => p.text.startsWith("[judge:HIGH·functional]")),
+          `Expected categorized judge pin, got: ${JSON.stringify(f0?.pins)}`,
+        );
+      } finally {
+        await client.close();
+      }
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
 });

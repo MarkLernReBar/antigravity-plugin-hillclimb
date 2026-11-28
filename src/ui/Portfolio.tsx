@@ -1903,12 +1903,14 @@ function parseFrameNotes(raw: string): {
   score: string | null;
   axes: Array<{ name: string; val: string }>;
   settle: string | null;
+  video: string | null;
   plain: string | null;
 } {
   const parts = raw.split(" · ").map((p) => p.trim()).filter(Boolean);
   let action: string | null = null;
   let score: string | null = null;
   let settle: string | null = null;
+  let video: string | null = null;
   const axes: Array<{ name: string; val: string }> = [];
   const rest: string[] = [];
   for (const part of parts) {
@@ -1916,6 +1918,8 @@ function parseFrameNotes(raw: string): {
       action = part.replace(/^Action:\s*/i, "").trim();
     } else if (/^score=/i.test(part)) {
       score = part.replace(/^score=/i, "").trim();
+    } else if (/^video=/i.test(part)) {
+      video = part.replace(/^video=/i, "").trim();
     } else if (/^axes=/i.test(part)) {
       const pairs = part.replace(/^axes=/i, "").split(",");
       for (const pair of pairs) {
@@ -1933,7 +1937,7 @@ function parseFrameNotes(raw: string): {
       rest.push(part);
     }
   }
-  return { action, score, axes, settle, plain: rest.length > 0 ? rest.join(" · ") : null };
+  return { action, score, axes, settle, video, plain: rest.length > 0 ? rest.join(" · ") : null };
 }
 
 function FrameCard({
@@ -2078,6 +2082,20 @@ function FrameCard({
           ))}
           {parsedNotes.action ? <span className="pf-muted pf-small">Step action: {parsedNotes.action}</span> : null}
           {parsedNotes.settle ? <span className="pf-muted pf-small">{parsedNotes.settle}</span> : null}
+          {parsedNotes.video ? (
+            onOpenFile && projectDirectory ? (
+              <button
+                type="button"
+                className="hc-chip hc-file-chip"
+                title={`Open repro video ${parsedNotes.video}`}
+                onClick={() => void onOpenFile(parsedNotes.video!, projectDirectory)}
+              >
+                Repro video ↗
+              </button>
+            ) : (
+              <span className="pf-pill">Video: {parsedNotes.video.split("/").pop()}</span>
+            )
+          ) : null}
           {parsedNotes.plain ? <span className="pf-muted pf-small">{parsedNotes.plain}</span> : null}
         </div>
       ) : null}
@@ -2336,11 +2354,12 @@ function FrameCard({
           {frame.pins.map((pin, pinIndex) => {
             const id = `${index}:${pinIndex}`;
             const stepNumMatch = pin.kind === "step" ? /\bStep\s+(\d+)/i.exec(pin.text) : null;
-            const judgeMatch = /^\[judge:(HIGH|MEDIUM|LOW)\]\s*/i.exec(pin.text);
+            const judgeMatch = /^\[judge:(HIGH|MEDIUM|LOW)(?:[·/]([a-z]+))?\]\s*/i.exec(pin.text);
             const cleanPinText = judgeMatch
               ? pin.text.slice(judgeMatch[0].length)
               : pin.text.replace(/^\[click\]\s*/i, "");
             const judgeSev = judgeMatch ? judgeMatch[1]!.toLowerCase() : null;
+            const judgeCat = judgeMatch?.[2] ? judgeMatch[2].toLowerCase() : null;
             return (
               <li key={id} className={`${openPin === id ? "is-open" : ""}${pin.resolved ? " is-resolved" : ""}`}>
                 <div className="pf-row pf-between">
@@ -2360,7 +2379,7 @@ function FrameCard({
                         className={`pf-badge pf-tone-${judgeSev === "high" ? "bad" : judgeSev === "medium" ? "warn" : "info"}`}
                         style={{ marginLeft: 6 }}
                       >
-                        Judge · {judgeSev}
+                        Judge · {judgeSev}{judgeCat ? ` · ${judgeCat}` : ""}
                       </span>
                     ) : null}
                     {pin.forAgents ? (
