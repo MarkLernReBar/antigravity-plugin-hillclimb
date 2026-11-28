@@ -21,7 +21,7 @@ import type {
   SavedViewFilterDto,
   SearchHitDto,
 } from "./view-props.js";
-import { RigEditor } from "./ui/RigEditor.js";
+import { kitById, RigEditor } from "./ui/RigEditor.js";
 import { TreeView } from "./ui/TreeView.js";
 import { OutcomeDrawer } from "./ui/OutcomeDrawer.js";
 import { Portfolio, type PromotionPreviewRow } from "./ui/Portfolio.js";
@@ -280,9 +280,10 @@ function HillClimbApp() {
     outcome: Outcome;
     existing: Rig | null;
     engine: "repo" | "search";
-    resolve: () => void;
+    resolve: (summary?: string) => void;
     reject: (error: Error) => void;
   } | null>(null);
+  const [createRequest, setCreateRequest] = useState<{ kind: "goal" | "outcome"; goal: string | null; nonce: number } | null>(null);
   const initialLoadedRef = useRef<{ projectId: string; track: string } | null>(null);
 
   const [confirmDecision, setConfirmDecision] = useState<{
@@ -904,11 +905,11 @@ function HillClimbApp() {
   );
 
   const configure = useCallback(
-    async (key: string, engine: "repo" | "search") => {
+    async (key: string, engine: "repo" | "search"): Promise<string | void> => {
       const outcome = tree?.outcomes.find((item) => item.key === key);
       if (!outcome) throw new Error("Refresh the outcome before configuring a verifier.");
       const res = await callTool<{ rig: Rig | null }>("app_get_rig", { projectId: project, key, engine });
-      await new Promise<void>((resolve, reject) => {
+      return new Promise<string | void>((resolve, reject) => {
         setEditor({ outcome, engine, existing: res.rig, resolve, reject });
       });
     },
@@ -923,7 +924,7 @@ function HillClimbApp() {
         if (!outcome) throw new Error("Refresh the outcome before configuring a verifier.");
         try {
           await new Promise<void>((resolve, reject) => {
-            setEditor({ outcome, engine, existing: null, resolve, reject });
+            setEditor({ outcome, engine, existing: null, resolve: () => resolve(), reject });
           });
         } catch (err) {
           if (errMsg(err) === "cancelled") throw new Error("cancelled");
@@ -1482,7 +1483,14 @@ function HillClimbApp() {
                     rig,
                   });
                   setEditor(null);
-                  pending.resolve();
+                  let kitTitle = rig.engine === "search" ? "Evolutionary search" : "Repo verifier";
+                  if (rig.engine === "repo" && rig.preflight) {
+                    const m = /--kit\s+([^\s'"]+)/.exec(rig.preflight);
+                    const foundKit = m ? kitById(m[1]!) : null;
+                    if (foundKit) kitTitle = `${foundKit.title} (${foundKit.id})`;
+                  }
+                  const summary = `${kitTitle} · target ${rig.target}`;
+                  pending.resolve(summary);
                   setNotice("Verifier saved.");
                 }}
               />
@@ -1529,6 +1537,8 @@ function HillClimbApp() {
                 onOpenFlow={handleOpenFlow}
                 onOpenInbox={() => setPage("inbox")}
                 onOpenImport={() => void openImportModal()}
+                createRequest={createRequest}
+                onClearCreateRequest={() => setCreateRequest(null)}
               />
             ) : page === "climbs" ? (
               <RepoClimbsView
@@ -1600,6 +1610,11 @@ function HillClimbApp() {
                 configure={configure}
                 live={live}
                 onOpenFlow={handleOpenFlow}
+                onAddOutcome={(goalKey) => {
+                  setSelected(null);
+                  setPage("tree");
+                  setCreateRequest({ kind: "outcome", goal: goalKey, nonce: Date.now() });
+                }}
                 projectDirectory={currentProjectDirectory}
                 attachedContextId={attachedContext?.id ?? null}
                 onAttachContext={canAttachContext ? handleAttachContext : undefined}

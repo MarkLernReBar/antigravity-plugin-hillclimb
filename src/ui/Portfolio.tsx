@@ -1927,6 +1927,8 @@ function FrameCard({
   data,
   flowName,
   viewportPreset,
+  compareVer,
+  onSetCompareVer,
   act,
   run,
   busy,
@@ -1941,6 +1943,8 @@ function FrameCard({
   data: Snapshot;
   flowName: string;
   viewportPreset: ViewportPreset;
+  compareVer: number | null;
+  onSetCompareVer: (ver: number | null) => void;
   act: PortfolioProps["act"];
   run: Run;
   busy: string | null;
@@ -1955,7 +1959,7 @@ function FrameCard({
   const [forAgents, setForAgents] = useState(true);
   const [selector, setSelector] = useState("");
   const [openPin, setOpenPin] = useState<string | null>(null);
-  const [compareVer, setCompareVer] = useState<number | null>(null);
+  const [pinSavedReceipt, setPinSavedReceipt] = useState<string | null>(null);
   const textId = useId();
   const historyList = frame.history ?? [];
   const latestPrev = historyList.length > 0 ? historyList[historyList.length - 1]! : null;
@@ -2001,7 +2005,7 @@ function FrameCard({
               className={`pf-btn${comparedRev ? " pf-btn-primary" : ""}`}
               style={{ minHeight: 24, fontSize: 11.5, padding: "2px 9px" }}
               aria-pressed={Boolean(comparedRev)}
-              onClick={() => setCompareVer((cur) => (cur !== null ? null : latestPrev.version))}
+              onClick={() => onSetCompareVer(comparedRev !== null ? null : latestPrev.version)}
             >
               {comparedRev ? `Hide compare (v${comparedRev.version} vs v${frame.version ?? 1})` : `Compare v${latestPrev.version} ↔ v${frame.version ?? 1}`}
             </button>
@@ -2112,19 +2116,19 @@ function FrameCard({
           >
             View
           </button>
-          <button type="button" className={drawTool === "point" ? "is-active" : ""} onClick={() => setDrawTool("point")}>
+          <button type="button" className={drawTool === "point" ? "is-active" : ""} onClick={() => { onSetCompareVer(null); setDrawTool("point"); }}>
             Pin
           </button>
-          <button type="button" className={drawTool === "rect" ? "is-active" : ""} onClick={() => setDrawTool("rect")}>
+          <button type="button" className={drawTool === "rect" ? "is-active" : ""} onClick={() => { onSetCompareVer(null); setDrawTool("rect"); }}>
             Box
           </button>
-          <button type="button" className={drawTool === "arrow" ? "is-active" : ""} onClick={() => setDrawTool("arrow")}>
+          <button type="button" className={drawTool === "arrow" ? "is-active" : ""} onClick={() => { onSetCompareVer(null); setDrawTool("arrow"); }}>
             Arrow
           </button>
-          <button type="button" className={drawTool === "path" ? "is-active" : ""} onClick={() => setDrawTool("path")}>
+          <button type="button" className={drawTool === "path" ? "is-active" : ""} onClick={() => { onSetCompareVer(null); setDrawTool("path"); }}>
             Draw
           </button>
-          <button type="button" className={drawTool === "step" ? "is-active" : ""} onClick={() => setDrawTool("step")}>
+          <button type="button" className={drawTool === "step" ? "is-active" : ""} onClick={() => { onSetCompareVer(null); setDrawTool("step"); }}>
             Step
           </button>
         </div>
@@ -2149,7 +2153,7 @@ function FrameCard({
                   className="pf-select"
                   style={{ width: "auto", minHeight: 22, fontSize: 11, padding: "1px 6px", marginLeft: "auto" }}
                   value={comparedRev.version}
-                  onChange={(e) => setCompareVer(Number(e.target.value))}
+                  onChange={(e) => onSetCompareVer(Number(e.target.value))}
                 >
                   {historyList
                     .slice()
@@ -2255,6 +2259,7 @@ function FrameCard({
               "Annotation added.",
             ).then((ok) => {
               if (ok) {
+                setPinSavedReceipt(`Saved pin on Frame ${index + 1} (${frame.title} · v${frame.version ?? 1})${forAgents ? " for agents" : ""}.`);
                 setText("");
                 setSelector("");
                 setPendingDraw(null);
@@ -2302,21 +2307,45 @@ function FrameCard({
         </form>
       )}
 
+      {pinSavedReceipt ? (
+        <p className="hc-saved-rig-banner" role="status">
+          <span className="pf-badge pf-tone-ready">Saved</span>
+          <span>{pinSavedReceipt}</span>
+        </p>
+      ) : null}
+
       {frame.pins.length > 0 && (
         <ol className="pf-pin-list">
           {frame.pins.map((pin, pinIndex) => {
             const id = `${index}:${pinIndex}`;
+            const stepNumMatch = pin.kind === "step" ? /\bStep\s+(\d+)/i.exec(pin.text) : null;
+            const judgeMatch = /^\[judge:(HIGH|MEDIUM|LOW)\]\s*/i.exec(pin.text);
+            const cleanPinText = judgeMatch
+              ? pin.text.slice(judgeMatch[0].length)
+              : pin.text.replace(/^\[click\]\s*/i, "");
+            const judgeSev = judgeMatch ? judgeMatch[1]!.toLowerCase() : null;
             return (
               <li key={id} className={`${openPin === id ? "is-open" : ""}${pin.resolved ? " is-resolved" : ""}`}>
                 <div className="pf-row pf-between">
                   <div>
                     <button type="button" className="pf-link" onClick={() => setOpenPin((current) => (current === id ? null : id))}>
-                      {pin.kind && pin.kind !== "point" ? `${pin.kind} ` : "Pin "}
-                      {pinIndex + 1}
+                      {pin.kind === "step"
+                        ? `Step ${stepNumMatch ? stepNumMatch[1] : index + 1}`
+                        : pin.kind && pin.kind !== "point"
+                          ? `${pin.kind} ${pinIndex + 1}`
+                          : `Pin ${pinIndex + 1}`}
                     </button>{" "}
                     <span className="pf-muted pf-small">
                       {(pin.x * 100).toFixed(0)}% × {(pin.y * 100).toFixed(0)}%
                     </span>
+                    {judgeSev ? (
+                      <span
+                        className={`pf-badge pf-tone-${judgeSev === "high" ? "bad" : judgeSev === "medium" ? "warn" : "info"}`}
+                        style={{ marginLeft: 6 }}
+                      >
+                        Judge · {judgeSev}
+                      </span>
+                    ) : null}
                     {pin.forAgents ? (
                       <span className="pf-badge pf-tone-info" style={{ marginLeft: 6 }}>
                         for agents
@@ -2356,7 +2385,7 @@ function FrameCard({
                     {pin.resolved ? "Reopen" : "Resolve"}
                   </button>
                 </div>
-                {(openPin === id || frame.pins.length === 1 || !pin.resolved) && <p className="pf-pin-text">{pin.text}</p>}
+                {(openPin === id || frame.pins.length === 1 || !pin.resolved) && <p className="pf-pin-text">{cleanPinText}</p>}
               </li>
             );
           })}
@@ -2645,6 +2674,7 @@ function Flows({
   const [needsAttentionOnly, setNeedsAttentionOnly] = useState(false);
   const [playerMode, setPlayerMode] = useState(false);
   const [playerStep, setPlayerStep] = useState(0);
+  const [compareByFrame, setCompareByFrame] = useState<Record<number, number | null>>({});
   const [viewportPreset, setViewportPreset] = useState<ViewportPreset>("auto");
   const [name, setName] = useState("");
   const [folder, setFolder] = useState("");
@@ -2691,6 +2721,7 @@ function Flows({
 
   useEffect(() => {
     setPlayerStep(0);
+    setCompareByFrame({});
   }, [flow?.name]);
 
   const flowProposalsForActive = useMemo(
@@ -2916,6 +2947,8 @@ function Flows({
                       data={data}
                       flowName={flow.name}
                       viewportPreset={viewportPreset}
+                      compareVer={compareByFrame[playerStep] ?? null}
+                      onSetCompareVer={(ver) => setCompareByFrame((cur) => ({ ...cur, [playerStep]: ver }))}
                       act={act}
                       run={run}
                       busy={busy}
@@ -2938,6 +2971,8 @@ function Flows({
                     data={data}
                     flowName={flow.name}
                     viewportPreset={viewportPreset}
+                    compareVer={compareByFrame[index] ?? null}
+                    onSetCompareVer={(ver) => setCompareByFrame((cur) => ({ ...cur, [index]: ver }))}
                     act={act}
                     run={run}
                     busy={busy}

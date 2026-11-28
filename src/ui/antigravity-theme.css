@@ -1244,6 +1244,7 @@ body,
 .pf-telemetry-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .pf-player-chip { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pf-kbd { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 4px; margin-right: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; font-weight: 600; border-radius: 4px; border: 1px solid var(--hc-line-strong); background: var(--hc-surface-subtle); color: var(--hc-muted); }
+.hc-saved-rig-banner { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; margin: 6px 0 0; border-radius: 8px; border: 1px solid var(--hc-ok); background: var(--hc-ok-soft); font-size: 12.5px; }
 .pf-frame-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: var(--hc-surface-subtle); }
 .pf-pin-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .pf-ann-shape { fill: var(--hc-accent-soft); stroke: var(--hc-accent); stroke-width: 0.7; }

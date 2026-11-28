@@ -1165,6 +1165,7 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
   const [dispatching, setDispatching] = useState(false)
   const [dispatchNote, setDispatchNote] = useState<string | null>(null)
   const [configuring, setConfiguring] = useState(false)
+  const [savedRigSummary, setSavedRigSummary] = useState<string | null>(null)
   const [configureError, setConfigureError] = useState<string | null>(null)
   const [planDraft, setPlanDraft] = useState('')
   const isOutcome = data.outcomes.some((row) => row.key === selected)
@@ -1259,6 +1260,10 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
   }, [isOutcome, selected, track])
 
   // Poll quietly only while the Live tab is actively on screen.
+  useEffect(() => {
+    setSavedRigSummary(null)
+  }, [selected])
+
   useEffect(() => {
     if (isOutcome === false || selected === null || tab !== 'live') return
     let alive = true
@@ -1375,8 +1380,10 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
     setConfigureError(null)
     setDispatchNote(null)
     try {
-      await configure(outcome.key, engine)
-      setDispatchNote(`Verifier for ${outcome.key} saved. Dispatch when ready.`)
+      const summary = await configure(outcome.key, engine)
+      const label = typeof summary === 'string' && summary.trim() ? summary.trim() : `${engine} verifier`
+      setSavedRigSummary(label)
+      setDispatchNote(`Verifier ready: ${label}. Click Start climb to measure baseline.`)
       await loadLive(outcome.key)
     } catch (thrown) {
       const msg = thrown instanceof Error ? thrown.message : String(thrown)
@@ -1889,9 +1896,20 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
                     </ul>
                   </>
                 ) : null}
-                <h4>Outcomes</h4>
+                <header className="hc-section-head">
+                  <h4>Outcomes</h4>
+                  {props.onAddOutcome ? (
+                    <button
+                      type="button"
+                      className="hc-btn hc-btn-primary"
+                      onClick={() => props.onAddOutcome?.(goal.key)}
+                    >
+                      + Add outcome
+                    </button>
+                  ) : null}
+                </header>
                 {goalOutcomes.length === 0 ? (
-                  <p className="hc-empty-note">No outcomes under this goal yet.</p>
+                  <p className="hc-empty-note">No outcomes under this goal yet. Add the first checkable outcome above.</p>
                 ) : (
                   <ul className="hc-key-list">
                     {goalOutcomes.map((row) => (
@@ -1932,7 +1950,7 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
                 ))}
                 {configure === undefined ? null : (
                   <button type="button" className="hc-btn" onClick={() => void doConfigure()} disabled={configuring}>
-                    {configuring ? 'Configuring…' : 'Verifier'}
+                    {configuring ? 'Configuring…' : savedRigSummary ? 'Edit verifier' : 'Verifier'}
                   </button>
                 )}
                 <button type="button" className="hc-btn hc-btn-primary" onClick={() => void doDispatch()} disabled={dispatching}>
@@ -1946,7 +1964,14 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
                   </span>
                 ) : null}
               </div>
-              {liveData !== null && liveData.baseline === null ? (
+              {savedRigSummary !== null ? (
+                <div className="hc-saved-rig-banner" role="status">
+                  <span className="hc-badge hc-signal-verified">Verifier ready</span>
+                  <span>
+                    <strong>{savedRigSummary}</strong> — click <strong>Start climb</strong> when ready to run baseline.
+                  </span>
+                </div>
+              ) : liveData !== null && liveData.baseline === null ? (
                 <p className="hc-hint">No verifier has scored this outcome yet. Set up a verifier before starting a climb.</p>
               ) : null}
               {configureError === null ? null : (
@@ -1954,7 +1979,7 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
                   Could not open the verifier editor: {configureError}
                 </p>
               )}
-              {dispatchNote !== null ? (
+              {dispatchNote !== null && savedRigSummary === null ? (
                 <p className="hc-hint" role="status">
                   {dispatchNote}
                 </p>

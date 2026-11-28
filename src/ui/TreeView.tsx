@@ -1510,7 +1510,7 @@ function ReplayBar(props: ReplayProps): JSX.Element {
 // ---------------------------------------------------------------------------
 
 export function TreeView(props: ViewProps): JSX.Element {
-  const { data, track, selected, select, act, views = [], scopes = [], onSaveView, onDeleteView, onSaveScope, onDeleteScope, onOpenInbox, onOpenImport } = props
+  const { data, track, selected, select, act, views = [], scopes = [], onSaveView, onDeleteView, onSaveScope, onDeleteScope, onOpenInbox, onOpenImport, createRequest, onClearCreateRequest } = props
   const [mode, setMode] = useState<ViewMode>('outline')
   const autoPickedMode = useRef(true)
   const filterPopRef = useRef<HTMLDivElement | null>(null)
@@ -1597,6 +1597,13 @@ export function TreeView(props: ViewProps): JSX.Element {
   useEffect(() => {
     setNow(Date.now())
   }, [data, windowKey])
+
+  useEffect(() => {
+    if (!createRequest) return
+    fitted.current = false
+    setCreating({ kind: createRequest.kind, goal: createRequest.goal })
+    onClearCreateRequest?.()
+  }, [createRequest, onClearCreateRequest])
 
   const emptyTree = data.goals.length === 0 && data.outcomes.length === 0 && pendingCreates.length === 0
   const layout = useMemo(() => layoutTree(data.goals, data.outcomes, pendingCreates), [data.goals, data.outcomes, pendingCreates])
