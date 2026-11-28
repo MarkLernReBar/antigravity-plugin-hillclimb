@@ -160,6 +160,17 @@ function statusOf(verdict: string, climb?: ScannedClimb): StatusDisplay {
   if (climb?.health?.overfitWarning && verdict !== "stuck") {
     return { label: "Overfit risk", tone: "bad" };
   }
+  if (verdict === "bar-reached" && climb?.health?.lowTransferWarning) {
+    return { label: "Dev target · Low transfer", tone: "warn" };
+  }
+  if (
+    verdict === "bar-reached" &&
+    climb?.holdout &&
+    typeof climb.transferRatio === "number" &&
+    climb.transferRatio < 0.5
+  ) {
+    return { label: "Dev target · Partial transfer", tone: "warn" };
+  }
   if (climb?.health?.thrashWarning && verdict === "climbing") {
     return { label: "Thrashing", tone: "bad" };
   }
@@ -192,7 +203,7 @@ function progressPct(climb: ScannedClimb): number | null {
 
 function plainSummary(climb: ScannedClimb): string {
   if (climb.status === "prepared") {
-    return "This agent is building the test/benchmark inputs before starting the scored loop. Once it runs `climb.py init`, the baseline score and every edit it tries will stream in here automatically.";
+    return "This agent is building the test/benchmark inputs before starting the scored loop. Once it runs climb.py init, the baseline score and every edit it tries will stream in here automatically.";
   }
   const verb = climb.direction === "min" ? "down" : "up";
   const base = fmtNum(climb.baseline);
@@ -202,6 +213,9 @@ function plainSummary(climb: ScannedClimb): string {
   const undoneWord = climb.undone > 0 ? `, ${climb.undone} discarded` : "";
 
   if (climb.verdict === "bar-reached") {
+    if (climb.health?.overfitWarning || climb.health?.lowTransferWarning) {
+      return `Hit Dev target ${target} (${base} → ${best} in ${keptWord}${undoneWord}), but blind holdout generalization needs audit before accepting.`;
+    }
     if (climb.baseline === climb.best) {
       return `Baseline already matched target ${target} (${base}).`;
     }
@@ -269,7 +283,9 @@ function HealthStrip({ climb }: { climb: ScannedClimb }) {
 
   const momentum: HealthItem =
     climb.verdict === "bar-reached"
-      ? { label: "Momentum", value: "Bar reached", tone: "ok" }
+      ? h?.overfitWarning || h?.lowTransferWarning
+        ? { label: "Momentum", value: "Dev bar reached", tone: "warn" }
+        : { label: "Momentum", value: "Bar reached", tone: "ok" }
       : h?.thrashWarning
         ? { label: "Momentum", value: `Thrashing (${climb.sinceGain} tries)`, tone: "bad" }
         : climb.verdict === "stuck"
@@ -312,7 +328,11 @@ function HealthStrip({ climb }: { climb: ScannedClimb }) {
         ? { label: "Check lock", value: `Locked · ${relocks} relock${relocks === 1 ? "" : "s"}`, tone: "warn" }
         : { label: "Check lock", value: `Locked (${climb.locked.length})`, tone: "ok" };
 
+  const bundledKept = climb.rows.filter(
+    (r) => r.kind === "step" && r.result === "kept" && typeof r.diffLines === "number" && r.diffLines > 250,
+  ).length;
   const hygieneIssues: string[] = [];
+  if (bundledKept > 0) hygieneIssues.push(`${bundledKept} bundled edit${bundledKept === 1 ? "" : "s"} (>250 lines)`);
   if ((climb.behindBase ?? 0) > 0) hygieneIssues.push(`${climb.behindBase} behind ${climb.base ?? "base"}`);
   if (h?.notesWarning) hygieneIssues.push(`Notes ${climb.notesStaleSteps ?? 0} steps stale`);
   if (h?.probeWarning) hygieneIssues.push("No fast probe");
@@ -1138,7 +1158,13 @@ export function RepoClimbsView({
                 }
               }}
             >
-              {upgradingEngine ? "Upgrading…" : "Upgrade engine"}
+              {upgradingEngine
+                ? payload.engineDrift === "missing"
+                  ? "Installing…"
+                  : "Upgrading…"
+                : payload.engineDrift === "missing"
+                  ? "Install engine"
+                  : "Upgrade engine"}
             </button>
           ) : null}
         </div>
@@ -1376,9 +1402,12 @@ export function RepoClimbsView({
                               className={`cl-stat-val${
                                 chosen.health?.overfitWarning
                                   ? " cl-stat-bad"
-                                  : typeof chosen.holdoutGain === "number" && chosen.holdoutGain > 1e-9
-                                    ? " cl-stat-ok"
-                                    : ""
+                                  : chosen.health?.lowTransferWarning ||
+                                      (typeof chosen.transferRatio === "number" && chosen.transferRatio < 0.5)
+                                    ? " cl-stat-warn"
+                                    : typeof chosen.holdoutGain === "number" && chosen.holdoutGain > 1e-9
+                                      ? " cl-stat-ok"
+                                      : ""
                               }`}
                             >
                               {fmtNum(latest)}

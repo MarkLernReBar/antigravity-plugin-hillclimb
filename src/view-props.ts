@@ -197,7 +197,7 @@ export interface ViewProps {
   selected: string | null
   select: (key: string | null) => void
   act: (a: Action) => Promise<void>
-  configure?: (key: string, engine: 'repo' | 'search') => Promise<void>
+  configure?: (key: string, engine: 'repo' | 'search') => Promise<string | void>
   dispatch: (key: string, engine: 'repo' | 'search') => Promise<void>
   live: (key: string) => Promise<LiveData>
   views?: SavedViewDto[]
@@ -217,6 +217,9 @@ export interface ViewProps {
   onOpenFlow?: (flowName: string) => void
   onOpenInbox?: () => void
   onOpenImport?: () => void
+  onAddOutcome?: (goalKey: string) => void
+  createRequest?: { kind: 'goal' | 'outcome'; goal: string | null; nonce: number } | null
+  onClearCreateRequest?: () => void
   projectDirectory?: string | null
   attachedContextId?: string | null
   onAttachContext?: (id: string, label: string, markdown: string) => Promise<void>

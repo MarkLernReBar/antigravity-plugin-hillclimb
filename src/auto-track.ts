@@ -210,6 +210,7 @@ export function buildOutcomeContract(climb: ScannedClimb) {
 
 function climbMeetsTargetWithGain(climb: ScannedClimb): boolean {
   if (climb.status !== "active" || climb.verdict !== "bar-reached") return false;
+  if (climb.health?.overfitWarning || climb.health?.lowTransferWarning) return false;
   if (climb.best === null) return false;
   const targetMet =
     climb.target === null
@@ -761,10 +762,16 @@ export function createAutoTracker(repo: Repository) {
       );
     } else if (shouldRecordAutoNote(tree, outcome, climb, link)) {
       const targetPart = climb.target !== null ? ` (target ${climb.targetText ?? fmtNum(climb.target)})` : "";
+      const trustWarning = climb.health?.overfitWarning ?? climb.health?.lowTransferWarning ?? null;
+      const holdoutRows = climb.rows.filter((r) => r.kind === "holdout" && typeof r.score === "number" && Number.isFinite(r.score));
+      const latestHoldout = holdoutRows.length > 0 ? holdoutRows[holdoutRows.length - 1]!.score! : null;
+      const holdoutSuffix = latestHoldout !== null ? ` Blind holdout: ${fmtNum(latestHoldout)}.` : "";
       const text =
         climb.steps === 0
           ? `climb.py baseline measured: ${fmtNum(climb.baseline)}${targetPart}.`
-          : `climb.py update (${climb.verdict}): ${fmtNum(climb.baseline)} → ${fmtNum(climb.best)}${targetPart} after ${climb.steps} step${climb.steps === 1 ? "" : "s"} (${climb.kept} kept).`;
+          : climb.verdict === "bar-reached" && trustWarning
+            ? `climb.py reached Dev target${targetPart}: ${fmtNum(climb.baseline)} → ${fmtNum(climb.best)} (${climb.kept}/${climb.steps} kept), NOT auto-verified: ${trustWarning.replace(/\.+$/, "")}.${holdoutSuffix}`
+            : `climb.py update (${climb.verdict}): ${fmtNum(climb.baseline)} → ${fmtNum(climb.best)}${targetPart} after ${climb.steps} step${climb.steps === 1 ? "" : "s"} (${climb.kept} kept).${holdoutSuffix}`;
       applyCore(
         tree,
         {

@@ -477,6 +477,7 @@ function TrackChips({ data, track, chooseTrack }: { data: Snapshot; track: strin
 
 function AnswerForm({ comment, act, run, busy }: { comment: Comment; act: PortfolioProps["act"]; run: Run; busy: string | null }): ReactNode {
   const [text, setText] = useState("");
+  const [customOpen, setCustomOpen] = useState(comment.options.length === 0);
   const inputId = useId();
   if (comment.answer !== null) {
     return <p className="pf-answer">Answer: {comment.answer}</p>;
@@ -486,7 +487,7 @@ function AnswerForm({ comment, act, run, busy }: { comment: Comment; act: Portfo
     if (trimmed === "") return;
     await run(`answer:${comment.id}`, async () => {
       await act({ op: "answer", id: comment.id, answer: trimmed });
-    }, "Answer recorded.");
+    }, `Answered: "${trimmed}".`);
   };
   return (
     <form
@@ -498,34 +499,43 @@ function AnswerForm({ comment, act, run, busy }: { comment: Comment; act: Portfo
     >
       {comment.options.length > 0 && (
         <div className="pf-options">
-          {comment.options.map((option) => (
-            <button
-              key={option}
-              type="button"
-              className="pf-btn pf-btn-ghost"
-              disabled={busy !== null}
-              onClick={() => void answer(option)}
-            >
-              {option}
-            </button>
-          ))}
+          {comment.options.map((option, idx) => {
+            const isRecommended = /\(recommended\)/i.test(option);
+            return (
+              <button
+                key={option}
+                type="button"
+                className={isRecommended ? "pf-btn pf-option-btn pf-option-recommended" : "pf-btn pf-option-btn"}
+                disabled={busy !== null}
+                onClick={() => void answer(option)}
+              >
+                {idx < 9 ? <kbd className="pf-kbd">{idx + 1}</kbd> : null} {option}
+              </button>
+            );
+          })}
         </div>
       )}
-      <div className="pf-row">
-        <label className="pf-sr" htmlFor={inputId}>
-          Answer
-        </label>
-        <input
-          id={inputId}
-          className="pf-input"
-          value={text}
-          placeholder={comment.options.length > 0 ? "Or write a different answer…" : "Write an answer…"}
-          onChange={(event) => setText(event.target.value)}
-        />
-        <button className="pf-btn" type="submit" disabled={busy !== null || text.trim() === ""}>
-          Answer
+      {comment.options.length > 0 && !customOpen ? (
+        <button type="button" className="pf-link pf-small" onClick={() => setCustomOpen(true)}>
+          Or write a custom decision…
         </button>
-      </div>
+      ) : (
+        <div className="pf-row">
+          <label className="pf-sr" htmlFor={inputId}>
+            Answer
+          </label>
+          <input
+            id={inputId}
+            className="pf-input"
+            value={text}
+            placeholder={comment.options.length > 0 ? "Write a custom decision…" : "Write an answer…"}
+            onChange={(event) => setText(event.target.value)}
+          />
+          <button className="pf-btn pf-btn-primary" type="submit" disabled={busy !== null || text.trim() === ""}>
+            Answer
+          </button>
+        </div>
+      )}
     </form>
   );
 }
@@ -702,8 +712,14 @@ function ContractDiffView({ diff, base, next }: { diff: ContractDiff; base: Cont
 
 function Message({ comment, act, run, busy }: { comment: Comment; act: PortfolioProps["act"]; run: Run; busy: string | null }): ReactNode {
   const showAnswer = comment.answer !== null || isOpenQuestion(comment);
+  const isRiskQuestion = isOpenQuestion(comment) && /holdout|transfer|overfit|exception|warning/i.test(comment.text);
   return (
-    <div className="pf-message">
+    <div className={isRiskQuestion ? "pf-message pf-message-risk" : "pf-message"}>
+      {isRiskQuestion ? (
+        <div style={{ marginBottom: 4 }}>
+          <span className="pf-badge pf-tone-warn">Generalization / risk decision</span>
+        </div>
+      ) : null}
       <p className="pf-message-text">{comment.text}</p>
       {showAnswer ? <AnswerForm comment={comment} act={act} run={run} busy={busy} /> : null}
       <p className="pf-muted pf-small">{new Date(comment.created).toLocaleString()}</p>
@@ -750,7 +766,7 @@ function ThreadCard({
         </div>
       ))}
 
-      {replying ? (
+      {thread.open && thread.root.options.length > 0 ? null : replying ? (
         <form
           className="pf-row"
           onSubmit={(event) => {
@@ -1882,6 +1898,44 @@ interface FrameDraft {
 
 type ViewportPreset = "auto" | "mobile" | "laptop" | "desktop";
 
+function parseFrameNotes(raw: string): {
+  action: string | null;
+  score: string | null;
+  axes: Array<{ name: string; val: string }>;
+  settle: string | null;
+  plain: string | null;
+} {
+  const parts = raw.split(" · ").map((p) => p.trim()).filter(Boolean);
+  let action: string | null = null;
+  let score: string | null = null;
+  let settle: string | null = null;
+  const axes: Array<{ name: string; val: string }> = [];
+  const rest: string[] = [];
+  for (const part of parts) {
+    if (/^Action:\s*/i.test(part)) {
+      action = part.replace(/^Action:\s*/i, "").trim();
+    } else if (/^score=/i.test(part)) {
+      score = part.replace(/^score=/i, "").trim();
+    } else if (/^axes=/i.test(part)) {
+      const pairs = part.replace(/^axes=/i, "").split(",");
+      for (const pair of pairs) {
+        const [k, v] = pair.split(":");
+        if (k && v) {
+          const label = k.charAt(0).toUpperCase() + k.slice(1);
+          axes.push({ name: label, val: v });
+        }
+      }
+    } else if (/^\d+ms settle$/i.test(part)) {
+      settle = part;
+    } else if (/^(?:completed|steps|backtracks|dead_ends)=/i.test(part)) {
+      if (/^(?:backtracks|dead_ends)=[1-9]/i.test(part)) rest.push(part.replace("=", ": "));
+    } else {
+      rest.push(part);
+    }
+  }
+  return { action, score, axes, settle, plain: rest.length > 0 ? rest.join(" · ") : null };
+}
+
 function FrameCard({
   frame,
   index,
@@ -1889,6 +1943,8 @@ function FrameCard({
   data,
   flowName,
   viewportPreset,
+  compareVer,
+  onSetCompareVer,
   act,
   run,
   busy,
@@ -1903,6 +1959,8 @@ function FrameCard({
   data: Snapshot;
   flowName: string;
   viewportPreset: ViewportPreset;
+  compareVer: number | null;
+  onSetCompareVer: (ver: number | null) => void;
   act: PortfolioProps["act"];
   run: Run;
   busy: string | null;
@@ -1917,7 +1975,12 @@ function FrameCard({
   const [forAgents, setForAgents] = useState(true);
   const [selector, setSelector] = useState("");
   const [openPin, setOpenPin] = useState<string | null>(null);
+  const [pinSavedReceipt, setPinSavedReceipt] = useState<string | null>(null);
   const textId = useId();
+  const historyList = frame.history ?? [];
+  const latestPrev = historyList.length > 0 ? historyList[historyList.length - 1]! : null;
+  const comparedRev = compareVer !== null ? historyList.find((r) => r.version === compareVer) ?? latestPrev : null;
+  const parsedNotes = frame.notes ? parseFrameNotes(frame.notes) : null;
   const criterion = criterionFor(data, frame.key, frame.criterionId);
   const group = pinsByCriterion(
     { name: flowName, frames: [frame] },
@@ -1951,35 +2014,53 @@ function FrameCard({
         <code className="pf-criterion-id" style={{ borderColor: `hsl(${hue} 65% 45%)` }}>
           {frame.criterionId}
         </code>
-        {frame.history && frame.history.length > 0 ? (
-          <select
-            aria-label={`Restore previous version of ${frame.title}`}
-            className="pf-select"
-            style={{ width: "auto", minHeight: 24, fontSize: 11.5, padding: "1px 6px" }}
-            value=""
-            disabled={busy !== null}
-            onChange={(e) => {
-              const ver = Number(e.target.value);
-              if (!Number.isInteger(ver) || ver < 1) return;
-              void run(
-                `restore:${flowName}:${index}:${ver}`,
-                async () => {
-                  await act({ op: "restore_frame_version", flowName, frameIndex: index, version: ver });
-                },
-                `Restored frame ${index + 1} from v${ver}.`,
-              );
-            }}
-          >
-            <option value="">History ({frame.history.length})…</option>
-            {frame.history
-              .slice()
-              .reverse()
-              .map((rev) => (
-                <option key={rev.version} value={rev.version}>
-                  Restore v{rev.version} ({rev.title})
-                </option>
-              ))}
-          </select>
+        {historyList.length > 0 && latestPrev ? (
+          <>
+            <button
+              type="button"
+              className={`pf-btn${comparedRev ? " pf-btn-primary" : ""}`}
+              style={{ minHeight: 24, fontSize: 11.5, padding: "2px 9px" }}
+              aria-pressed={Boolean(comparedRev)}
+              onClick={() => {
+                const next = comparedRev !== null ? null : latestPrev.version;
+                if (next !== null) {
+                  setDrawTool(null);
+                  setPendingDraw(null);
+                }
+                onSetCompareVer(next);
+              }}
+            >
+              {comparedRev ? `Hide compare (v${comparedRev.version} vs v${frame.version ?? 1})` : `Compare v${latestPrev.version} ↔ v${frame.version ?? 1}`}
+            </button>
+            <select
+              aria-label={`Restore previous version of ${frame.title}`}
+              className="pf-select"
+              style={{ width: "auto", minHeight: 24, fontSize: 11.5, padding: "1px 6px" }}
+              value=""
+              disabled={busy !== null}
+              onChange={(e) => {
+                const ver = Number(e.target.value);
+                if (!Number.isInteger(ver) || ver < 1) return;
+                void run(
+                  `restore:${flowName}:${index}:${ver}`,
+                  async () => {
+                    await act({ op: "restore_frame_version", flowName, frameIndex: index, version: ver });
+                  },
+                  `Restored frame ${index + 1} from v${ver}.`,
+                );
+              }}
+            >
+              <option value="">History ({historyList.length})…</option>
+              {historyList
+                .slice()
+                .reverse()
+                .map((rev) => (
+                  <option key={rev.version} value={rev.version}>
+                    Restore v{rev.version} ({rev.title})
+                  </option>
+                ))}
+            </select>
+          </>
         ) : null}
       </header>
       {criterion !== null && (
@@ -1987,7 +2068,19 @@ function FrameCard({
           Given {criterion.given}, when {criterion.when}, then {criterion.then}.
         </p>
       )}
-      {frame.notes ? <p className="pf-muted pf-small">Notes: {frame.notes}</p> : null}
+      {parsedNotes ? (
+        <div className="pf-telemetry-strip">
+          {parsedNotes.score ? <span className="pf-badge pf-tone-ready">UX {parsedNotes.score}</span> : null}
+          {parsedNotes.axes.map((ax) => (
+            <span key={ax.name} className="pf-pill">
+              {ax.name} {ax.val}
+            </span>
+          ))}
+          {parsedNotes.action ? <span className="pf-muted pf-small">Step action: {parsedNotes.action}</span> : null}
+          {parsedNotes.settle ? <span className="pf-muted pf-small">{parsedNotes.settle}</span> : null}
+          {parsedNotes.plain ? <span className="pf-muted pf-small">{parsedNotes.plain}</span> : null}
+        </div>
+      ) : null}
       {frame.componentRefs && frame.componentRefs.length > 0 ? (
         <div className="pf-actions" aria-label="Pulled UI components">
           <span className="pf-muted pf-small">Components:</span>
@@ -2034,28 +2127,6 @@ function FrameCard({
         </div>
       ) : null}
 
-      <FrameAnnotator
-        title={`${frame.title} (${frame.key} / ${frame.criterionId})`}
-        kind={frame.kind}
-        html={frame.html}
-        imagePath={frame.imagePath}
-        pins={frame.pins}
-        draftPins={
-          pendingDraw
-            ? [{ kind: pendingDraw.kind, x: pendingDraw.x, y: pendingDraw.y, geometry: pendingDraw.geometry, text: "New annotation" }]
-            : []
-        }
-        drawTool={drawTool}
-        accentHue={hue}
-        canvasStyle={canvasStyle}
-        onSelectPin={(pinIndex) => {
-          const id = `${index}:${pinIndex}`;
-          setOpenPin((current) => (current === id ? null : id));
-        }}
-        onDrawComplete={(drawn) => setPendingDraw(drawn)}
-        resolveImage={onResolveImage}
-      />
-
       <div className="pf-frame-tools">
         <div className="cl-seg" role="group" aria-label="Annotation drawing tools">
           <button
@@ -2068,30 +2139,116 @@ function FrameCard({
           >
             View
           </button>
-          <button type="button" className={drawTool === "point" ? "is-active" : ""} onClick={() => setDrawTool("point")}>
+          <button type="button" className={drawTool === "point" ? "is-active" : ""} onClick={() => { onSetCompareVer(null); setDrawTool("point"); }}>
             Pin
           </button>
-          <button type="button" className={drawTool === "rect" ? "is-active" : ""} onClick={() => setDrawTool("rect")}>
+          <button type="button" className={drawTool === "rect" ? "is-active" : ""} onClick={() => { onSetCompareVer(null); setDrawTool("rect"); }}>
             Box
           </button>
-          <button type="button" className={drawTool === "arrow" ? "is-active" : ""} onClick={() => setDrawTool("arrow")}>
+          <button type="button" className={drawTool === "arrow" ? "is-active" : ""} onClick={() => { onSetCompareVer(null); setDrawTool("arrow"); }}>
             Arrow
           </button>
-          <button type="button" className={drawTool === "path" ? "is-active" : ""} onClick={() => setDrawTool("path")}>
+          <button type="button" className={drawTool === "path" ? "is-active" : ""} onClick={() => { onSetCompareVer(null); setDrawTool("path"); }}>
             Draw
           </button>
-          <button type="button" className={drawTool === "step" ? "is-active" : ""} onClick={() => setDrawTool("step")}>
+          <button type="button" className={drawTool === "step" ? "is-active" : ""} onClick={() => { onSetCompareVer(null); setDrawTool("step"); }}>
             Step
           </button>
         </div>
         <span className="pf-muted pf-small">
           {drawTool
             ? drawTool === "point" || drawTool === "step"
-              ? "Click on the screen to place."
-              : "Click and drag on the screen to draw."
+              ? `Click on v${frame.version ?? 1} to place.`
+              : `Click and drag on v${frame.version ?? 1} to draw.`
             : `${openPinsCount} open (${frame.pins.length} total)${agentPinsCount > 0 ? ` · ${agentPinsCount} for agents` : ""}`}
         </span>
       </div>
+
+      {comparedRev ? (
+        <div className="pf-compare-grid" aria-label={`Side-by-side comparison v${comparedRev.version} vs v${frame.version ?? 1}`}>
+          <div className="pf-compare-pane">
+            <div className="pf-compare-head">
+              <span className="pf-badge pf-tone-warn">Before · v{comparedRev.version}</span>
+              <span className="pf-muted pf-small">{comparedRev.title} (read-only)</span>
+              {historyList.length > 1 ? (
+                <select
+                  aria-label="Choose previous version to compare"
+                  className="pf-select"
+                  style={{ width: "auto", minHeight: 22, fontSize: 11, padding: "1px 6px", marginLeft: "auto" }}
+                  value={comparedRev.version}
+                  onChange={(e) => onSetCompareVer(Number(e.target.value))}
+                >
+                  {historyList
+                    .slice()
+                    .reverse()
+                    .map((rev) => (
+                      <option key={rev.version} value={rev.version}>
+                        v{rev.version} — {rev.title}
+                      </option>
+                    ))}
+                </select>
+              ) : null}
+            </div>
+            <FrameAnnotator
+              title={`Before v${comparedRev.version}: ${comparedRev.title}`}
+              kind={comparedRev.kind}
+              html={comparedRev.html}
+              imagePath={comparedRev.imagePath}
+              pins={[]}
+              drawTool={null}
+              accentHue={hue}
+              compact
+              frameNumber={index + 1}
+              resolveImage={onResolveImage}
+            />
+          </div>
+          <div className="pf-compare-pane is-current">
+            <div className="pf-compare-head">
+              <span className="pf-badge pf-tone-ready">After · v{frame.version ?? 1} (current)</span>
+              <span className="pf-muted pf-small">Pick a tool above to annotate full-size</span>
+            </div>
+            <FrameAnnotator
+              title={`${frame.title} (${frame.key} / ${frame.criterionId})`}
+              kind={frame.kind}
+              html={frame.html}
+              imagePath={frame.imagePath}
+              pins={frame.pins}
+              drawTool={null}
+              accentHue={hue}
+              compact
+              frameNumber={index + 1}
+              onSelectPin={(pinIndex) => {
+                const id = `${index}:${pinIndex}`;
+                setOpenPin((current) => (current === id ? null : id));
+              }}
+              resolveImage={onResolveImage}
+            />
+          </div>
+        </div>
+      ) : (
+        <FrameAnnotator
+          title={`${frame.title} (${frame.key} / ${frame.criterionId})`}
+          kind={frame.kind}
+          html={frame.html}
+          imagePath={frame.imagePath}
+          pins={frame.pins}
+          draftPins={
+            pendingDraw
+              ? [{ kind: pendingDraw.kind, x: pendingDraw.x, y: pendingDraw.y, geometry: pendingDraw.geometry, text: "New annotation" }]
+              : []
+          }
+          drawTool={drawTool}
+          accentHue={hue}
+          canvasStyle={canvasStyle}
+          frameNumber={index + 1}
+          onSelectPin={(pinIndex) => {
+            const id = `${index}:${pinIndex}`;
+            setOpenPin((current) => (current === id ? null : id));
+          }}
+          onDrawComplete={(drawn) => setPendingDraw(drawn)}
+          resolveImage={onResolveImage}
+        />
+      )}
 
       {pendingDraw !== null && (
         <form
@@ -2119,6 +2276,7 @@ function FrameCard({
               "Annotation added.",
             ).then((ok) => {
               if (ok) {
+                setPinSavedReceipt(`Saved pin on Frame ${index + 1} (${frame.title} · v${frame.version ?? 1})${forAgents ? " for agents" : ""}.`);
                 setText("");
                 setSelector("");
                 setPendingDraw(null);
@@ -2166,21 +2324,45 @@ function FrameCard({
         </form>
       )}
 
+      {pinSavedReceipt ? (
+        <p className="hc-saved-rig-banner" role="status">
+          <span className="pf-badge pf-tone-ready">Saved</span>
+          <span>{pinSavedReceipt}</span>
+        </p>
+      ) : null}
+
       {frame.pins.length > 0 && (
         <ol className="pf-pin-list">
           {frame.pins.map((pin, pinIndex) => {
             const id = `${index}:${pinIndex}`;
+            const stepNumMatch = pin.kind === "step" ? /\bStep\s+(\d+)/i.exec(pin.text) : null;
+            const judgeMatch = /^\[judge:(HIGH|MEDIUM|LOW)\]\s*/i.exec(pin.text);
+            const cleanPinText = judgeMatch
+              ? pin.text.slice(judgeMatch[0].length)
+              : pin.text.replace(/^\[click\]\s*/i, "");
+            const judgeSev = judgeMatch ? judgeMatch[1]!.toLowerCase() : null;
             return (
               <li key={id} className={`${openPin === id ? "is-open" : ""}${pin.resolved ? " is-resolved" : ""}`}>
                 <div className="pf-row pf-between">
                   <div>
                     <button type="button" className="pf-link" onClick={() => setOpenPin((current) => (current === id ? null : id))}>
-                      {pin.kind && pin.kind !== "point" ? `${pin.kind} ` : "Pin "}
-                      {pinIndex + 1}
+                      {pin.kind === "step"
+                        ? `Step ${stepNumMatch ? stepNumMatch[1] : index + 1}`
+                        : pin.kind && pin.kind !== "point"
+                          ? `${pin.kind} ${pinIndex + 1}`
+                          : `Pin ${pinIndex + 1}`}
                     </button>{" "}
                     <span className="pf-muted pf-small">
                       {(pin.x * 100).toFixed(0)}% × {(pin.y * 100).toFixed(0)}%
                     </span>
+                    {judgeSev ? (
+                      <span
+                        className={`pf-badge pf-tone-${judgeSev === "high" ? "bad" : judgeSev === "medium" ? "warn" : "info"}`}
+                        style={{ marginLeft: 6 }}
+                      >
+                        Judge · {judgeSev}
+                      </span>
+                    ) : null}
                     {pin.forAgents ? (
                       <span className="pf-badge pf-tone-info" style={{ marginLeft: 6 }}>
                         for agents
@@ -2220,7 +2402,7 @@ function FrameCard({
                     {pin.resolved ? "Reopen" : "Resolve"}
                   </button>
                 </div>
-                {(openPin === id || frame.pins.length === 1 || !pin.resolved) && <p className="pf-pin-text">{pin.text}</p>}
+                {(openPin === id || frame.pins.length === 1 || !pin.resolved) && <p className="pf-pin-text">{cleanPinText}</p>}
               </li>
             );
           })}
@@ -2509,6 +2691,7 @@ function Flows({
   const [needsAttentionOnly, setNeedsAttentionOnly] = useState(false);
   const [playerMode, setPlayerMode] = useState(false);
   const [playerStep, setPlayerStep] = useState(0);
+  const [compareByFrame, setCompareByFrame] = useState<Record<number, number | null>>({});
   const [viewportPreset, setViewportPreset] = useState<ViewportPreset>("auto");
   const [name, setName] = useState("");
   const [folder, setFolder] = useState("");
@@ -2555,6 +2738,7 @@ function Flows({
 
   useEffect(() => {
     setPlayerStep(0);
+    setCompareByFrame({});
   }, [flow?.name]);
 
   const flowProposalsForActive = useMemo(
@@ -2753,10 +2937,11 @@ function Flows({
                       <button
                         key={`${flow.name}:dot:${idx}`}
                         type="button"
-                        className={`pf-chip${idx === playerStep ? " is-active" : ""}`}
+                        title={`${idx + 1}. ${fr.title}`}
+                        className={`pf-chip pf-player-chip${idx === playerStep ? " is-active" : ""}`}
                         onClick={() => setPlayerStep(idx)}
                       >
-                        {idx + 1}. {fr.title.slice(0, 14)}
+                        {idx + 1}. {fr.title}
                       </button>
                     ))}
                   </div>
@@ -2779,6 +2964,8 @@ function Flows({
                       data={data}
                       flowName={flow.name}
                       viewportPreset={viewportPreset}
+                      compareVer={compareByFrame[playerStep] ?? null}
+                      onSetCompareVer={(ver) => setCompareByFrame((cur) => ({ ...cur, [playerStep]: ver }))}
                       act={act}
                       run={run}
                       busy={busy}
@@ -2801,6 +2988,8 @@ function Flows({
                     data={data}
                     flowName={flow.name}
                     viewportPreset={viewportPreset}
+                    compareVer={compareByFrame[index] ?? null}
+                    onSetCompareVer={(ver) => setCompareByFrame((cur) => ({ ...cur, [index]: ver }))}
                     act={act}
                     run={run}
                     busy={busy}

@@ -275,7 +275,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     return projects[0]?.id ?? repo.resolveProjectId();
   };
   const server = new McpServer(
-    { name: "hillclimb", version: "0.11.0" },
+    { name: "hillclimb", version: "0.11.1" },
     {
       capabilities: {
         tools: {},
@@ -2446,19 +2446,35 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
             throw new Error("sync_filmstrip requires `frames` or a `tracePath` containing a non-empty `frames` array.");
           }
 
+          const judgeAxes =
+            judge?.axes && typeof judge.axes === "object" && !Array.isArray(judge.axes)
+              ? (judge.axes as Record<string, unknown>)
+              : null;
+          const axesSummary = judgeAxes
+            ? (["clarity", "continuity", "trust", "craft", "story_alignment"] as const)
+                .map((k) => {
+                  const v = judgeAxes[k];
+                  return typeof v === "number" && Number.isFinite(v)
+                    ? `${k === "story_alignment" ? "story" : k}:${v}`
+                    : null;
+                })
+                .filter(Boolean)
+                .join(",")
+            : "";
+
           const traceSummary = trace
             ? [
+                scoreVal !== null ? `score=${scoreVal}/10` : null,
+                axesSummary ? `axes=${axesSummary}` : null,
                 trace.completed !== undefined ? `completed=${String(trace.completed)}` : null,
-                typeof trace.steps === "number" ? `steps=${trace.steps}` : null,
                 typeof trace.backtracks === "number" && trace.backtracks > 0 ? `backtracks=${trace.backtracks}` : null,
                 typeof trace.dead_ends === "number" && trace.dead_ends > 0 ? `dead_ends=${trace.dead_ends}` : null,
-                scoreVal !== null ? `score=${scoreVal}/10` : null,
               ]
                 .filter(Boolean)
                 .join(" · ")
-            : scoreVal !== null
-              ? `score=${scoreVal}/10`
-              : "";
+            : [scoreVal !== null ? `score=${scoreVal}/10` : null, axesSummary ? `axes=${axesSummary}` : null]
+                .filter(Boolean)
+                .join(" · ");
 
           const normalizedFrames = sourceFrames.map((raw, idx) => {
             const imgPath = String(raw.imagePath ?? raw.image ?? "").trim();

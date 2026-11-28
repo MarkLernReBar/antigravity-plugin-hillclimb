@@ -3395,4 +3395,130 @@ print(json.dumps({
       rmSync(binDir, { recursive: true, force: true });
     }
   });
+
+  it("blocks low-transfer auto-verify, pre-fills guided flow-ux RigEditor defaults, and skips compiled dist/ bundles in climb.py audit", () => {
+    const repoDir = tempDir("hc-v0111-");
+    const dataDir = tempDir("hc-v0111-data-");
+    try {
+      initGitRepo(repoDir);
+      installEngine(repoDir);
+      const climbPy = join(repoDir, ".hill-climb", "engine", "climb.py");
+
+      // 1. Verify climb.py audit ignores compiled dist/ bundle regexes
+      writeFileSync(join(repoDir, "check.py"), "import app\nprint(app.value())\n", "utf8");
+      execFileSync(
+        "python3",
+        [
+          climbPy,
+          "init",
+          "bundle-audit",
+          "--goal",
+          "lift score to 10",
+          "--check",
+          "python3 -B check.py",
+          "--direction",
+          "max",
+          "--target",
+          "10",
+          "--lock",
+          "check.py",
+        ],
+        { cwd: repoDir, encoding: "utf8" },
+      );
+      writeFileSync(join(repoDir, "app.py"), "def value():\n    return 10\n", "utf8");
+      execFileSync("mkdir", ["-p", join(repoDir, "dist")]);
+      writeFileSync(
+        join(repoDir, "dist", "app.html"),
+        Array.from({ length: 20 }, (_, i) => `const r${i} = new RegExp("pattern_${i}");`).join("\n") + "\n",
+        "utf8",
+      );
+      execFileSync("python3", [climbPy, "try", "hit target with compiled bundle"], { cwd: repoDir, encoding: "utf8" });
+      const auditOut = execFileSync("python3", [climbPy, "audit", "bundle-audit", "--strict"], {
+        cwd: repoDir,
+        encoding: "utf8",
+      });
+      assert.ok(auditOut.includes("0 regexes"), `Expected compiled dist/ regexes to be skipped, got:\n${auditOut}`);
+
+      // 2. Verify auto-track refuses to mark an outcome green verified when lowTransferWarning is active
+      const db = openDatabase(dataDir);
+      const repo = createRepository(db);
+      repo.registerProject({ id: "honest-proj", name: "Honest", directory: repoDir });
+      const tracker = createAutoTracker(repo);
+      const scanned = scanProjectClimbs(repoDir, { force: true });
+      const lowTransferScan = {
+        ...scanned,
+        climbs: scanned.climbs.map((c) => ({
+          ...c,
+          verdict: "bar-reached" as const,
+          holdout: "python3 -B check.py --holdout",
+          holdoutGain: 0.03,
+          transferRatio: 0.16,
+          health: {
+            stallWarning: null,
+            thrashWarning: null,
+            notesWarning: null,
+            probeWarning: null,
+            branchWarning: null,
+            holdoutCheckpointWarning: null,
+            overfitWarning: null,
+            lowTransferWarning: "LOW TRANSFER WARNING: only 16% of visible gain transferred to blind holdout.",
+          },
+        })),
+      };
+      const synced = tracker.syncScannedClimbs("honest-proj", lowTransferScan);
+      const key = synced.climbs[0]!.outcomeKey;
+      const view = repo.view("honest-proj");
+      assert.equal(
+        view.ranked.find((r) => r.key === key)?.signal,
+        "unverified",
+        "Low-transfer bar-reached climb must NOT auto-verify outcome to green verified",
+      );
+      const ev = view.evidence.filter((e) => e.key === key);
+      assert.ok(
+        ev.some((e) => e.kind === "note" && /NOT auto-verified|LOW TRANSFER/i.test(e.text)),
+        "Must record caution note evidence explaining why auto-verify was blocked",
+      );
+      db.close();
+
+      // 3. Verify RigEditor draftForKit pre-fills starter defaults & covers for flow-ux without guessing CLI commands
+      const flowKit = kitById("flow-ux");
+      assert.ok(flowKit, "flow-ux kit must be bundled");
+      const sampleOutcome: Outcome = {
+        key: "CHECKOUT-UX",
+        goalKey: "G-1",
+        version: 1,
+        title: "First-time buyer completes checkout",
+        story: "As a buyer, I finish checkout cleanly.",
+        criteria: [{ id: "c1", given: "a full cart", when: "paying", then: "confirmation displays cleanly" }],
+        dependsOn: [],
+        rank: 1,
+        recheckDays: null,
+        availability: "active",
+        availabilityReason: null,
+        deferredUntil: null,
+        tags: [],
+        created: "2026-01-01T00:00:00Z",
+        updated: "2026-01-01T00:00:00Z",
+      };
+      const prefilled = draftForKit(emptyDraft("repo"), flowKit, sampleOutcome);
+      assert.equal(prefilled.target, "8.0");
+      assert.equal(prefilled.minGain, "0.15");
+      assert.equal(prefilled.dataDir, ".hill-climb/checkout-ux");
+      assert.equal(prefilled.covers["c1"], true);
+      const built = buildRig(prefilled, sampleOutcome, null, flowKit);
+      assert.equal(built.errors.length, 0, `Prefilled flow-ux draft must save cleanly: ${JSON.stringify(built.errors)}`);
+      assert.ok(built.rig && built.rig.engine === "repo");
+
+      // Switching kits must replace previous kit's starter defaults (never carry stale 8.0 / run_flows.py)
+      const corrKit = kitById("correctness");
+      assert.ok(corrKit, "correctness kit must be bundled");
+      const switched = draftForKit(prefilled, corrKit, sampleOutcome);
+      assert.equal(switched.target, "1.0");
+      assert.equal(switched.minGain, "0.01");
+      assert.ok(switched.candidate.includes("run_eval.py"), `Expected switched candidate to use run_eval.py, got ${switched.candidate}`);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -35,6 +35,7 @@ export interface FrameAnnotatorProps {
   accentHue?: number;
   canvasStyle?: React.CSSProperties;
   compact?: boolean;
+  frameNumber?: number;
   openPinId?: string | null;
   onSelectPin?: (pinIndex: number) => void;
   onDrawComplete?: (drawn: DrawnAnnotation) => void;
@@ -62,6 +63,7 @@ export function FrameAnnotator(props: FrameAnnotatorProps): JSX.Element {
     accentHue = 220,
     canvasStyle,
     compact = false,
+    frameNumber,
     onSelectPin,
     onDrawComplete,
     resolveImage,
@@ -316,26 +318,33 @@ export function FrameAnnotator(props: FrameAnnotatorProps): JSX.Element {
         ) : null}
       </svg>
 
-      {pins.map((pin, idx) => (
-        <button
-          key={`p:${idx}`}
-          type="button"
-          className={`pf-pin${pin.resolved ? " is-resolved" : ""}${pin.forAgents ? " is-agent" : ""}`}
-          style={{
-            left: `${(clamp01(pin.x) * 100).toFixed(2)}%`,
-            top: `${(clamp01(pin.y) * 100).toFixed(2)}%`,
-            borderColor: pin.resolved ? undefined : `hsl(${accentHue} 65% 45%)`,
-          }}
-          title={`${pin.forAgents ? "[for agents] " : ""}${pin.resolved ? "[resolved] " : ""}${pin.text}`}
-          aria-label={`Pin ${idx + 1}: ${pin.text}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onSelectPin?.(idx);
-          }}
-        >
-          {pin.kind === "step" ? `S${idx + 1}` : idx + 1}
-        </button>
-      ))}
+      {pins.map((pin, idx) => {
+        const stepMatch = pin.kind === "step" ? /\bStep\s+(\d+)/i.exec(pin.text) : null;
+        const badgeLabel =
+          pin.kind === "step"
+            ? `S${stepMatch ? stepMatch[1] : (frameNumber ?? idx + 1)}`
+            : String(idx + 1);
+        return (
+          <button
+            key={`p:${idx}`}
+            type="button"
+            className={`pf-pin${pin.resolved ? " is-resolved" : ""}${pin.forAgents ? " is-agent" : ""}`}
+            style={{
+              left: `${(clamp01(pin.x) * 100).toFixed(2)}%`,
+              top: `${(clamp01(pin.y) * 100).toFixed(2)}%`,
+              borderColor: pin.resolved ? undefined : `hsl(${accentHue} 65% 45%)`,
+            }}
+            title={`${pin.forAgents ? "[for agents] " : ""}${pin.resolved ? "[resolved] " : ""}${pin.text}`}
+            aria-label={`Pin ${idx + 1}: ${pin.text}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectPin?.(idx);
+            }}
+          >
+            {badgeLabel}
+          </button>
+        );
+      })}
 
       {draftPins.map((pin, idx) => (
         <span
@@ -344,7 +353,7 @@ export function FrameAnnotator(props: FrameAnnotatorProps): JSX.Element {
           style={{ left: `${(clamp01(pin.x) * 100).toFixed(2)}%`, top: `${(clamp01(pin.y) * 100).toFixed(2)}%` }}
           title={pin.text}
         >
-          {pin.kind === "step" ? `S${idx + 1}` : idx + 1}
+          {pin.kind === "step" ? `S${frameNumber ?? pins.length + idx + 1}` : pins.length + idx + 1}
         </span>
       ))}
     </div>

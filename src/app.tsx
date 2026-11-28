@@ -21,7 +21,7 @@ import type {
   SavedViewFilterDto,
   SearchHitDto,
 } from "./view-props.js";
-import { RigEditor } from "./ui/RigEditor.js";
+import { kitById, RigEditor } from "./ui/RigEditor.js";
 import { TreeView } from "./ui/TreeView.js";
 import { OutcomeDrawer } from "./ui/OutcomeDrawer.js";
 import { Portfolio, type PromotionPreviewRow } from "./ui/Portfolio.js";
@@ -280,9 +280,10 @@ function HillClimbApp() {
     outcome: Outcome;
     existing: Rig | null;
     engine: "repo" | "search";
-    resolve: () => void;
+    resolve: (summary?: string) => void;
     reject: (error: Error) => void;
   } | null>(null);
+  const [createRequest, setCreateRequest] = useState<{ kind: "goal" | "outcome"; goal: string | null; nonce: number } | null>(null);
   const initialLoadedRef = useRef<{ projectId: string; track: string } | null>(null);
 
   const [confirmDecision, setConfirmDecision] = useState<{
@@ -580,7 +581,7 @@ function HillClimbApp() {
 
   // Connect once using the MCP Apps SDK
   useEffect(() => {
-    const app = new App({ name: "Hill Climb", version: "0.11.0" }, {});
+    const app = new App({ name: "Hill Climb", version: "0.11.1" }, {});
     appRef.current = app;
 
     const applyThemeFromContext = (ctx: ReturnType<App["getHostContext"]>) => {
@@ -904,11 +905,11 @@ function HillClimbApp() {
   );
 
   const configure = useCallback(
-    async (key: string, engine: "repo" | "search") => {
+    async (key: string, engine: "repo" | "search"): Promise<string | void> => {
       const outcome = tree?.outcomes.find((item) => item.key === key);
       if (!outcome) throw new Error("Refresh the outcome before configuring a verifier.");
       const res = await callTool<{ rig: Rig | null }>("app_get_rig", { projectId: project, key, engine });
-      await new Promise<void>((resolve, reject) => {
+      return new Promise<string | void>((resolve, reject) => {
         setEditor({ outcome, engine, existing: res.rig, resolve, reject });
       });
     },
@@ -923,7 +924,7 @@ function HillClimbApp() {
         if (!outcome) throw new Error("Refresh the outcome before configuring a verifier.");
         try {
           await new Promise<void>((resolve, reject) => {
-            setEditor({ outcome, engine, existing: null, resolve, reject });
+            setEditor({ outcome, engine, existing: null, resolve: () => resolve(), reject });
           });
         } catch (err) {
           if (errMsg(err) === "cancelled") throw new Error("cancelled");
@@ -1365,7 +1366,7 @@ function HillClimbApp() {
             type="button"
             className="hill-nav-btn"
             aria-current={page === "climbs" ? "page" : undefined}
-            onClick={() => setPage("climbs")}
+            onClick={() => { setSelected(null); setPage("climbs"); }}
           >
             Climbs
             {(repoClimbs?.currentCount ?? 0) > 0 ? (
@@ -1376,7 +1377,7 @@ function HillClimbApp() {
             type="button"
             className="hill-nav-btn"
             aria-current={page === "inbox" ? "page" : undefined}
-            onClick={() => setPage("inbox")}
+            onClick={() => { setSelected(null); setPage("inbox"); }}
           >
             Decisions
             {currentInboxCount > 0 ? <span className="hill-nav-badge">{currentInboxCount}</span> : null}
@@ -1385,7 +1386,7 @@ function HillClimbApp() {
             type="button"
             className="hill-nav-btn"
             aria-current={page === "flows" ? "page" : undefined}
-            onClick={() => setPage("flows")}
+            onClick={() => { setSelected(null); setPage("flows"); }}
           >
             Flows
           </button>
@@ -1468,6 +1469,12 @@ function HillClimbApp() {
                 engine={editor.engine}
                 existing={editor.existing}
                 outcome={editor.outcome}
+                suggestedKit={
+                  editor.engine === "repo" &&
+                  tree.flows.some((f) => f.frames.some((fr) => fr.key === editor.outcome.key))
+                    ? "flow-ux"
+                    : null
+                }
                 onClose={() => {
                   const pending = editor;
                   setEditor(null);
@@ -1482,7 +1489,36 @@ function HillClimbApp() {
                     rig,
                   });
                   setEditor(null);
-                  pending.resolve();
+                  let kitTitle = rig.engine === "search" ? "Evolutionary search" : "Repo verifier";
+                  let kitId: string | null = null;
+                  if (rig.engine === "repo" && rig.preflight) {
+                    const m = /--kit\s+([^\s'"]+)/.exec(rig.preflight);
+                    const foundKit = m ? kitById(m[1]!) : null;
+                    if (foundKit) {
+                      kitTitle = `${foundKit.title} (${foundKit.id})`;
+                      kitId = foundKit.id;
+                    }
+                  }
+                  const dirMax = rig.engine === "repo" ? rig.direction === "max" : rig.higherIsBetter;
+                  const dirGlyph = dirMax ? "≥" : "≤";
+                  const dirLabel = dirMax ? "higher is better" : "lower is better";
+                  const scale = kitId === "flow-ux" ? "/10" : "";
+                  let activeGuards = 0;
+                  if (rig.engine === "repo") {
+                    const kitMeta = kitId ? kitById(kitId) : null;
+                    if (kitMeta && rig.guard.some((g) => g.includes("--all-guards"))) {
+                      activeGuards = kitMeta.guards.length;
+                    } else {
+                      activeGuards = rig.guard.length;
+                    }
+                  }
+                  const guardLabel = activeGuards > 0 ? ` + ${activeGuards} guard${activeGuards === 1 ? "" : "s"}` : "";
+                  const coveredText =
+                    rig.criterionIds && rig.criterionIds.length > 0
+                      ? ` · verifies ${rig.criterionIds.join(", ")}`
+                      : "";
+                  const summary = `${kitTitle} · target ${dirGlyph} ${rig.target}${scale} (${dirLabel})${guardLabel}${coveredText}`;
+                  pending.resolve(summary);
                   setNotice("Verifier saved.");
                 }}
               />
@@ -1529,6 +1565,8 @@ function HillClimbApp() {
                 onOpenFlow={handleOpenFlow}
                 onOpenInbox={() => setPage("inbox")}
                 onOpenImport={() => void openImportModal()}
+                createRequest={createRequest}
+                onClearCreateRequest={() => setCreateRequest(null)}
               />
             ) : page === "climbs" ? (
               <RepoClimbsView
@@ -1567,7 +1605,10 @@ function HillClimbApp() {
                 page={page}
                 data={tree}
                 act={act}
-                select={setSelected}
+                select={(key) => {
+                  if (key) handleOpenOutcomeFromClimb(key);
+                  else setSelected(null);
+                }}
                 chooseTrack={setTrack}
                 track={track}
                 preview={preview}
@@ -1597,6 +1638,11 @@ function HillClimbApp() {
                 configure={configure}
                 live={live}
                 onOpenFlow={handleOpenFlow}
+                onAddOutcome={(goalKey) => {
+                  setSelected(null);
+                  setPage("tree");
+                  setCreateRequest({ kind: "outcome", goal: goalKey, nonce: Date.now() });
+                }}
                 projectDirectory={currentProjectDirectory}
                 attachedContextId={attachedContext?.id ?? null}
                 onAttachContext={canAttachContext ? handleAttachContext : undefined}

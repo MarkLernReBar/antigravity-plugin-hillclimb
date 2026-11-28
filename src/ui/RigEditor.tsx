@@ -318,22 +318,72 @@ export function emptyDraft(engine: 'repo' | 'search'): Draft {
   }
 }
 
-/** Choosing a kit sets what the kit decides: direction, guards, repeats, meaning. */
-export function draftForKit(draft: Draft, kit: KitMeta): Draft {
+const KIT_DEFAULTS: Record<string, { target: string; minGain: string; runner: string }> = {
+  'flow-ux': { target: '8.0', minGain: '0.15', runner: 'run_flows.py' },
+  correctness: { target: '1.0', minGain: '0.01', runner: 'run_eval.py' },
+  retrieval: { target: '0.85', minGain: '0.01', runner: 'run_eval.py' },
+  'agent-outcomes': { target: '0.9', minGain: '0.01', runner: 'run_eval.py' },
+  'latency-cost': { target: '100', minGain: '2%', runner: 'run_bench.py' },
+  tuning: { target: '0.85', minGain: '0.01', runner: 'run_eval.py' },
+}
+
+function outcomeSlug(key: string): string {
+  return (
+    key
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'ux-flow'
+  )
+}
+
+export function starterKitInputs(kit: KitMeta, outcome?: Outcome): { dataDir: string; candidate: string; holdoutCandidate: string } {
+  const slug = outcome ? outcomeSlug(outcome.key) : kit.id
+  const defaults = KIT_DEFAULTS[kit.id] ?? { target: '', minGain: '0', runner: 'run_eval.py' }
+  const dataDir = `.hill-climb/${slug}`
+  return {
+    dataDir,
+    candidate: `python3 ${dataDir}/${defaults.runner} --split dev`,
+    holdoutCandidate: `python3 ${dataDir}/${defaults.runner} --split holdout`,
+  }
+}
+
+/** Choosing a kit sets what the kit decides: direction, guards, repeats, meaning, and starter defaults. */
+export function draftForKit(draft: Draft, kit: KitMeta, outcome?: Outcome): Draft {
   const guards: Record<string, boolean> = {}
   for (const guard of kit.guards) guards[guard] = true
+  const defaults = KIT_DEFAULTS[kit.id]
+  const starter = outcome ? starterKitInputs(kit, outcome) : null
+  const prevKit = draft.kit ? kitById(draft.kit) : null
+  const prevDefaults = prevKit ? KIT_DEFAULTS[prevKit.id] : undefined
+  const prevStarter = prevKit && outcome ? starterKitInputs(prevKit, outcome) : null
+  const switchingKit = prevKit !== null && prevKit.id !== kit.id
+  const hasCovered = Object.values(draft.covers).some(Boolean)
+  const covers =
+    !hasCovered && outcome && outcome.criteria.length > 0
+      ? Object.fromEntries(outcome.criteria.map((c) => [c.id, true]))
+      : draft.covers
+  const replaceTarget = draft.target.trim() === '' || (switchingKit && prevDefaults !== undefined && draft.target.trim() === prevDefaults.target)
+  const replaceMinGain = draft.minGain === '' || draft.minGain === '0' || (switchingKit && prevDefaults !== undefined && draft.minGain.trim() === prevDefaults.minGain)
+  const replaceDataDir = draft.dataDir.trim() === '' || (switchingKit && prevStarter !== null && draft.dataDir.trim() === prevStarter.dataDir)
+  const replaceCandidate = draft.candidate.trim() === '' || (switchingKit && prevStarter !== null && draft.candidate.trim() === prevStarter.candidate)
+  const replaceHoldout = draft.holdoutCandidate.trim() === '' || (switchingKit && prevStarter !== null && draft.holdoutCandidate.trim() === prevStarter.holdoutCandidate)
   return {
     ...draft,
     kit: kit.id,
     engine: 'repo',
     direction: kit.direction,
     guards,
+    covers,
     // A kit's adapter always prints a number the score must contain; that is a
     // required observation, never the failure-count reading.
     scoreMode: 'numeric',
     scoreModeChosen: true,
     runs: String(kit.repeats.runs),
-    minGain: draft.minGain === '' ? '0' : draft.minGain,
+    target: replaceTarget && defaults ? defaults.target : draft.target,
+    minGain: replaceMinGain && defaults ? defaults.minGain : draft.minGain === '' ? '0' : draft.minGain,
+    dataDir: replaceDataDir && starter ? starter.dataDir : draft.dataDir,
+    candidate: replaceCandidate && starter ? starter.candidate : draft.candidate,
+    holdoutCandidate: replaceHoldout && starter ? starter.holdoutCandidate : draft.holdoutCandidate,
   }
 }
 
@@ -770,6 +820,7 @@ interface Spec {
   key: keyof Draft & string
   label: string
   hint?: string
+  placeholder?: string
   kind?: 'input' | 'textarea' | 'select'
   rows?: number
   type?: 'text' | 'number'
@@ -809,6 +860,7 @@ function Control(props: { spec: Spec; draft: Draft; errors: readonly FieldError[
         <input
           {...common}
           type={spec.type ?? 'text'}
+          placeholder={spec.placeholder}
           {...(spec.min === undefined ? {} : { min: spec.min })}
           {...(spec.step === undefined ? {} : { step: spec.step })}
           value={value}
@@ -826,10 +878,10 @@ function Control(props: { spec: Spec; draft: Draft; errors: readonly FieldError[
 }
 
 const PROJECT_FIELDS: readonly Spec[] = [
-  { key: 'dataDir', label: 'Project data directory', hint: 'Holds your kit.json (data.sample false, baseline.fixture, knownBad fixtures), the manifest and the holdout. The kit folder itself is refused.' },
-  { key: 'holdoutPath', label: 'Holdout manifest (optional override)', hint: 'Defaults to the kit’s holdout name inside the data directory.' },
-  { key: 'candidate', label: 'Validation candidate command', hint: 'The project command that writes validation JSON rows to stdout.' },
-  { key: 'holdoutCandidate', label: 'Held-out candidate command', hint: 'Used only by the holdout invocation; the preflight never runs it.' },
+  { key: 'dataDir', label: 'Project data directory', placeholder: '.hill-climb/my-flow', hint: 'Folder with your manifest, holdout, and fixtures (never the packaged sample folder).' },
+  { key: 'holdoutPath', label: 'Holdout manifest (optional override)', placeholder: 'holdout.json', hint: 'Defaults to the kit’s holdout file inside the data directory.' },
+  { key: 'candidate', label: 'Validation candidate command', placeholder: 'python3 .hill-climb/my-flow/run_flows.py --split dev', hint: 'Writes validation JSONL rows to stdout.' },
+  { key: 'holdoutCandidate', label: 'Held-out candidate command', placeholder: 'python3 .hill-climb/my-flow/run_flows.py --split holdout', hint: 'Used only by blind holdout checks.' },
 ]
 
 const MANUAL_FIELDS: readonly Spec[] = [
@@ -898,6 +950,10 @@ const SEARCH_FIELDS: readonly Spec[] = [
 
 export function RigFields(props: RigFieldsProps): React.ReactElement {
   const { outcome, draft, kit, kits, errors, onChange, onCover, onGuard, onKit } = props
+  const [pickingKit, setPickingKit] = useState(kit === null)
+  useEffect(() => {
+    if (kit === null) setPickingKit(true)
+  }, [kit])
   const inputs = inputsOf(draft)
   const commands = kit === null ? null : kitCommands(kit, inputs)
   const guards = kit === null ? [] : selectedGuards(draft, kit)
@@ -910,103 +966,231 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
           ...(commands.holdout === null ? [] : ([['Holdout', commands.holdout]] as Array<[string, string]>)),
           ['Preflight', commands.preflight],
         ]
+  const hasAdvancedError = errors.some((e) => ['dataDir', 'holdoutPath', 'candidate', 'holdoutCandidate', 'guards', 'runs', 'maxSteps', 'maxHours'].includes(e.field))
 
   return (
     <>
       <p className="hc-hint">
-        These checks apply to version {outcome.version} of the contract. Start from what should improve; the check has to
-        be shown to detect a worse candidate before a run is worth its cost.
+        Applies to v{outcome.version} of <code>{outcome.key}</code>. Choose a measurement kit and set the passing bar.
       </p>
 
       <fieldset className="hc-step">
-        <legend>1 · What should improve</legend>
-        <div role="radiogroup" aria-label="Measurement kit" className="hc-kits">
-          {kits.map((option) => (
-            <label key={option.id} className="hc-kit-option">
-              <input
-                type="radio"
-                name="kit"
-                value={option.id}
-                checked={draft.kit === option.id}
-                aria-describedby={`kit-${option.id}-hint`}
-                onChange={() => onKit(option.id)}
-              />
+        <legend>1 · Measurement kit</legend>
+        {kit !== null && !pickingKit ? (
+          <div className="hc-kit-summary-bar" role="radiogroup" aria-label="Selected measurement kit">
+            <label className="hc-kit-summary-selected">
+              <input type="radio" name="kit" value={kit.id} checked readOnly />
               <span>
-                <strong>{option.title}</strong>
-                <small id={`kit-${option.id}-hint`}>
-                  {option.metricLabel} ({option.unit}), {option.direction === 'max' ? 'higher' : 'lower'} is better.
-                </small>
+                <strong>{kit.title}</strong>{' '}
+                <span className="hc-hint">
+                  ({kit.id}) · {kit.metricLabel} ({kit.direction === 'max' ? 'higher' : 'lower'} is better)
+                </span>
               </span>
             </label>
-          ))}
-          <label className="hc-kit-option">
-            <input type="radio" name="kit" value="" checked={draft.kit === ''} onChange={() => onKit('')} />
-            <span>
-              <strong>No kit — configure by hand</strong>
-              <small>Keep an existing verifier, or write the commands yourself.</small>
-            </span>
-          </label>
-        </div>
+            <button type="button" className="hc-btn" onClick={() => setPickingKit(true)}>
+              Change kit
+            </button>
+          </div>
+        ) : (
+          <div role="radiogroup" aria-label="Measurement kit" className="hc-kits">
+            {kits.map((option) => (
+              <label key={option.id} className="hc-kit-option">
+                <input
+                  type="radio"
+                  name="kit"
+                  value={option.id}
+                  checked={draft.kit === option.id}
+                  aria-describedby={`kit-${option.id}-hint`}
+                  onClick={() => {
+                    if (draft.kit === option.id) setPickingKit(false)
+                  }}
+                  onChange={() => {
+                    onKit(option.id)
+                    setPickingKit(false)
+                  }}
+                />
+                <span>
+                  <strong>{option.title}</strong>
+                  <small id={`kit-${option.id}-hint`}>
+                    {option.metricLabel} ({option.unit}), {option.direction === 'max' ? 'higher' : 'lower'} is better.
+                  </small>
+                </span>
+              </label>
+            ))}
+            <label className="hc-kit-option hc-kit-option-wide">
+              <input type="radio" name="kit" value="" checked={draft.kit === ''} onChange={() => onKit('')} />
+              <span>
+                <strong>No kit — configure by hand</strong>
+                <small>Keep an existing verifier, or write the commands yourself.</small>
+              </span>
+            </label>
+          </div>
+        )}
         {errorOf(errors, 'kit') === null ? null : (
           <p className="hc-field-error" role="alert">
             {errorOf(errors, 'kit')}
           </p>
         )}
         {kit === null ? null : (
-          <div className="hc-kit-detail">
-            <p>{kit.summary}</p>
-            <p>
-              <strong>What counts as a real measured win:</strong> {kit.goal}
-            </p>
-            <p className="hc-hint">
-              <strong>Bar:</strong> {kit.targetGuidance}
-            </p>
-            <p className="hc-hint">
-              <strong>The kit’s own fixture baseline</strong> is {kit.baseline.expected ?? 'not stated'} {kit.unit} on{' '}
-              <code>{kit.baseline.fixture}</code>. That number proves the adapter works; it is not your project’s baseline.
-            </p>
-            <p className="hc-hint">
-              <strong>Known-bad controls the kit ships:</strong>{' '}
-              {kit.knownBad.map((control) => `${control.id} (${control.expect}${control.guard === undefined ? '' : `, ${control.guard}`})`).join(', ')}.
-            </p>
-            <p className="hc-hint">
-              <strong>Repeats:</strong> {kit.repeats.runs} runs, spread at most {kit.repeats.maxSpread}. {kit.repeats.why}
-            </p>
-            <p className="hc-hint">{kit.notes}</p>
-          </div>
+          <p className="hc-hint" style={{ margin: '6px 0 0' }}>
+            {kit.summary}
+          </p>
         )}
       </fieldset>
 
       {kit !== null ? (
-        <fieldset className="hc-step">
-          <legend>2 · Your project’s data</legend>
-          <p className="hc-hint">
-            The kit ships a packaged example (<code>{kit.data.label}</code>) and the CLI refuses it as project data unless
-            someone passes <code>--allow-sample</code>. Name your own data directory instead: a verifier pointed at the
-            sample proves the command runs, never that the project got better.
-          </p>
-          {PROJECT_FIELDS.map((spec) => (
-            <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
-          ))}
-          <Control spec={{ key: 'kitRoot', label: 'Kit install directory', hint: `Where the kit tree is copied in the project (default ${DEFAULT_KIT_ROOT}).` }} draft={draft} errors={errors} onChange={onChange} />
-          <fieldset className="hc-substep">
-            <legend>Guards that must stay true</legend>
-            {kit.guards.map((guard) => (
-              <label key={guard} className="hc-radio">
-                <input type="checkbox" name={`guard-${guard}`} checked={draft.guards[guard] === true} onChange={(event) => onGuard(guard, event.target.checked)} />
-                <span>
-                  {guard}
-                  <small>{kit.guardDetails?.[guard] === undefined ? '' : ` ${kit.guardDetails[guard]}`}</small>
-                </span>
-              </label>
-            ))}
-            {errorOf(errors, 'guards') === null ? null : (
-              <p className="hc-field-error" role="alert">
-                {errorOf(errors, 'guards')}
-              </p>
-            )}
+        <>
+          <fieldset className="hc-step">
+            <legend>2 · Target bar &amp; acceptance checks</legend>
+            <div className="hc-grid">
+              <Control
+                spec={{
+                  key: 'target',
+                  label: `Target score (${kit.direction === 'max' ? 'minimum passing bar' : 'maximum ceiling'})`,
+                  type: 'number',
+                  step: 'any',
+                  placeholder: KIT_DEFAULTS[kit.id]?.target ?? '',
+                  hint: `${kit.metricLabel} (${kit.unit}) · ${kit.direction === 'max' ? 'higher' : 'lower'} is better.`,
+                }}
+                draft={draft}
+                errors={errors}
+                onChange={onChange}
+              />
+              <Control
+                spec={{
+                  key: 'minGain',
+                  label: 'Minimum step gain',
+                  hint: 'Noise floor required to keep an edit.',
+                }}
+                draft={draft}
+                errors={errors}
+                onChange={onChange}
+              />
+            </div>
+            {outcome.criteria.length > 0 ? (
+              <div style={{ marginTop: 8 }}>
+                <p className="hc-hint" style={{ margin: '0 0 4px' }}>
+                  <strong>Criteria verified when target &amp; all {guards.length} hard guards pass:</strong>
+                </p>
+                <ul className="hc-criteria-pick">
+                  {outcome.criteria.map((criterion) => (
+                    <li key={criterion.id}>
+                      <label className="hc-radio">
+                        <input
+                          type="checkbox"
+                          name={`covers-${criterion.id}`}
+                          checked={draft.covers[criterion.id] === true}
+                          onChange={(event) => onCover(criterion.id, event.target.checked)}
+                        />
+                        <span>
+                          <code>{criterion.id}</code> {criterion.then}
+                        </span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+                {errorOf(errors, 'covers') === null ? null : (
+                  <p className="hc-field-error" role="alert">
+                    {errorOf(errors, 'covers')}
+                  </p>
+                )}
+              </div>
+            ) : null}
+            <p className="hc-hint" style={{ margin: '8px 0 0' }}>
+              <strong>Hard guards ({guards.length}/{kit.guards.length} active):</strong> {guards.join(', ')}
+            </p>
+            <p className="hc-hint" style={{ margin: '4px 0 0' }}>
+              <strong>Preflight readiness:</strong> starter suite layout pre-configured at <code>{inputs.dataDir || `.hill-climb/${outcomeSlug(outcome.key)}`}</code> (preflight verifies manifest, blind holdout, and {kit.knownBad.length} known-bad controls before climbing).
+            </p>
           </fieldset>
-        </fieldset>
+
+          <details className="hc-disclosure-box" open={hasAdvancedError ? true : undefined}>
+            <summary>
+              <span>Advanced · project paths, guards, commands &amp; allowance</span>
+              <span className="hc-hint">{generated.length} commands</span>
+            </summary>
+            <div className="hc-row-actions" style={{ justifyContent: 'space-between', alignItems: 'center', margin: '6px 0' }}>
+              <p className="hc-hint" style={{ margin: 0 }}>
+                Edit paths or runner commands if your repo stores this suite elsewhere.
+              </p>
+              <button type="button" className="hc-btn" onClick={() => onChange(starterKitInputs(kit, outcome))}>
+                Reset starter layout
+              </button>
+            </div>
+            {PROJECT_FIELDS.map((spec) => (
+              <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
+            ))}
+            <Control spec={{ key: 'kitRoot', label: 'Kit install directory', hint: `Where the kit tree is copied in the project (default ${DEFAULT_KIT_ROOT}).` }} draft={draft} errors={errors} onChange={onChange} />
+            <fieldset className="hc-substep">
+              <legend>Guards that must stay true</legend>
+              {kit.guards.map((guard) => (
+                <label key={guard} className="hc-radio">
+                  <input type="checkbox" name={`guard-${guard}`} checked={draft.guards[guard] === true} onChange={(event) => onGuard(guard, event.target.checked)} />
+                  <span>
+                    {guard}
+                    <small>{kit.guardDetails?.[guard] === undefined ? '' : ` ${kit.guardDetails[guard]}`}</small>
+                  </span>
+                </label>
+              ))}
+              {errorOf(errors, 'guards') === null ? null : (
+                <p className="hc-field-error" role="alert">
+                  {errorOf(errors, 'guards')}
+                </p>
+              )}
+            </fieldset>
+            <div className="hc-grid" style={{ marginTop: 8 }}>
+              {ALLOWANCE.filter((s) => s.key !== 'minGain').map((spec) => (
+                <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
+              ))}
+            </div>
+            <label className="hc-toggle" htmlFor="paired">
+              <input id="paired" name="paired" type="checkbox" checked={draft.paired} onChange={(event) => onChange({ paired: event.target.checked })} />
+              Paired measurement
+            </label>
+            <label className="hc-toggle" htmlFor="hard">
+              <input id="hard" name="hard" type="checkbox" checked={draft.hard} onChange={(event) => onChange({ hard: event.target.checked })} />
+              Hard stop at limit
+            </label>
+            <Control
+              spec={{
+                key: 'after',
+                label: 'At the bar',
+                kind: 'select',
+                options: [
+                  ['stop', 'stop'],
+                  ['raise', 'raise the bar and continue'],
+                ],
+              }}
+              draft={draft}
+              errors={errors}
+              onChange={onChange}
+            />
+            <dl className="hc-commands" style={{ marginTop: 8 }}>
+              {generated.map(([label, command]) => (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  <dd>
+                    <code>{command}</code>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+            <div className="hc-budget" aria-label="What this run may spend">
+              <h4>What this run may spend</h4>
+              <dl>
+                {budgetPreview(draft, kit).map((line) => (
+                  <div key={line.label} className={line.known ? 'hc-budget-row' : 'hc-budget-row is-unknown'}>
+                    <dt>{line.label}</dt>
+                    <dd>
+                      {line.detail}
+                      {line.known ? null : <span className="hc-badge hc-badge-unknown">unknown</span>}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          </details>
+        </>
       ) : (
         <fieldset className="hc-step">
           <legend>2 · The verifier</legend>
@@ -1079,21 +1263,23 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
         </fieldset>
       )}
 
-      {outcome.criteria.length === 0 ? null : (
+      {kit === null && outcome.criteria.length > 0 ? (
         <fieldset className="hc-step">
           <legend>3 · What this verifier covers</legend>
           <p className="hc-hint">The run binds this contract version’s criteria. Tick the ones these checks actually cover.</p>
           <ul className="hc-criteria-pick">
             {outcome.criteria.map((criterion) => (
               <li key={criterion.id}>
-                <label>
+                <label className="hc-radio">
                   <input
                     type="checkbox"
                     name={`covers-${criterion.id}`}
                     checked={draft.covers[criterion.id] === true}
                     onChange={(event) => onCover(criterion.id, event.target.checked)}
-                  />{' '}
-                  <code>{criterion.id}</code> {criterion.then}
+                  />
+                  <span>
+                    <code>{criterion.id}</code> {criterion.then}
+                  </span>
                 </label>
               </li>
             ))}
@@ -1104,79 +1290,61 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
             </p>
           )}
         </fieldset>
-      )}
+      ) : null}
 
-      {kit === null ? null : (
+      {kit === null ? (
         <fieldset className="hc-step">
-          <legend>4 · The commands this saves</legend>
-          <p className="hc-hint">
-            Generated from the kit’s own CLI and the paths above. The preflight is recorded here; the worker runs it before{' '}
-            <code>init</code>, and only its exit status and output prove the check.
-          </p>
-          <dl className="hc-commands">
-            {generated.map(([label, command]) => (
-              <div key={label}>
-                <dt>{label}</dt>
-                <dd>
-                  <code>{command}</code>
-                </dd>
-              </div>
+          <legend>{outcome.criteria.length === 0 ? '3' : '4'} · Target &amp; allowance</legend>
+          <div className="hc-grid">
+            <Control spec={{ key: 'target', label: 'Target score (the bar)', type: 'number', step: 'any', placeholder: 'e.g. 0.90' }} draft={draft} errors={errors} onChange={onChange} />
+            {ALLOWANCE.map((spec) => (
+              <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
             ))}
-          </dl>
+          </div>
+          {draft.engine === 'repo' ? (
+            <>
+              <label className="hc-toggle" htmlFor="paired">
+                <input id="paired" name="paired" type="checkbox" checked={draft.paired} onChange={(event) => onChange({ paired: event.target.checked })} />
+                Paired measurement
+              </label>
+              <p className="hc-hint">Score each step against the incumbent in alternating runs, for checks the machine’s load moves.</p>
+              <label className="hc-toggle" htmlFor="hard">
+                <input id="hard" name="hard" type="checkbox" checked={draft.hard} onChange={(event) => onChange({ hard: event.target.checked })} />
+                Hard stop
+              </label>
+              <p className="hc-hint">Stop exactly at the step or hour limit. Unchecked, those limits are soft: past them, only steps that still gain are allowed.</p>
+              <Control
+                spec={{
+                  key: 'after',
+                  label: 'At the bar',
+                  kind: 'select',
+                  options: [
+                    ['stop', 'stop'],
+                    ['raise', 'raise the bar and continue'],
+                  ],
+                }}
+                draft={draft}
+                errors={errors}
+                onChange={onChange}
+              />
+            </>
+          ) : null}
+          <div className="hc-budget" aria-label="What this run may spend">
+            <h4>What this run may spend</h4>
+            <dl>
+              {budgetPreview(draft, kit).map((line) => (
+                <div key={line.label} className={line.known ? 'hc-budget-row' : 'hc-budget-row is-unknown'}>
+                  <dt>{line.label}</dt>
+                  <dd>
+                    {line.detail}
+                    {line.known ? null : <span className="hc-badge hc-badge-unknown">unknown</span>}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
         </fieldset>
-      )}
-
-      <fieldset className="hc-step">
-        <legend>{kit === null ? (outcome.criteria.length === 0 ? '3' : '4') : '5'} · Allowance</legend>
-        <p className="hc-grid">
-          <Control spec={{ key: 'target', label: 'Target score (the bar)', type: 'number', step: 'any' }} draft={draft} errors={errors} onChange={onChange} />
-          {ALLOWANCE.map((spec) => (
-            <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
-          ))}
-        </p>
-        {draft.engine === 'repo' ? (
-          <>
-            <label className="hc-toggle" htmlFor="paired">
-              <input id="paired" name="paired" type="checkbox" checked={draft.paired} onChange={(event) => onChange({ paired: event.target.checked })} />
-              Paired measurement
-            </label>
-            <p className="hc-hint">Score each step against the incumbent in alternating runs, for checks the machine’s load moves.</p>
-            <label className="hc-toggle" htmlFor="hard">
-              <input id="hard" name="hard" type="checkbox" checked={draft.hard} onChange={(event) => onChange({ hard: event.target.checked })} />
-              Hard stop
-            </label>
-            <p className="hc-hint">Stop exactly at the step or hour limit. Unchecked, those limits are soft: past them, only steps that still gain are allowed.</p>
-            <Control
-              spec={{
-                key: 'after',
-                label: 'At the bar',
-                kind: 'select',
-                options: [
-                  ['stop', 'stop'],
-                  ['raise', 'raise the bar and continue'],
-                ],
-              }}
-              draft={draft}
-              errors={errors}
-              onChange={onChange}
-            />
-          </>
-        ) : null}
-        <div className="hc-budget" aria-label="What this run may spend">
-          <h4>What this run may spend</h4>
-          <dl>
-            {budgetPreview(draft, kit).map((line) => (
-              <div key={line.label} className={line.known ? 'hc-budget-row' : 'hc-budget-row is-unknown'}>
-                <dt>{line.label}</dt>
-                <dd>
-                  {line.detail}
-                  {line.known ? null : <span className="hc-badge hc-badge-unknown">unknown</span>}
-                </dd>
-              </div>
-            ))}
-          </dl>
-        </div>
-      </fieldset>
+      ) : null}
 
       {errors.length === 0 ? null : (
         <div className="hc-field-error" role="alert">
@@ -1203,13 +1371,22 @@ export interface Props {
   onClose: () => void
   /** The verifier already stored for this version, if any: seeded, never reset. */
   existing?: Rig | null
+  /** Optional suggested kit id when configuring a brand-new repo verifier (e.g. 'flow-ux' when flows exist). */
+  suggestedKit?: string | null
   /** The shipped kit descriptors; override only for a test or a host with its own set. */
   kits?: readonly KitMeta[]
 }
 
-export function RigEditor({ outcome, engine, onSave, onClose, existing = null, kits = KITS }: Props): React.ReactElement {
+export function RigEditor({ outcome, engine, onSave, onClose, existing = null, suggestedKit = null, kits = KITS }: Props): React.ReactElement {
   const ref = useRef<HTMLDialogElement>(null)
-  const [draft, setDraft] = useState<Draft>(() => seedDraft(existing, engine))
+  const [draft, setDraft] = useState<Draft>(() => {
+    const base = seedDraft(existing, engine)
+    if (existing === null && engine === 'repo' && suggestedKit) {
+      const kitMatch = kitById(suggestedKit, kits)
+      if (kitMatch) return draftForKit(base, kitMatch, outcome)
+    }
+    return base
+  })
   const [errors, setErrors] = useState<readonly FieldError[]>([])
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
@@ -1232,7 +1409,7 @@ export function RigEditor({ outcome, engine, onSave, onClose, existing = null, k
       change({ kit: '' })
       return
     }
-    setDraft((current) => draftForKit(current, chosen))
+    setDraft((current) => draftForKit(current, chosen, outcome))
     setNotice(null)
   }
 
@@ -1243,7 +1420,9 @@ export function RigEditor({ outcome, engine, onSave, onClose, existing = null, k
       setErrors(built.errors)
       setNotice('Not saved: a field above needs attention.')
       const first = built.errors[0]
-      if (first !== undefined) document.getElementById(first.field)?.focus()
+      if (first !== undefined) {
+        requestAnimationFrame(() => document.getElementById(first.field)?.focus())
+      }
       return
     }
     setErrors([])
@@ -1260,25 +1439,32 @@ export function RigEditor({ outcome, engine, onSave, onClose, existing = null, k
 
   return (
     <dialog ref={ref} className="hill-rig" aria-label={`Configure climb verifier for ${outcome.key}`} onCancel={onClose}>
-      <form onSubmit={(event) => void submit(event)} aria-label={`Verifier for ${outcome.key}`}>
-        <h2>Configure {outcome.key}</h2>
-        <RigFields
-          outcome={outcome}
-          draft={draft}
-          kit={kit}
-          kits={kits}
-          errors={errors}
-          onChange={change}
-          onCover={(criterion, covers) => change({ covers: { ...draft.covers, [criterion]: covers } })}
-          onGuard={(guard, on) => change({ guards: { ...draft.guards, [guard]: on } })}
-          onKit={chooseKit}
-        />
-        {notice === null ? null : (
-          <p className="hc-hint" role="status">
-            {notice}
-          </p>
-        )}
+      <form className="hc-rig-form" onSubmit={(event) => void submit(event)} aria-label={`Verifier for ${outcome.key}`}>
+        <div className="hc-rig-body">
+          <h2>Configure {outcome.key}</h2>
+          <RigFields
+            outcome={outcome}
+            draft={draft}
+            kit={kit}
+            kits={kits}
+            errors={errors}
+            onChange={change}
+            onCover={(criterion, covers) => change({ covers: { ...draft.covers, [criterion]: covers } })}
+            onGuard={(guard, on) => change({ guards: { ...draft.guards, [guard]: on } })}
+            onKit={chooseKit}
+          />
+          {notice === null ? null : (
+            <p className="hc-hint" role="status">
+              {notice}
+            </p>
+          )}
+        </div>
         <footer className="hc-rig-footer">
+          <span className="hc-hint" style={{ marginRight: 'auto', fontSize: 12 }}>
+            {kit
+              ? `${kit.title} · target ${draft.direction === 'max' ? '≥' : '≤'} ${draft.target || '—'}${kit.id === 'flow-ux' ? '/10' : ''} (${draft.direction === 'max' ? 'higher' : 'lower'} is better) · ${selectedGuards(draft, kit).length} guards`
+              : `${draft.engine === 'repo' ? 'Manual repo verifier' : 'Evolutionary search'} · ${draft.direction === 'max' ? 'higher' : 'lower'} is better`}
+          </span>
           <button type="button" className="hc-btn" onClick={onClose}>
             Cancel
           </button>

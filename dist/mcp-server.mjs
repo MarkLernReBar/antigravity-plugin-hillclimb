@@ -46819,6 +46819,7 @@ function buildOutcomeContract(climb) {
 }
 function climbMeetsTargetWithGain(climb) {
   if (climb.status !== "active" || climb.verdict !== "bar-reached") return false;
+  if (climb.health?.overfitWarning || climb.health?.lowTransferWarning) return false;
   if (climb.best === null) return false;
   const targetMet = climb.target === null ? true : climb.direction === "min" ? climb.best <= climb.target : climb.best >= climb.target;
   if (!targetMet) return false;
@@ -47232,7 +47233,11 @@ function createAutoTracker(repo) {
       );
     } else if (shouldRecordAutoNote(tree, outcome2, climb, link)) {
       const targetPart = climb.target !== null ? ` (target ${climb.targetText ?? fmtNum(climb.target)})` : "";
-      const text3 = climb.steps === 0 ? `climb.py baseline measured: ${fmtNum(climb.baseline)}${targetPart}.` : `climb.py update (${climb.verdict}): ${fmtNum(climb.baseline)} \u2192 ${fmtNum(climb.best)}${targetPart} after ${climb.steps} step${climb.steps === 1 ? "" : "s"} (${climb.kept} kept).`;
+      const trustWarning = climb.health?.overfitWarning ?? climb.health?.lowTransferWarning ?? null;
+      const holdoutRows = climb.rows.filter((r2) => r2.kind === "holdout" && typeof r2.score === "number" && Number.isFinite(r2.score));
+      const latestHoldout = holdoutRows.length > 0 ? holdoutRows[holdoutRows.length - 1].score : null;
+      const holdoutSuffix = latestHoldout !== null ? ` Blind holdout: ${fmtNum(latestHoldout)}.` : "";
+      const text3 = climb.steps === 0 ? `climb.py baseline measured: ${fmtNum(climb.baseline)}${targetPart}.` : climb.verdict === "bar-reached" && trustWarning ? `climb.py reached Dev target${targetPart}: ${fmtNum(climb.baseline)} \u2192 ${fmtNum(climb.best)} (${climb.kept}/${climb.steps} kept), NOT auto-verified: ${trustWarning.replace(/\.+$/, "")}.${holdoutSuffix}` : `climb.py update (${climb.verdict}): ${fmtNum(climb.baseline)} \u2192 ${fmtNum(climb.best)}${targetPart} after ${climb.steps} step${climb.steps === 1 ? "" : "s"} (${climb.kept} kept).${holdoutSuffix}`;
       applyCore(
         tree,
         {
@@ -51446,7 +51451,7 @@ function createHillClimbServer(repo, runtime) {
     return projects[0]?.id ?? repo.resolveProjectId();
   };
   const server = new McpServer(
-    { name: "hillclimb", version: "0.11.0" },
+    { name: "hillclimb", version: "0.11.1" },
     {
       capabilities: {
         tools: {},
@@ -53439,13 +53444,18 @@ ${drift.hint}` : "";
           if (sourceFrames.length === 0) {
             throw new Error("sync_filmstrip requires `frames` or a `tracePath` containing a non-empty `frames` array.");
           }
+          const judgeAxes = judge?.axes && typeof judge.axes === "object" && !Array.isArray(judge.axes) ? judge.axes : null;
+          const axesSummary = judgeAxes ? ["clarity", "continuity", "trust", "craft", "story_alignment"].map((k2) => {
+            const v2 = judgeAxes[k2];
+            return typeof v2 === "number" && Number.isFinite(v2) ? `${k2 === "story_alignment" ? "story" : k2}:${v2}` : null;
+          }).filter(Boolean).join(",") : "";
           const traceSummary = trace ? [
+            scoreVal !== null ? `score=${scoreVal}/10` : null,
+            axesSummary ? `axes=${axesSummary}` : null,
             trace.completed !== void 0 ? `completed=${String(trace.completed)}` : null,
-            typeof trace.steps === "number" ? `steps=${trace.steps}` : null,
             typeof trace.backtracks === "number" && trace.backtracks > 0 ? `backtracks=${trace.backtracks}` : null,
-            typeof trace.dead_ends === "number" && trace.dead_ends > 0 ? `dead_ends=${trace.dead_ends}` : null,
-            scoreVal !== null ? `score=${scoreVal}/10` : null
-          ].filter(Boolean).join(" \xB7 ") : scoreVal !== null ? `score=${scoreVal}/10` : "";
+            typeof trace.dead_ends === "number" && trace.dead_ends > 0 ? `dead_ends=${trace.dead_ends}` : null
+          ].filter(Boolean).join(" \xB7 ") : [scoreVal !== null ? `score=${scoreVal}/10` : null, axesSummary ? `axes=${axesSummary}` : null].filter(Boolean).join(" \xB7 ");
           const normalizedFrames = sourceFrames.map((raw, idx) => {
             const imgPath = String(raw.imagePath ?? raw.image ?? "").trim();
             const hydratedImg = imgPath ? readWorkspaceImageDataUri(dir, imgPath) ?? imgPath : null;

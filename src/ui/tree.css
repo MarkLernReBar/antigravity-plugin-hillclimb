@@ -1153,7 +1153,7 @@ span.hc-chip { cursor: default; }
 
 /* One dialog, one scroll: the steps read top to bottom and the save action
  * stays at the end, so the order of the proof is the order of the page. */
-.hill-rig form { display: flex; flex-direction: column; gap: 4px; max-height: calc(85vh - 36px); overflow: auto; }
+.hill-rig form { display: flex; flex-direction: column; gap: 0; max-height: 86vh; overflow: hidden; }
 .hill-rig h2 { margin: 0 0 6px; font-size: 15px; }
 .hill-rig h4 { margin: 0 0 6px; font-size: 12px; color: var(--hc-muted); text-transform: uppercase; letter-spacing: 0.05em; }
 
@@ -1177,12 +1177,18 @@ span.hc-chip { cursor: default; }
 
 .hc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 2px 10px; align-items: start; }
 
-.hc-kits { display: flex; flex-direction: column; gap: 4px; }
-.hc-kit-option { display: flex; gap: 8px; align-items: flex-start; padding: 5px 6px; border-radius: var(--hc-radius-sm); cursor: pointer; }
-.hc-kit-option:hover { background: color-mix(in srgb, var(--hc-accent) 6%, transparent); }
+.hc-kits { display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 6px; }
+.hc-kit-option { display: flex; gap: 7px; align-items: flex-start; padding: 5px 8px; border: 1px solid var(--hc-line); border-radius: var(--hc-radius-sm); cursor: pointer; background: var(--hc-bg); }
+.hc-kit-option-wide { grid-column: 1 / -1; align-items: center; }
+.hc-kit-option-wide span { flex-direction: row; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.hc-kit-option:hover { border-color: var(--hc-accent); background: color-mix(in srgb, var(--hc-accent) 6%, transparent); }
+.hc-kit-option:has(input:checked) { border-color: var(--hc-accent); background: color-mix(in srgb, var(--hc-accent) 10%, transparent); }
 .hc-kit-option input { margin-top: 2px; accent-color: var(--hc-accent); }
 .hc-kit-option span { display: flex; flex-direction: column; gap: 1px; }
-.hc-kit-option small { color: var(--hc-muted); font-size: 11.5px; }
+.hc-kit-option small { color: var(--hc-muted); font-size: 11px; line-height: 1.3; }
+.hc-kit-summary-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 7px 10px; border: 1px solid var(--hc-accent); border-radius: var(--hc-radius-sm); background: color-mix(in srgb, var(--hc-accent) 8%, transparent); font-size: 12.5px; }
+.hc-kit-summary-selected { display: flex; align-items: center; gap: 8px; cursor: pointer; margin: 0; flex: 1; min-width: 0; }
+.hc-kit-summary-selected input[type='radio'] { margin: 0; accent-color: var(--hc-accent); flex: 0 0 auto; }
 .hc-kit-chosen { margin: 4px 0 8px; font-size: 12.5px; }
 .hc-kit-detail { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--hc-line); font-size: 12px; }
 .hc-kit-detail p { margin: 3px 0; }
@@ -1210,7 +1216,7 @@ span.hc-chip { cursor: default; }
 .hc-budget-row.is-unknown dd { color: var(--hc-warn); }
 .hc-badge-unknown { margin-left: 6px; border-color: var(--hc-warn); color: var(--hc-warn); }
 
-.hc-rig-footer { position: sticky; bottom: 0; display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; padding: 8px 0 2px; background: var(--hc-panel); }
+.hc-rig-footer { flex: 0 0 auto; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--hc-line); background: var(--hc-panel); }
 
 /* --------------------------------------------------- progress and resume */
 
