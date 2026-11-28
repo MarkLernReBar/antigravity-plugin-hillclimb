@@ -477,6 +477,7 @@ function TrackChips({ data, track, chooseTrack }: { data: Snapshot; track: strin
 
 function AnswerForm({ comment, act, run, busy }: { comment: Comment; act: PortfolioProps["act"]; run: Run; busy: string | null }): ReactNode {
   const [text, setText] = useState("");
+  const [customOpen, setCustomOpen] = useState(comment.options.length === 0);
   const inputId = useId();
   if (comment.answer !== null) {
     return <p className="pf-answer">Answer: {comment.answer}</p>;
@@ -498,34 +499,43 @@ function AnswerForm({ comment, act, run, busy }: { comment: Comment; act: Portfo
     >
       {comment.options.length > 0 && (
         <div className="pf-options">
-          {comment.options.map((option, idx) => (
-            <button
-              key={option}
-              type="button"
-              className="pf-btn pf-btn-ghost"
-              disabled={busy !== null}
-              onClick={() => void answer(option)}
-            >
-              {idx < 9 ? <kbd className="pf-kbd">{idx + 1}</kbd> : null} {option}
-            </button>
-          ))}
+          {comment.options.map((option, idx) => {
+            const isRecommended = /\(recommended\)/i.test(option);
+            return (
+              <button
+                key={option}
+                type="button"
+                className={isRecommended ? "pf-btn pf-option-btn pf-option-recommended" : "pf-btn pf-option-btn"}
+                disabled={busy !== null}
+                onClick={() => void answer(option)}
+              >
+                {idx < 9 ? <kbd className="pf-kbd">{idx + 1}</kbd> : null} {option}
+              </button>
+            );
+          })}
         </div>
       )}
-      <div className="pf-row">
-        <label className="pf-sr" htmlFor={inputId}>
-          Answer
-        </label>
-        <input
-          id={inputId}
-          className="pf-input"
-          value={text}
-          placeholder={comment.options.length > 0 ? "Or write a different answer…" : "Write an answer…"}
-          onChange={(event) => setText(event.target.value)}
-        />
-        <button className="pf-btn" type="submit" disabled={busy !== null || text.trim() === ""}>
-          Answer
+      {comment.options.length > 0 && !customOpen ? (
+        <button type="button" className="pf-link pf-small" onClick={() => setCustomOpen(true)}>
+          Or write a custom decision…
         </button>
-      </div>
+      ) : (
+        <div className="pf-row">
+          <label className="pf-sr" htmlFor={inputId}>
+            Answer
+          </label>
+          <input
+            id={inputId}
+            className="pf-input"
+            value={text}
+            placeholder={comment.options.length > 0 ? "Write a custom decision…" : "Write an answer…"}
+            onChange={(event) => setText(event.target.value)}
+          />
+          <button className="pf-btn pf-btn-primary" type="submit" disabled={busy !== null || text.trim() === ""}>
+            Answer
+          </button>
+        </div>
+      )}
     </form>
   );
 }
@@ -702,8 +712,14 @@ function ContractDiffView({ diff, base, next }: { diff: ContractDiff; base: Cont
 
 function Message({ comment, act, run, busy }: { comment: Comment; act: PortfolioProps["act"]; run: Run; busy: string | null }): ReactNode {
   const showAnswer = comment.answer !== null || isOpenQuestion(comment);
+  const isRiskQuestion = isOpenQuestion(comment) && /holdout|transfer|overfit|exception|warning/i.test(comment.text);
   return (
-    <div className="pf-message">
+    <div className={isRiskQuestion ? "pf-message pf-message-risk" : "pf-message"}>
+      {isRiskQuestion ? (
+        <div style={{ marginBottom: 4 }}>
+          <span className="pf-badge pf-tone-warn">Generalization / risk decision</span>
+        </div>
+      ) : null}
       <p className="pf-message-text">{comment.text}</p>
       {showAnswer ? <AnswerForm comment={comment} act={act} run={run} busy={busy} /> : null}
       <p className="pf-muted pf-small">{new Date(comment.created).toLocaleString()}</p>
@@ -750,7 +766,7 @@ function ThreadCard({
         </div>
       ))}
 
-      {replying ? (
+      {thread.open && thread.root.options.length > 0 ? null : replying ? (
         <form
           className="pf-row"
           onSubmit={(event) => {

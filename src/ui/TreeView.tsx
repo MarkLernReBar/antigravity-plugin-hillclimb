@@ -903,10 +903,11 @@ interface OutlineProps {
   recorded: Map<string, Signal> | null
   pendingCreates: Change[]
   act: (action: Action) => Promise<void>
+  onAddOutcome?: (goalKey: string) => void
 }
 
 function OutlineList(props: OutlineProps): JSX.Element {
-  const { data, meta, visible, selected, select, collapsed, toggle, sortMode, recorded, pendingCreates, act } = props
+  const { data, meta, visible, selected, select, collapsed, toggle, sortMode, recorded, pendingCreates, act, onAddOutcome } = props
   const [busyId, setBusyId] = useState<string | null>(null)
   const [decisionError, setDecisionError] = useState<string | null>(null)
   const byKey = new Map(data.goals.map((goal) => [goal.key, goal]))
@@ -1074,6 +1075,13 @@ function OutlineList(props: OutlineProps): JSX.Element {
     return (
       <li key={goal.key} role="treeitem" aria-expanded={hasKids ? open : undefined} aria-selected={selected === goal.key} aria-level={depth + 1}>
         {row(goal.key, goal.title, 'goal', hasKids)}
+        {!hasKids && onAddOutcome ? (
+          <div className="hc-outline-sub">
+            <button type="button" className="hc-btn hc-btn-primary hc-btn-xs" onClick={() => onAddOutcome(goal.key)}>
+              + Add outcome
+            </button>
+          </div>
+        ) : null}
         {hasKids && open ? (
           <ul role="group" className="hc-outline-group">
             {kids.map((kid) => renderGoal(kid, depth + 1))}
@@ -1161,6 +1169,20 @@ function CreatePanel(props: CreateProps): JSX.Element {
   useEffect(() => {
     titleRef.current?.focus()
   }, [])
+
+  useEffect(() => {
+    if (goalKey === '' && data.goals.length > 0) {
+      setGoalKey(initialGoal ?? data.goals[0]!.key)
+    }
+  }, [data.goals, goalKey, initialGoal])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
 
   const taken = useMemo(
     () => [...data.goals.map((goal) => goal.key), ...data.outcomes.map((outcome) => outcome.key)],
@@ -1601,9 +1623,10 @@ export function TreeView(props: ViewProps): JSX.Element {
   useEffect(() => {
     if (!createRequest) return
     fitted.current = false
+    select(null)
     setCreating({ kind: createRequest.kind, goal: createRequest.goal })
     onClearCreateRequest?.()
-  }, [createRequest, onClearCreateRequest])
+  }, [createRequest, onClearCreateRequest, select])
 
   const emptyTree = data.goals.length === 0 && data.outcomes.length === 0 && pendingCreates.length === 0
   const layout = useMemo(() => layoutTree(data.goals, data.outcomes, pendingCreates), [data.goals, data.outcomes, pendingCreates])
@@ -1994,6 +2017,7 @@ export function TreeView(props: ViewProps): JSX.Element {
                     : data.goals.some((row) => row.key === selected)
                       ? selected
                       : (data.outcomes.find((row) => row.key === selected)?.goalKey ?? null)
+                select(null)
                 setCreating({ kind: data.goals.length === 0 ? 'goal' : 'outcome', goal: goalKey })
               }}
             >
@@ -2325,17 +2349,19 @@ export function TreeView(props: ViewProps): JSX.Element {
         onKeyDown={onKeyDown}
       >
         {creating !== null ? (
-          <div className="hc-create-layer" onClick={(event) => event.stopPropagation()}>
+          <div className="hc-create-layer" onClick={(event) => { if (event.target === event.currentTarget) setCreating(null) }}>
             <CreatePanel
+              key={`${creating.kind}:${creating.goal ?? ''}`}
               data={data}
               act={act}
               initialKind={creating.kind}
               initialGoal={creating.goal}
               onClose={() => setCreating(null)}
               onCreated={(key) => {
+                const wasFirstGoal = creating.kind === 'goal' && data.outcomes.length === 0
                 setCreating(null)
                 fitted.current = false
-                select(key)
+                if (!wasFirstGoal) select(key)
               }}
             />
           </div>
@@ -2356,6 +2382,7 @@ export function TreeView(props: ViewProps): JSX.Element {
                 className={onOpenImport ? 'hc-btn' : 'hc-btn hc-btn-primary'}
                 onClick={() => {
                   fitted.current = false
+                  select(null)
                   setCreating({ kind: 'goal', goal: null })
                 }}
               >
@@ -2388,6 +2415,11 @@ export function TreeView(props: ViewProps): JSX.Element {
             recorded={recorded}
             pendingCreates={pendingCreates}
             act={act}
+            onAddOutcome={(goalKey) => {
+              fitted.current = false
+              select(null)
+              setCreating({ kind: 'outcome', goal: goalKey })
+            }}
           />
         )}
 

@@ -400,6 +400,18 @@
   box-shadow: -12px 0 36px rgba(0, 0, 0, 0.28);
 }
 
+@media (min-width: 960px) {
+  .hill-workspace.hill-inspecting {
+    padding-right: 488px;
+  }
+
+  .hill-inspecting > .hc-drawer {
+    top: 86px;
+    width: 472px;
+    box-shadow: -4px 0 18px rgba(0, 0, 0, 0.08);
+  }
+}
+
 .hill-notice-bar {
   display: flex;
   align-items: center;
@@ -542,7 +554,7 @@ dialog.hill-dialog::backdrop {
   overscroll-behavior: contain;
 }
 
-.hill-rig label:not(.hc-radio):not(.hc-kit-option):not(.hc-toggle) {
+.hill-rig label:not(.hc-radio):not(.hc-kit-option):not(.hc-toggle):not(.hc-kit-summary-selected) {
   display: grid;
   gap: 4px;
   margin: 0.55em 0;
@@ -550,9 +562,11 @@ dialog.hill-dialog::backdrop {
 
 .hill-rig label.hc-radio,
 .hill-rig label.hc-kit-option,
-.hill-rig label.hc-toggle {
+.hill-rig label.hc-toggle,
+.hill-rig label.hc-kit-summary-selected,
+.hill-rig .hc-criteria-pick label {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
   margin: 4px 0;
 }

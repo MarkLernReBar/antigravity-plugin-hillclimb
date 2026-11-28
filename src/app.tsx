@@ -1469,6 +1469,12 @@ function HillClimbApp() {
                 engine={editor.engine}
                 existing={editor.existing}
                 outcome={editor.outcome}
+                suggestedKit={
+                  editor.engine === "repo" &&
+                  tree.flows.some((f) => f.frames.some((fr) => fr.key === editor.outcome.key))
+                    ? "flow-ux"
+                    : null
+                }
                 onClose={() => {
                   const pending = editor;
                   setEditor(null);
@@ -1484,12 +1490,25 @@ function HillClimbApp() {
                   });
                   setEditor(null);
                   let kitTitle = rig.engine === "search" ? "Evolutionary search" : "Repo verifier";
+                  let kitId: string | null = null;
                   if (rig.engine === "repo" && rig.preflight) {
                     const m = /--kit\s+([^\s'"]+)/.exec(rig.preflight);
                     const foundKit = m ? kitById(m[1]!) : null;
-                    if (foundKit) kitTitle = `${foundKit.title} (${foundKit.id})`;
+                    if (foundKit) {
+                      kitTitle = `${foundKit.title} (${foundKit.id})`;
+                      kitId = foundKit.id;
+                    }
                   }
-                  const summary = `${kitTitle} · target ${rig.target}`;
+                  const dirMax = rig.engine === "repo" ? rig.direction === "max" : rig.higherIsBetter;
+                  const dirGlyph = dirMax ? "≥" : "≤";
+                  const dirLabel = dirMax ? "higher is better" : "lower is better";
+                  const scale = kitId === "flow-ux" ? "/10" : "";
+                  const guardLabel = rig.engine === "repo" && kitId === "flow-ux" ? " + 6 hard guards" : "";
+                  const coveredText =
+                    rig.criterionIds && rig.criterionIds.length > 0
+                      ? ` · verifies ${rig.criterionIds.join(", ")}`
+                      : "";
+                  const summary = `${kitTitle} · target ${dirGlyph} ${rig.target}${scale} (${dirLabel})${guardLabel}${coveredText}`;
                   pending.resolve(summary);
                   setNotice("Verifier saved.");
                 }}
