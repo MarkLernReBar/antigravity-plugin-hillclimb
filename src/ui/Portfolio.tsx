@@ -486,7 +486,7 @@ function AnswerForm({ comment, act, run, busy }: { comment: Comment; act: Portfo
     if (trimmed === "") return;
     await run(`answer:${comment.id}`, async () => {
       await act({ op: "answer", id: comment.id, answer: trimmed });
-    }, "Answer recorded.");
+    }, `Answered: "${trimmed}".`);
   };
   return (
     <form
@@ -498,7 +498,7 @@ function AnswerForm({ comment, act, run, busy }: { comment: Comment; act: Portfo
     >
       {comment.options.length > 0 && (
         <div className="pf-options">
-          {comment.options.map((option) => (
+          {comment.options.map((option, idx) => (
             <button
               key={option}
               type="button"
@@ -506,7 +506,7 @@ function AnswerForm({ comment, act, run, busy }: { comment: Comment; act: Portfo
               disabled={busy !== null}
               onClick={() => void answer(option)}
             >
-              {option}
+              {idx < 9 ? <kbd className="pf-kbd">{idx + 1}</kbd> : null} {option}
             </button>
           ))}
         </div>

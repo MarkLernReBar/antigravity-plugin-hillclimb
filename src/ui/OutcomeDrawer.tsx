@@ -1545,6 +1545,11 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
                   <header className="hc-section-head">
                     <h3>Acceptance checks</h3>
                     <div className="hc-inline-group">
+                      {configure !== undefined && signal !== 'verified' ? (
+                        <button type="button" className="hc-btn hc-btn-primary" onClick={() => void doConfigure()} disabled={configuring}>
+                          {configuring ? 'Configuring…' : 'Set up verifier'}
+                        </button>
+                      ) : null}
                       {props.onSendToChat ? (
                         <button
                           type="button"
@@ -1927,7 +1932,7 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
                 ))}
                 {configure === undefined ? null : (
                   <button type="button" className="hc-btn" onClick={() => void doConfigure()} disabled={configuring}>
-                    {configuring ? 'Opening…' : 'Verifier'}
+                    {configuring ? 'Configuring…' : 'Verifier'}
                   </button>
                 )}
                 <button type="button" className="hc-btn hc-btn-primary" onClick={() => void doDispatch()} disabled={dispatching}>

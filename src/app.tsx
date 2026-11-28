@@ -1567,7 +1567,10 @@ function HillClimbApp() {
                 page={page}
                 data={tree}
                 act={act}
-                select={setSelected}
+                select={(key) => {
+                  if (key) handleOpenOutcomeFromClimb(key);
+                  else setSelected(null);
+                }}
                 chooseTrack={setTrack}
                 track={track}
                 preview={preview}

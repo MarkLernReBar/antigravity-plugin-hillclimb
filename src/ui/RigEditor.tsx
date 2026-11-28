@@ -318,22 +318,63 @@ export function emptyDraft(engine: 'repo' | 'search'): Draft {
   }
 }
 
-/** Choosing a kit sets what the kit decides: direction, guards, repeats, meaning. */
-export function draftForKit(draft: Draft, kit: KitMeta): Draft {
+const KIT_DEFAULTS: Record<string, { target: string; minGain: string; runner: string }> = {
+  'flow-ux': { target: '8.0', minGain: '0.15', runner: 'run_flows.py' },
+  correctness: { target: '1.0', minGain: '0.01', runner: 'run_eval.py' },
+  retrieval: { target: '0.85', minGain: '0.01', runner: 'run_eval.py' },
+  'agent-outcomes': { target: '0.9', minGain: '0.01', runner: 'run_eval.py' },
+  'latency-cost': { target: '100', minGain: '2%', runner: 'run_bench.py' },
+  tuning: { target: '0.85', minGain: '0.01', runner: 'run_eval.py' },
+}
+
+function outcomeSlug(key: string): string {
+  return (
+    key
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'ux-flow'
+  )
+}
+
+export function starterKitInputs(kit: KitMeta, outcome?: Outcome): { dataDir: string; candidate: string; holdoutCandidate: string } {
+  const slug = outcome ? outcomeSlug(outcome.key) : kit.id
+  const defaults = KIT_DEFAULTS[kit.id] ?? { target: '', minGain: '0', runner: 'run_eval.py' }
+  const dataDir = `.hill-climb/${slug}`
+  return {
+    dataDir,
+    candidate: `python3 ${dataDir}/${defaults.runner} --split dev`,
+    holdoutCandidate: `python3 ${dataDir}/${defaults.runner} --split holdout`,
+  }
+}
+
+/** Choosing a kit sets what the kit decides: direction, guards, repeats, meaning, and starter defaults. */
+export function draftForKit(draft: Draft, kit: KitMeta, outcome?: Outcome): Draft {
   const guards: Record<string, boolean> = {}
   for (const guard of kit.guards) guards[guard] = true
+  const defaults = KIT_DEFAULTS[kit.id]
+  const starter = outcome ? starterKitInputs(kit, outcome) : null
+  const hasCovered = Object.values(draft.covers).some(Boolean)
+  const covers =
+    !hasCovered && outcome && outcome.criteria.length > 0
+      ? Object.fromEntries(outcome.criteria.map((c) => [c.id, true]))
+      : draft.covers
   return {
     ...draft,
     kit: kit.id,
     engine: 'repo',
     direction: kit.direction,
     guards,
+    covers,
     // A kit's adapter always prints a number the score must contain; that is a
     // required observation, never the failure-count reading.
     scoreMode: 'numeric',
     scoreModeChosen: true,
     runs: String(kit.repeats.runs),
-    minGain: draft.minGain === '' ? '0' : draft.minGain,
+    target: draft.target.trim() === '' && defaults ? defaults.target : draft.target,
+    minGain: (draft.minGain === '' || draft.minGain === '0') && defaults ? defaults.minGain : draft.minGain === '' ? '0' : draft.minGain,
+    dataDir: draft.dataDir.trim() === '' && starter ? starter.dataDir : draft.dataDir,
+    candidate: draft.candidate.trim() === '' && starter ? starter.candidate : draft.candidate,
+    holdoutCandidate: draft.holdoutCandidate.trim() === '' && starter ? starter.holdoutCandidate : draft.holdoutCandidate,
   }
 }
 
@@ -770,6 +811,7 @@ interface Spec {
   key: keyof Draft & string
   label: string
   hint?: string
+  placeholder?: string
   kind?: 'input' | 'textarea' | 'select'
   rows?: number
   type?: 'text' | 'number'
@@ -809,6 +851,7 @@ function Control(props: { spec: Spec; draft: Draft; errors: readonly FieldError[
         <input
           {...common}
           type={spec.type ?? 'text'}
+          placeholder={spec.placeholder}
           {...(spec.min === undefined ? {} : { min: spec.min })}
           {...(spec.step === undefined ? {} : { step: spec.step })}
           value={value}
@@ -826,10 +869,10 @@ function Control(props: { spec: Spec; draft: Draft; errors: readonly FieldError[
 }
 
 const PROJECT_FIELDS: readonly Spec[] = [
-  { key: 'dataDir', label: 'Project data directory', hint: 'Holds your kit.json (data.sample false, baseline.fixture, knownBad fixtures), the manifest and the holdout. The kit folder itself is refused.' },
-  { key: 'holdoutPath', label: 'Holdout manifest (optional override)', hint: 'Defaults to the kit’s holdout name inside the data directory.' },
-  { key: 'candidate', label: 'Validation candidate command', hint: 'The project command that writes validation JSON rows to stdout.' },
-  { key: 'holdoutCandidate', label: 'Held-out candidate command', hint: 'Used only by the holdout invocation; the preflight never runs it.' },
+  { key: 'dataDir', label: 'Project data directory', placeholder: '.hill-climb/my-flow', hint: 'Folder with your manifest, holdout, and fixtures (never the packaged sample folder).' },
+  { key: 'holdoutPath', label: 'Holdout manifest (optional override)', placeholder: 'holdout.json', hint: 'Defaults to the kit’s holdout file inside the data directory.' },
+  { key: 'candidate', label: 'Validation candidate command', placeholder: 'python3 .hill-climb/my-flow/run_flows.py --split dev', hint: 'Writes validation JSONL rows to stdout.' },
+  { key: 'holdoutCandidate', label: 'Held-out candidate command', placeholder: 'python3 .hill-climb/my-flow/run_flows.py --split holdout', hint: 'Used only by blind holdout checks.' },
 ]
 
 const MANUAL_FIELDS: readonly Spec[] = [
@@ -980,11 +1023,18 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
       {kit !== null ? (
         <fieldset className="hc-step">
           <legend>2 · Your project’s data</legend>
-          <p className="hc-hint">
-            The kit ships a packaged example (<code>{kit.data.label}</code>) and the CLI refuses it as project data unless
-            someone passes <code>--allow-sample</code>. Name your own data directory instead: a verifier pointed at the
-            sample proves the command runs, never that the project got better.
-          </p>
+          <div className="hc-row-actions" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+            <p className="hc-hint" style={{ margin: 0 }}>
+              Starter paths are pre-filled for <code>{outcome.key}</code> — edit any path or command to match your repo.
+            </p>
+            <button
+              type="button"
+              className="hc-btn"
+              onClick={() => onChange(starterKitInputs(kit, outcome))}
+            >
+              Fill starter layout
+            </button>
+          </div>
           {PROJECT_FIELDS.map((spec) => (
             <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
           ))}
@@ -1107,12 +1157,11 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
       )}
 
       {kit === null ? null : (
-        <fieldset className="hc-step">
-          <legend>4 · The commands this saves</legend>
-          <p className="hc-hint">
-            Generated from the kit’s own CLI and the paths above. The preflight is recorded here; the worker runs it before{' '}
-            <code>init</code>, and only its exit status and output prove the check.
-          </p>
+        <details className="hc-disclosure-box">
+          <summary>
+            <span>4 · Generated commands &amp; preflight preview</span>
+            <span className="hc-hint">{generated.length} commands</span>
+          </summary>
           <dl className="hc-commands">
             {generated.map(([label, command]) => (
               <div key={label}>
@@ -1123,17 +1172,17 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
               </div>
             ))}
           </dl>
-        </fieldset>
+        </details>
       )}
 
       <fieldset className="hc-step">
-        <legend>{kit === null ? (outcome.criteria.length === 0 ? '3' : '4') : '5'} · Allowance</legend>
-        <p className="hc-grid">
-          <Control spec={{ key: 'target', label: 'Target score (the bar)', type: 'number', step: 'any' }} draft={draft} errors={errors} onChange={onChange} />
+        <legend>{kit === null ? (outcome.criteria.length === 0 ? '3' : '4') : '5'} · Target &amp; allowance</legend>
+        <div className="hc-grid">
+          <Control spec={{ key: 'target', label: 'Target score (the bar)', type: 'number', step: 'any', placeholder: '8.0' }} draft={draft} errors={errors} onChange={onChange} />
           {ALLOWANCE.map((spec) => (
             <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
           ))}
-        </p>
+        </div>
         {draft.engine === 'repo' ? (
           <>
             <label className="hc-toggle" htmlFor="paired">
@@ -1232,7 +1281,7 @@ export function RigEditor({ outcome, engine, onSave, onClose, existing = null, k
       change({ kit: '' })
       return
     }
-    setDraft((current) => draftForKit(current, chosen))
+    setDraft((current) => draftForKit(current, chosen, outcome))
     setNotice(null)
   }
 
@@ -1260,24 +1309,26 @@ export function RigEditor({ outcome, engine, onSave, onClose, existing = null, k
 
   return (
     <dialog ref={ref} className="hill-rig" aria-label={`Configure climb verifier for ${outcome.key}`} onCancel={onClose}>
-      <form onSubmit={(event) => void submit(event)} aria-label={`Verifier for ${outcome.key}`}>
-        <h2>Configure {outcome.key}</h2>
-        <RigFields
-          outcome={outcome}
-          draft={draft}
-          kit={kit}
-          kits={kits}
-          errors={errors}
-          onChange={change}
-          onCover={(criterion, covers) => change({ covers: { ...draft.covers, [criterion]: covers } })}
-          onGuard={(guard, on) => change({ guards: { ...draft.guards, [guard]: on } })}
-          onKit={chooseKit}
-        />
-        {notice === null ? null : (
-          <p className="hc-hint" role="status">
-            {notice}
-          </p>
-        )}
+      <form className="hc-rig-form" onSubmit={(event) => void submit(event)} aria-label={`Verifier for ${outcome.key}`}>
+        <div className="hc-rig-body">
+          <h2>Configure {outcome.key}</h2>
+          <RigFields
+            outcome={outcome}
+            draft={draft}
+            kit={kit}
+            kits={kits}
+            errors={errors}
+            onChange={change}
+            onCover={(criterion, covers) => change({ covers: { ...draft.covers, [criterion]: covers } })}
+            onGuard={(guard, on) => change({ guards: { ...draft.guards, [guard]: on } })}
+            onKit={chooseKit}
+          />
+          {notice === null ? null : (
+            <p className="hc-hint" role="status">
+              {notice}
+            </p>
+          )}
+        </div>
         <footer className="hc-rig-footer">
           <button type="button" className="hc-btn" onClick={onClose}>
             Cancel
