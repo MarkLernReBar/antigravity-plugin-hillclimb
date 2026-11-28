@@ -1092,6 +1092,7 @@ body,
 .cl-stat-val { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cl-stat-sub { font-size: 11px; color: var(--cl-muted); white-space: nowrap; }
 .cl-stat-ok { color: var(--cl-ok); }
+.cl-stat-warn { color: var(--cl-warn); }
 .cl-stat-bad { color: var(--cl-bad); }
 .cl-engine-banner {
   display: flex;

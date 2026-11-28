@@ -46819,6 +46819,7 @@ function buildOutcomeContract(climb) {
 }
 function climbMeetsTargetWithGain(climb) {
   if (climb.status !== "active" || climb.verdict !== "bar-reached") return false;
+  if (climb.health?.overfitWarning || climb.health?.lowTransferWarning) return false;
   if (climb.best === null) return false;
   const targetMet = climb.target === null ? true : climb.direction === "min" ? climb.best <= climb.target : climb.best >= climb.target;
   if (!targetMet) return false;
@@ -47232,7 +47233,11 @@ function createAutoTracker(repo) {
       );
     } else if (shouldRecordAutoNote(tree, outcome2, climb, link)) {
       const targetPart = climb.target !== null ? ` (target ${climb.targetText ?? fmtNum(climb.target)})` : "";
-      const text3 = climb.steps === 0 ? `climb.py baseline measured: ${fmtNum(climb.baseline)}${targetPart}.` : `climb.py update (${climb.verdict}): ${fmtNum(climb.baseline)} \u2192 ${fmtNum(climb.best)}${targetPart} after ${climb.steps} step${climb.steps === 1 ? "" : "s"} (${climb.kept} kept).`;
+      const trustWarning = climb.health?.overfitWarning ?? climb.health?.lowTransferWarning ?? null;
+      const holdoutRows = climb.rows.filter((r2) => r2.kind === "holdout" && typeof r2.score === "number" && Number.isFinite(r2.score));
+      const latestHoldout = holdoutRows.length > 0 ? holdoutRows[holdoutRows.length - 1].score : null;
+      const holdoutSuffix = latestHoldout !== null ? ` Blind holdout: ${fmtNum(latestHoldout)}.` : "";
+      const text3 = climb.steps === 0 ? `climb.py baseline measured: ${fmtNum(climb.baseline)}${targetPart}.` : climb.verdict === "bar-reached" && trustWarning ? `climb.py reached Dev target${targetPart}: ${fmtNum(climb.baseline)} \u2192 ${fmtNum(climb.best)} (${climb.kept}/${climb.steps} kept), NOT auto-verified: ${trustWarning}.${holdoutSuffix}` : `climb.py update (${climb.verdict}): ${fmtNum(climb.baseline)} \u2192 ${fmtNum(climb.best)}${targetPart} after ${climb.steps} step${climb.steps === 1 ? "" : "s"} (${climb.kept} kept).${holdoutSuffix}`;
       applyCore(
         tree,
         {

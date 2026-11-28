@@ -1346,6 +1346,15 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
   const title = outcome?.title ?? goal?.title ?? selected
   const version = outcome?.version ?? null
   const evidenceText = outcome !== undefined ? evidenceOutput(evidence, outcome) : ''
+  const transferCaution =
+    outcome !== undefined && signal !== 'verified'
+      ? evidence.find(
+          (row) =>
+            row.version === outcome.version &&
+            row.kind === 'note' &&
+            /LOW TRANSFER WARNING|OVERFIT WARNING|NOT auto-verified/i.test(row.text),
+        ) ?? null
+      : null
 
   const run = async (action: Action, clear?: () => void): Promise<void> => {
     setError(null)
@@ -1462,6 +1471,7 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
               </span>
             ) : null}
             {pending.length > 0 ? <span className="hc-chip hc-chip-warn">{pending.length} pending review</span> : null}
+            {transferCaution !== null ? <span className="hc-chip hc-chip-warn">Generalization audit needed</span> : null}
           </p>
         </div>
         <div className="hc-drawer-actions">
@@ -1524,6 +1534,13 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
           <div role="tabpanel" id="hc-panel-contract" aria-labelledby="hc-tab-contract" className="hc-panel">
             {outcome !== undefined && current !== null ? (
               <>
+                {transferCaution !== null ? (
+                  <div className="pf-drift-banner" role="status" style={{ marginBottom: 10 }}>
+                    <span>
+                      <strong>Holdout audit required:</strong> {transferCaution.text}
+                    </span>
+                  </div>
+                ) : null}
                 <section className="hc-section" aria-label="Acceptance checks">
                   <header className="hc-section-head">
                     <h3>Acceptance checks</h3>
