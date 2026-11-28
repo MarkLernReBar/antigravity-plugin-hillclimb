@@ -2021,7 +2021,14 @@ function FrameCard({
               className={`pf-btn${comparedRev ? " pf-btn-primary" : ""}`}
               style={{ minHeight: 24, fontSize: 11.5, padding: "2px 9px" }}
               aria-pressed={Boolean(comparedRev)}
-              onClick={() => onSetCompareVer(comparedRev !== null ? null : latestPrev.version)}
+              onClick={() => {
+                const next = comparedRev !== null ? null : latestPrev.version;
+                if (next !== null) {
+                  setDrawTool(null);
+                  setPendingDraw(null);
+                }
+                onSetCompareVer(next);
+              }}
             >
               {comparedRev ? `Hide compare (v${comparedRev.version} vs v${frame.version ?? 1})` : `Compare v${latestPrev.version} ↔ v${frame.version ?? 1}`}
             </button>
@@ -2198,7 +2205,7 @@ function FrameCard({
           <div className="pf-compare-pane is-current">
             <div className="pf-compare-head">
               <span className="pf-badge pf-tone-ready">After · v{frame.version ?? 1} (current)</span>
-              <span className="pf-muted pf-small">Annotations apply here</span>
+              <span className="pf-muted pf-small">Pick a tool above to annotate full-size</span>
             </div>
             <FrameAnnotator
               title={`${frame.title} (${frame.key} / ${frame.criterionId})`}
@@ -2206,12 +2213,7 @@ function FrameCard({
               html={frame.html}
               imagePath={frame.imagePath}
               pins={frame.pins}
-              draftPins={
-                pendingDraw
-                  ? [{ kind: pendingDraw.kind, x: pendingDraw.x, y: pendingDraw.y, geometry: pendingDraw.geometry, text: "New annotation" }]
-                  : []
-              }
-              drawTool={drawTool}
+              drawTool={null}
               accentHue={hue}
               compact
               frameNumber={index + 1}
@@ -2219,7 +2221,6 @@ function FrameCard({
                 const id = `${index}:${pinIndex}`;
                 setOpenPin((current) => (current === id ? null : id));
               }}
-              onDrawComplete={(drawn) => setPendingDraw(drawn)}
               resolveImage={onResolveImage}
             />
           </div>

@@ -1247,9 +1247,9 @@ body,
 .pf-message-risk { padding: 12px 14px; border-radius: 9px; border: 1px solid var(--hc-warn); background: color-mix(in srgb, var(--hc-warn-soft) 55%, var(--hc-surface)); }
 .pf-option-btn { background: var(--hc-surface); border: 1px solid var(--hc-line-strong); color: var(--hc-ink); font-weight: 550; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04); }
 .pf-option-btn:hover:not(:disabled) { border-color: var(--hc-accent); background: var(--hc-accent-soft); }
-.pf-option-recommended { background: var(--hc-accent); border-color: var(--hc-accent); color: #fff; font-weight: 600; }
-.pf-option-recommended .pf-kbd { background: rgba(255, 255, 255, 0.18); border-color: rgba(255, 255, 255, 0.35); color: #fff; }
-.pf-option-recommended:hover:not(:disabled) { background: var(--hc-accent-hover, #1d4ed8); border-color: var(--hc-accent-hover, #1d4ed8); color: #fff; }
+.pf-option-recommended { background: var(--hc-accent); border-color: var(--hc-accent); color: var(--hc-accent-ink); font-weight: 600; }
+.pf-option-recommended .pf-kbd { background: color-mix(in srgb, var(--hc-accent-ink) 16%, transparent); border-color: color-mix(in srgb, var(--hc-accent-ink) 32%, transparent); color: var(--hc-accent-ink); }
+.pf-option-recommended:hover:not(:disabled) { filter: brightness(0.92); color: var(--hc-accent-ink); }
 .hc-saved-rig-banner { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; margin: 6px 0 0; border-radius: 8px; border: 1px solid var(--hc-ok); background: var(--hc-ok-soft); font-size: 12.5px; }
 .pf-frame-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: var(--hc-surface-subtle); }
 .pf-pin-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
@@ -1260,7 +1260,7 @@ body,
 .pf-pin.is-agent { background: var(--pf-info-weak); border-color: var(--pf-info) !important; }
 .pf-pin.is-resolved { opacity: 0.45; border-style: dashed; }
 .pf-pin-list li.is-resolved { opacity: 0.6; }
-.pf-drift-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--pf-warn); background: var(--pf-warn-weak); color: var(--pf-warn); font-size: 12px; }
+.pf-drift-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--pf-warn, var(--hc-warn)); background: var(--pf-warn-weak, var(--hc-warn-soft)); color: var(--pf-warn, var(--hc-warn)); font-size: 12px; }
 
 .hc-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
 .hc-kpi-card { display: flex; flex-direction: column; gap: 3px; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--hc-line); background: var(--hc-surface); }

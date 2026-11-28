@@ -353,11 +353,20 @@ export function draftForKit(draft: Draft, kit: KitMeta, outcome?: Outcome): Draf
   for (const guard of kit.guards) guards[guard] = true
   const defaults = KIT_DEFAULTS[kit.id]
   const starter = outcome ? starterKitInputs(kit, outcome) : null
+  const prevKit = draft.kit ? kitById(draft.kit) : null
+  const prevDefaults = prevKit ? KIT_DEFAULTS[prevKit.id] : undefined
+  const prevStarter = prevKit && outcome ? starterKitInputs(prevKit, outcome) : null
+  const switchingKit = prevKit !== null && prevKit.id !== kit.id
   const hasCovered = Object.values(draft.covers).some(Boolean)
   const covers =
     !hasCovered && outcome && outcome.criteria.length > 0
       ? Object.fromEntries(outcome.criteria.map((c) => [c.id, true]))
       : draft.covers
+  const replaceTarget = draft.target.trim() === '' || (switchingKit && prevDefaults !== undefined && draft.target.trim() === prevDefaults.target)
+  const replaceMinGain = draft.minGain === '' || draft.minGain === '0' || (switchingKit && prevDefaults !== undefined && draft.minGain.trim() === prevDefaults.minGain)
+  const replaceDataDir = draft.dataDir.trim() === '' || (switchingKit && prevStarter !== null && draft.dataDir.trim() === prevStarter.dataDir)
+  const replaceCandidate = draft.candidate.trim() === '' || (switchingKit && prevStarter !== null && draft.candidate.trim() === prevStarter.candidate)
+  const replaceHoldout = draft.holdoutCandidate.trim() === '' || (switchingKit && prevStarter !== null && draft.holdoutCandidate.trim() === prevStarter.holdoutCandidate)
   return {
     ...draft,
     kit: kit.id,
@@ -370,11 +379,11 @@ export function draftForKit(draft: Draft, kit: KitMeta, outcome?: Outcome): Draf
     scoreMode: 'numeric',
     scoreModeChosen: true,
     runs: String(kit.repeats.runs),
-    target: draft.target.trim() === '' && defaults ? defaults.target : draft.target,
-    minGain: (draft.minGain === '' || draft.minGain === '0') && defaults ? defaults.minGain : draft.minGain === '' ? '0' : draft.minGain,
-    dataDir: draft.dataDir.trim() === '' && starter ? starter.dataDir : draft.dataDir,
-    candidate: draft.candidate.trim() === '' && starter ? starter.candidate : draft.candidate,
-    holdoutCandidate: draft.holdoutCandidate.trim() === '' && starter ? starter.holdoutCandidate : draft.holdoutCandidate,
+    target: replaceTarget && defaults ? defaults.target : draft.target,
+    minGain: replaceMinGain && defaults ? defaults.minGain : draft.minGain === '' ? '0' : draft.minGain,
+    dataDir: replaceDataDir && starter ? starter.dataDir : draft.dataDir,
+    candidate: replaceCandidate && starter ? starter.candidate : draft.candidate,
+    holdoutCandidate: replaceHoldout && starter ? starter.holdoutCandidate : draft.holdoutCandidate,
   }
 }
 
@@ -957,7 +966,7 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
           ...(commands.holdout === null ? [] : ([['Holdout', commands.holdout]] as Array<[string, string]>)),
           ['Preflight', commands.preflight],
         ]
-  const hasAdvancedError = errors.some((e) => ['dataDir', 'holdoutPath', 'candidate', 'holdoutCandidate', 'guards', 'runs', 'minGain', 'maxSteps', 'maxHours'].includes(e.field))
+  const hasAdvancedError = errors.some((e) => ['dataDir', 'holdoutPath', 'candidate', 'holdoutCandidate', 'guards', 'runs', 'maxSteps', 'maxHours'].includes(e.field))
 
   return (
     <>
@@ -992,6 +1001,9 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
                   value={option.id}
                   checked={draft.kit === option.id}
                   aria-describedby={`kit-${option.id}-hint`}
+                  onClick={() => {
+                    if (draft.kit === option.id) setPickingKit(false)
+                  }}
                   onChange={() => {
                     onKit(option.id)
                     setPickingKit(false)
@@ -1037,7 +1049,7 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
                   label: `Target score (${kit.direction === 'max' ? 'minimum passing bar' : 'maximum ceiling'})`,
                   type: 'number',
                   step: 'any',
-                  placeholder: '8.0',
+                  placeholder: KIT_DEFAULTS[kit.id]?.target ?? '',
                   hint: `${kit.metricLabel} (${kit.unit}) · ${kit.direction === 'max' ? 'higher' : 'lower'} is better.`,
                 }}
                 draft={draft}
@@ -1258,14 +1270,16 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
           <ul className="hc-criteria-pick">
             {outcome.criteria.map((criterion) => (
               <li key={criterion.id}>
-                <label>
+                <label className="hc-radio">
                   <input
                     type="checkbox"
                     name={`covers-${criterion.id}`}
                     checked={draft.covers[criterion.id] === true}
                     onChange={(event) => onCover(criterion.id, event.target.checked)}
-                  />{' '}
-                  <code>{criterion.id}</code> {criterion.then}
+                  />
+                  <span>
+                    <code>{criterion.id}</code> {criterion.then}
+                  </span>
                 </label>
               </li>
             ))}
@@ -1282,7 +1296,7 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
         <fieldset className="hc-step">
           <legend>{outcome.criteria.length === 0 ? '3' : '4'} · Target &amp; allowance</legend>
           <div className="hc-grid">
-            <Control spec={{ key: 'target', label: 'Target score (the bar)', type: 'number', step: 'any', placeholder: '8.0' }} draft={draft} errors={errors} onChange={onChange} />
+            <Control spec={{ key: 'target', label: 'Target score (the bar)', type: 'number', step: 'any', placeholder: 'e.g. 0.90' }} draft={draft} errors={errors} onChange={onChange} />
             {ALLOWANCE.map((spec) => (
               <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
             ))}
@@ -1406,7 +1420,9 @@ export function RigEditor({ outcome, engine, onSave, onClose, existing = null, s
       setErrors(built.errors)
       setNotice('Not saved: a field above needs attention.')
       const first = built.errors[0]
-      if (first !== undefined) document.getElementById(first.field)?.focus()
+      if (first !== undefined) {
+        requestAnimationFrame(() => document.getElementById(first.field)?.focus())
+      }
       return
     }
     setErrors([])

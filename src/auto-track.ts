@@ -770,7 +770,7 @@ export function createAutoTracker(repo: Repository) {
         climb.steps === 0
           ? `climb.py baseline measured: ${fmtNum(climb.baseline)}${targetPart}.`
           : climb.verdict === "bar-reached" && trustWarning
-            ? `climb.py reached Dev target${targetPart}: ${fmtNum(climb.baseline)} → ${fmtNum(climb.best)} (${climb.kept}/${climb.steps} kept), NOT auto-verified: ${trustWarning}.${holdoutSuffix}`
+            ? `climb.py reached Dev target${targetPart}: ${fmtNum(climb.baseline)} → ${fmtNum(climb.best)} (${climb.kept}/${climb.steps} kept), NOT auto-verified: ${trustWarning.replace(/\.+$/, "")}.${holdoutSuffix}`
             : `climb.py update (${climb.verdict}): ${fmtNum(climb.baseline)} → ${fmtNum(climb.best)}${targetPart} after ${climb.steps} step${climb.steps === 1 ? "" : "s"} (${climb.kept} kept).${holdoutSuffix}`;
       applyCore(
         tree,

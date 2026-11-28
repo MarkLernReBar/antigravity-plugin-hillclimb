@@ -47237,7 +47237,7 @@ function createAutoTracker(repo) {
       const holdoutRows = climb.rows.filter((r2) => r2.kind === "holdout" && typeof r2.score === "number" && Number.isFinite(r2.score));
       const latestHoldout = holdoutRows.length > 0 ? holdoutRows[holdoutRows.length - 1].score : null;
       const holdoutSuffix = latestHoldout !== null ? ` Blind holdout: ${fmtNum(latestHoldout)}.` : "";
-      const text3 = climb.steps === 0 ? `climb.py baseline measured: ${fmtNum(climb.baseline)}${targetPart}.` : climb.verdict === "bar-reached" && trustWarning ? `climb.py reached Dev target${targetPart}: ${fmtNum(climb.baseline)} \u2192 ${fmtNum(climb.best)} (${climb.kept}/${climb.steps} kept), NOT auto-verified: ${trustWarning}.${holdoutSuffix}` : `climb.py update (${climb.verdict}): ${fmtNum(climb.baseline)} \u2192 ${fmtNum(climb.best)}${targetPart} after ${climb.steps} step${climb.steps === 1 ? "" : "s"} (${climb.kept} kept).${holdoutSuffix}`;
+      const text3 = climb.steps === 0 ? `climb.py baseline measured: ${fmtNum(climb.baseline)}${targetPart}.` : climb.verdict === "bar-reached" && trustWarning ? `climb.py reached Dev target${targetPart}: ${fmtNum(climb.baseline)} \u2192 ${fmtNum(climb.best)} (${climb.kept}/${climb.steps} kept), NOT auto-verified: ${trustWarning.replace(/\.+$/, "")}.${holdoutSuffix}` : `climb.py update (${climb.verdict}): ${fmtNum(climb.baseline)} \u2192 ${fmtNum(climb.best)}${targetPart} after ${climb.steps} step${climb.steps === 1 ? "" : "s"} (${climb.kept} kept).${holdoutSuffix}`;
       applyCore(
         tree,
         {
@@ -51451,7 +51451,7 @@ function createHillClimbServer(repo, runtime) {
     return projects[0]?.id ?? repo.resolveProjectId();
   };
   const server = new McpServer(
-    { name: "hillclimb", version: "0.11.0" },
+    { name: "hillclimb", version: "0.11.1" },
     {
       capabilities: {
         tools: {},

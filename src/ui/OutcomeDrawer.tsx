@@ -1384,6 +1384,7 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
       const label = typeof summary === 'string' && summary.trim() ? summary.trim() : `${engine} verifier`
       setSavedRigSummary(label)
       setDispatchNote(`Verifier ready: ${label}. Click Start climb to measure baseline.`)
+      setTab('live')
       await loadLive(outcome.key)
     } catch (thrown) {
       const msg = thrown instanceof Error ? thrown.message : String(thrown)
@@ -1402,6 +1403,7 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
     setError(null)
     try {
       await dispatchRef.current(outcome.key, engine)
+      setSavedRigSummary(null)
       setDispatchNote(`Dispatched to the ${engine} engine.`)
       await loadLive(outcome.key)
     } catch (thrown) {

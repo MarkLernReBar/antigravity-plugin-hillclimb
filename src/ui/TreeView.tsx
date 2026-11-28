@@ -1071,11 +1071,15 @@ function OutlineList(props: OutlineProps): JSX.Element {
     const visibleLeaves = leaves.filter((leaf) => visible.has(leaf.key))
     const goalProposals = (proposedByGoal.get(goal.key) ?? []).filter((ch) => visible.has(`proposed:${ch.id}`))
     const hasKids = kids.length > 0 || visibleLeaves.length > 0 || goalProposals.length > 0
+    const isTrulyEmpty =
+      leaves.length === 0 &&
+      (children.get(goal.key)?.length ?? 0) === 0 &&
+      (proposedByGoal.get(goal.key)?.length ?? 0) === 0
     const open = !collapsed.has(goal.key)
     return (
       <li key={goal.key} role="treeitem" aria-expanded={hasKids ? open : undefined} aria-selected={selected === goal.key} aria-level={depth + 1}>
         {row(goal.key, goal.title, 'goal', hasKids)}
-        {!hasKids && onAddOutcome ? (
+        {isTrulyEmpty && onAddOutcome ? (
           <div className="hc-outline-sub">
             <button type="button" className="hc-btn hc-btn-primary hc-btn-xs" onClick={() => onAddOutcome(goal.key)}>
               + Add outcome
@@ -1141,7 +1145,7 @@ interface CreateProps {
   initialKind: 'goal' | 'outcome'
   initialGoal: string | null
   onClose: () => void
-  onCreated: (key: string) => void
+  onCreated: (key: string, createdKind: 'goal' | 'outcome') => void
 }
 
 interface CriterionDraft {
@@ -1220,7 +1224,7 @@ function CreatePanel(props: CreateProps): JSX.Element {
           brief: cleanBrief,
           rank: rankValue,
         })
-        onCreated(proposedKey)
+        onCreated(proposedKey, 'goal')
         return
       }
       const rows = criteria.map((row, index) => ({
@@ -1251,7 +1255,7 @@ function CreatePanel(props: CreateProps): JSX.Element {
           recheckDays: recheckValue !== null && Number.isFinite(recheckValue) && recheckValue > 0 ? recheckValue : null,
         },
       })
-      onCreated(proposedKey)
+      onCreated(proposedKey, 'outcome')
     } catch (thrown) {
       setError(thrown instanceof Error ? thrown.message : String(thrown))
     } finally {
@@ -2357,8 +2361,8 @@ export function TreeView(props: ViewProps): JSX.Element {
               initialKind={creating.kind}
               initialGoal={creating.goal}
               onClose={() => setCreating(null)}
-              onCreated={(key) => {
-                const wasFirstGoal = creating.kind === 'goal' && data.outcomes.length === 0
+              onCreated={(key, createdKind) => {
+                const wasFirstGoal = createdKind === 'goal' && data.outcomes.length === 0
                 setCreating(null)
                 fitted.current = false
                 if (!wasFirstGoal) select(key)

@@ -1191,6 +1191,10 @@ _GENERIC_METRIC_WORDS = frozenset({
     "legacy", "ship", "gate", "pillar", "pillars", "cassette", "saved", "missing",
 })
 _TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|specs?|fixtures?|__tests__)/|(?:_test|\.test|\.spec)\.", re.I)
+_COMPILED_ARTIFACT_RE = re.compile(
+    r"(?:^|/)(?:dist|build|out|\.next|vendor|node_modules)/|\.(?:min|bundle)\.(?:js|mjs|cjs|css)$|\.map$",
+    re.I,
+)
 _QUOTED_LITERAL_RE = re.compile(r"""(['"])([^'"\\\n]{5,80})\1""")
 
 
@@ -1222,7 +1226,7 @@ def _preexisting_in_prod(ident, start_commit, locked):
     prefix = f"{start_commit}:"
     for raw in out.splitlines():
         path = raw[len(prefix):] if raw.startswith(prefix) else raw
-        if not path or path.startswith(".hill-climb/") or _TEST_FILE_RE.search(path):
+        if not path or path.startswith(".hill-climb/") or _TEST_FILE_RE.search(path) or _COMPILED_ARTIFACT_RE.search(path):
             continue
         if locked and not outside([path], locked):
             continue
@@ -1256,7 +1260,7 @@ def scan_case_id_leaks(card, folder):
         if line.startswith("+++ b/"):
             cur_file = line[6:]
             is_locked = bool(locked) and not outside([cur_file], locked)
-            skip_file = is_locked or bool(_TEST_FILE_RE.search(cur_file)) or cur_file.startswith(".hill-climb/")
+            skip_file = is_locked or bool(_TEST_FILE_RE.search(cur_file)) or bool(_COMPILED_ARTIFACT_RE.search(cur_file)) or cur_file.startswith(".hill-climb/")
         elif not skip_file and line.startswith("+") and not line.startswith("+++"):
             for _, lit in _QUOTED_LITERAL_RE.findall(line):
                 lit_low = lit.lower()
@@ -1322,7 +1326,7 @@ def audit_diff_generalization(card):
         if line.startswith("+++ b/"):
             cur_file = line[6:]
             is_locked = bool(locked) and not outside([cur_file], locked)
-            skip_file = is_locked or bool(_TEST_FILE_RE.search(cur_file)) or cur_file.startswith(".hill-climb/")
+            skip_file = is_locked or bool(_TEST_FILE_RE.search(cur_file)) or bool(_COMPILED_ARTIFACT_RE.search(cur_file)) or cur_file.startswith(".hill-climb/")
         elif not skip_file and line.startswith("+") and not line.startswith("+++"):
             body = line[1:].strip()
             if not body or body.startswith("#") or body.startswith("//"):

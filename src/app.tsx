@@ -581,7 +581,7 @@ function HillClimbApp() {
 
   // Connect once using the MCP Apps SDK
   useEffect(() => {
-    const app = new App({ name: "Hill Climb", version: "0.11.0" }, {});
+    const app = new App({ name: "Hill Climb", version: "0.11.1" }, {});
     appRef.current = app;
 
     const applyThemeFromContext = (ctx: ReturnType<App["getHostContext"]>) => {
@@ -1366,7 +1366,7 @@ function HillClimbApp() {
             type="button"
             className="hill-nav-btn"
             aria-current={page === "climbs" ? "page" : undefined}
-            onClick={() => setPage("climbs")}
+            onClick={() => { setSelected(null); setPage("climbs"); }}
           >
             Climbs
             {(repoClimbs?.currentCount ?? 0) > 0 ? (
@@ -1377,7 +1377,7 @@ function HillClimbApp() {
             type="button"
             className="hill-nav-btn"
             aria-current={page === "inbox" ? "page" : undefined}
-            onClick={() => setPage("inbox")}
+            onClick={() => { setSelected(null); setPage("inbox"); }}
           >
             Decisions
             {currentInboxCount > 0 ? <span className="hill-nav-badge">{currentInboxCount}</span> : null}
@@ -1386,7 +1386,7 @@ function HillClimbApp() {
             type="button"
             className="hill-nav-btn"
             aria-current={page === "flows" ? "page" : undefined}
-            onClick={() => setPage("flows")}
+            onClick={() => { setSelected(null); setPage("flows"); }}
           >
             Flows
           </button>
@@ -1503,7 +1503,16 @@ function HillClimbApp() {
                   const dirGlyph = dirMax ? "≥" : "≤";
                   const dirLabel = dirMax ? "higher is better" : "lower is better";
                   const scale = kitId === "flow-ux" ? "/10" : "";
-                  const guardLabel = rig.engine === "repo" && kitId === "flow-ux" ? " + 6 hard guards" : "";
+                  let activeGuards = 0;
+                  if (rig.engine === "repo") {
+                    const kitMeta = kitId ? kitById(kitId) : null;
+                    if (kitMeta && rig.guard.some((g) => g.includes("--all-guards"))) {
+                      activeGuards = kitMeta.guards.length;
+                    } else {
+                      activeGuards = rig.guard.length;
+                    }
+                  }
+                  const guardLabel = activeGuards > 0 ? ` + ${activeGuards} guard${activeGuards === 1 ? "" : "s"}` : "";
                   const coveredText =
                     rig.criterionIds && rig.criterionIds.length > 0
                       ? ` · verifies ${rig.criterionIds.join(", ")}`
