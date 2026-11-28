@@ -1,0 +1,31 @@
+{
+  "kit": "flow-ux",
+  "sample": true,
+  "max_settle_ms": 5000,
+  "flows": [
+    {
+      "id": "onboarding-first-project",
+      "story": "As a first-time user, I land on the empty dashboard, create my first project, and reach the active workspace without reading docs.",
+      "persona": "naive first-time user",
+      "optimal_steps": 4,
+      "expected_outcome": "workspace_ready",
+      "viewport": { "width": 1280, "height": 800 }
+    },
+    {
+      "id": "filter-and-export",
+      "story": "As an operator, I filter records by status, inspect one item's details, and export the matching slice with consistent counts across views.",
+      "persona": "busy operations lead",
+      "optimal_steps": 3,
+      "expected_outcome": "csv_downloaded",
+      "viewport": { "width": 1280, "height": 800 }
+    },
+    {
+      "id": "recover-from-validation-error",
+      "story": "As a user submitting an invalid form, I immediately see which field failed and why, fix it without losing my other inputs, and submit cleanly.",
+      "persona": "first-time form user",
+      "optimal_steps": 3,
+      "expected_outcome": "error_recovered",
+      "viewport": { "width": 1280, "height": 800 }
+    }
+  ]
+}

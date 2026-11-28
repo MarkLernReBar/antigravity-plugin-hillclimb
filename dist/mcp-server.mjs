@@ -37697,6 +37697,26 @@ var planningActions = external_exports.discriminatedUnion("op", [
     liveImagePath: optionalWord.optional(),
     driftDetected: external_exports.boolean(),
     driftNote: optionalWord.optional()
+  }),
+  external_exports.object({
+    op: external_exports.literal("sync_flow_filmstrip"),
+    flowName: word,
+    folder: optionalWord.optional(),
+    designKit: optionalWord.optional(),
+    ref: optionalWord.optional(),
+    frames: external_exports.array(
+      frameInput.extend({
+        autoPins: external_exports.array(
+          external_exports.object({
+            x: external_exports.number().min(0).max(1),
+            y: external_exports.number().min(0).max(1),
+            text: word,
+            kind: external_exports.enum(["point", "rect", "arrow", "path", "step"]).optional(),
+            forAgents: external_exports.boolean().optional()
+          })
+        ).optional()
+      })
+    ).min(1)
   })
 ]);
 var actionSchema = external_exports.union([coreActions, planningActions]);
@@ -39279,6 +39299,86 @@ function applyPlanning(tree, a, now, meta3) {
       frame.driftDetected = a.driftDetected;
       frame.driftNote = a.driftNote?.trim() || null;
       log(tree, at3, flowName, `Frame ${a.frameIndex} of "${flowName}" drift=${a.driftDetected ? "detected" : "cleared"}`, null, meta3);
+      return;
+    }
+    case "sync_flow_filmstrip": {
+      const flowName = text2(a.flowName, "flowName");
+      const rawSteps = Array.isArray(a.frames) ? a.frames : [];
+      if (rawSteps.length === 0) fail2("sync_flow_filmstrip requires at least one frame");
+      const refTag = a.ref?.trim() || "flow-ux";
+      const existing = tree.flows.find((f2) => f2.name === flowName) ?? null;
+      const buildPins = (stepIdx, existingPins, autoPins) => {
+        const kept = existingPins.filter((p2) => !/^\[(?:judge|click)\b/i.test(p2.text.trim()));
+        const taken = new Set(kept.map((p2) => p2.id).filter((id) => Boolean(id)));
+        const added = (autoPins ?? []).map((ap) => {
+          const pinId = nextId2("pin", `${flowName}_${stepIdx}`, taken);
+          taken.add(pinId);
+          return {
+            id: pinId,
+            x: ap.x,
+            y: ap.y,
+            text: text2(ap.text, "pin text"),
+            ...ap.kind ? { kind: ap.kind } : {},
+            forAgents: ap.forAgents ?? true,
+            resolved: false,
+            created: at3
+          };
+        });
+        return [...kept, ...added];
+      };
+      if (!existing) {
+        const frames = rawSteps.map((step, index) => {
+          const base = normalizeFrameInput(tree, step, `frame ${index}`);
+          return {
+            ...base,
+            pins: buildPins(index, [], step.autoPins)
+          };
+        });
+        tree.flows.push({
+          name: flowName,
+          folder: a.folder?.trim() || "Flow Climbs",
+          ...a.designKit?.trim() ? { designKit: a.designKit.trim() } : {},
+          frames
+        });
+        log(tree, at3, flowName, `Synced flow filmstrip "${flowName}" (${frames.length} frame(s), ${refTag})`, null, meta3);
+        return;
+      }
+      if (a.folder?.trim()) existing.folder = a.folder.trim();
+      if (a.designKit?.trim()) existing.designKit = a.designKit.trim();
+      const updated = rawSteps.map((step, index) => {
+        const nextFrame = normalizeFrameInput(tree, step, `frame ${index}`);
+        const current = existing.frames[index];
+        if (!current) {
+          return {
+            ...nextFrame,
+            pins: buildPins(index, [], step.autoPins)
+          };
+        }
+        const curVer = current.version ?? 1;
+        const history = [...current.history ?? []];
+        history.push({
+          version: curVer,
+          title: current.title,
+          html: current.html,
+          kind: current.kind,
+          imagePath: current.imagePath ?? null,
+          viewport: current.viewport ?? null,
+          notes: current.notes ?? null,
+          at: at3,
+          actor: meta3?.actor ?? null,
+          ref: refTag
+        });
+        return {
+          ...nextFrame,
+          version: curVer + 1,
+          history,
+          pins: buildPins(index, current.pins, step.autoPins),
+          driftDetected: false,
+          driftNote: null
+        };
+      });
+      existing.frames = updated;
+      log(tree, at3, flowName, `Updated flow filmstrip "${flowName}" (${updated.length} frame(s), ${refTag})`, null, meta3);
       return;
     }
     default:
@@ -51346,7 +51446,7 @@ function createHillClimbServer(repo, runtime) {
     return projects[0]?.id ?? repo.resolveProjectId();
   };
   const server = new McpServer(
-    { name: "hillclimb", version: "0.10.2" },
+    { name: "hillclimb", version: "0.11.0" },
     {
       capabilities: {
         tools: {},
@@ -51380,7 +51480,7 @@ function createHillClimbServer(repo, runtime) {
     "hillclimb_open",
     {
       title: "Hill Climb",
-      description: "Open interactive Hill Climb UI (outcomes, climbs, inbox, roadmap, flows, insights, reports).",
+      description: "Open Hill Climb UI (outcomes, climbs, decisions, flows, roadmap, reports).",
       inputSchema: {
         projectId: external_exports.string().optional(),
         page: external_exports.enum(["tree", "climbs", "inbox", "roadmap", "flows", "insights", "reports"]).optional(),
@@ -51431,7 +51531,7 @@ function createHillClimbServer(repo, runtime) {
     "hillclimb_setup",
     {
       title: "Install engine",
-      description: "Install climb.py, judge.py, and 5 kits into `.hill-climb/` and exclude it in `.git/info/exclude`.",
+      description: "Install climb.py, judge.py, and 6 kits into .hill-climb/.",
       inputSchema: {
         directory: external_exports.string().min(1).max(1024).optional()
       }
@@ -51450,7 +51550,7 @@ function createHillClimbServer(repo, runtime) {
     "hillclimb_status",
     {
       title: "Climb status",
-      description: "Read climb score, bar, trail, and verdict from card.json/log.jsonl without running checks.",
+      description: "Read climb score, bar, trail, and verdict without running checks.",
       inputSchema: {
         name: external_exports.string().min(1).max(64).optional(),
         directory: external_exports.string().min(1).max(1024).optional(),
@@ -51782,7 +51882,7 @@ ${drift.hint}` : "";
     "hillclimb_outcome",
     {
       title: "Outcome",
-      description: "Read one outcome: contract, goal chain, signal, claim, plan, evidence, comments, and flows.",
+      description: "Read one outcome: contract, signal, claim, plan, evidence, comments, flows.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52189,7 +52289,7 @@ ${drift.hint}` : "";
     "hillclimb_plan_write",
     {
       title: "Write or revise outcome plan",
-      description: "Write version 1 or append a revised full-text implementation plan for an outcome.",
+      description: "Write v1 or append a revised implementation plan for an outcome.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52672,7 +52772,7 @@ ${drift.hint}` : "";
     "hillclimb_search_status",
     {
       title: "Live search status",
-      description: "Read live climb/search baseline, best, target, steps, MAP-Elites cells, and worker status.",
+      description: "Read live climb/search score, steps, MAP-Elites cells, and worker status.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52717,7 +52817,7 @@ ${drift.hint}` : "";
     "hillclimb_search_summit",
     {
       title: "Verify summit",
-      description: "Reconcile runs, verify receipt against contract version/criteria, and confirm evidence.",
+      description: "Reconcile runs, verify receipt against contract, and confirm evidence.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52914,7 +53014,7 @@ ${drift.hint}` : "";
     "hillclimb_search",
     {
       title: "Search",
-      description: "Full-text FTS5 search across goals, outcomes, plans, evidence, comments, flows, artifacts, and climbs.",
+      description: "FTS5 search across goals, outcomes, plans, evidence, comments, flows, climbs.",
       inputSchema: {
         query: external_exports.string().trim().min(1),
         projectId: external_exports.string().optional(),
@@ -53112,9 +53212,9 @@ ${drift.hint}` : "";
     server,
     "hillclimb_design",
     {
-      description: "Scan repo UI components/tokens (`kit`), propose inline HTML/image mockups (`propose`), inspect flows (`inspect`), or resolve pins (`resolve_pin`).",
+      description: "UI kit scan (`kit`), inline mockup (`propose`), flows (`inspect`/`resolve_pin`), or `sync_filmstrip`.",
       inputSchema: {
-        mode: external_exports.enum(["kit", "propose", "inspect", "resolve_pin"]).default("kit"),
+        mode: external_exports.enum(["kit", "propose", "inspect", "resolve_pin", "sync_filmstrip"]).default("kit"),
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
         componentQuery: external_exports.string().optional(),
@@ -53134,7 +53234,14 @@ ${drift.hint}` : "";
         pinId: external_exports.string().optional(),
         pinIndex: external_exports.number().optional(),
         resolved: external_exports.boolean().default(true),
-        resolvedBy: external_exports.string().optional()
+        resolvedBy: external_exports.string().optional(),
+        tracePath: external_exports.string().optional(),
+        judgeJsonPath: external_exports.string().optional(),
+        outcomeKey: external_exports.string().optional(),
+        criterionId: external_exports.string().optional(),
+        climbName: external_exports.string().optional(),
+        step: external_exports.number().optional(),
+        score: external_exports.number().optional()
       },
       _meta: INLINE_DECISION_META
     },
@@ -53291,6 +53398,144 @@ ${drift.hint}` : "";
               flow: { ...flow, frames: flow.frames.map(hydrateFrameImage) }
             }
           });
+        }
+        if (input2.mode === "sync_filmstrip") {
+          const readContainedJson = (relPath) => {
+            if (!relPath?.trim()) return null;
+            if (!dir) throw new Error("Workspace directory required to read tracePath / judgeJsonPath.");
+            const baseReal = realpathSync4(dir);
+            const target = resolve8(baseReal, relPath.trim());
+            const targetReal = realpathSync4(target);
+            if (targetReal !== baseReal && !targetReal.startsWith(`${baseReal}/`)) {
+              throw new Error(`Path escapes workspace root: ${relPath}`);
+            }
+            const parsed = JSON.parse(readFileSync8(targetReal, "utf8"));
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error(`${relPath} must contain a JSON object.`);
+            }
+            return parsed;
+          };
+          const trace = readContainedJson(input2.tracePath);
+          const judge = readContainedJson(input2.judgeJsonPath);
+          const flowName = input2.flowName?.trim() || (typeof trace?.flow === "string" ? trace.flow.trim() : "");
+          if (!flowName) throw new Error("Pass `flowName` (or `tracePath` with a `flow` field) for mode='sync_filmstrip'.");
+          const treeNow = repo.read(pid);
+          const defaultKey = input2.outcomeKey?.trim() || treeNow.outcomes[0]?.key || "";
+          const outcomeObj = treeNow.outcomes.find((o) => o.key === defaultKey);
+          const defaultCrit = input2.criterionId?.trim() || outcomeObj?.criteria[0]?.id || "";
+          if (!defaultKey || !defaultCrit) {
+            throw new Error("Pass `outcomeKey` and `criterionId` (or create an outcome first) so filmstrip frames bind to a contract criterion.");
+          }
+          const judgeIssues = Array.isArray(judge?.frame_issues) ? judge.frame_issues : [];
+          const scoreVal = typeof input2.score === "number" ? input2.score : typeof judge?.score === "number" ? judge.score : typeof trace?.visual_score === "number" ? trace.visual_score : null;
+          const refTag = input2.ref?.trim() || [
+            input2.climbName ? `climb:${input2.climbName}` : "flow-ux",
+            input2.step !== void 0 ? `step:${input2.step}` : null,
+            scoreVal !== null ? `score:${scoreVal}` : null
+          ].filter(Boolean).join(" ");
+          const traceFrames = Array.isArray(trace?.frames) ? trace.frames : [];
+          const explicitFrames = Array.isArray(input2.frames) ? input2.frames : [];
+          const sourceFrames = explicitFrames.length > 0 ? explicitFrames : traceFrames;
+          if (sourceFrames.length === 0) {
+            throw new Error("sync_filmstrip requires `frames` or a `tracePath` containing a non-empty `frames` array.");
+          }
+          const traceSummary = trace ? [
+            trace.completed !== void 0 ? `completed=${String(trace.completed)}` : null,
+            typeof trace.steps === "number" ? `steps=${trace.steps}` : null,
+            typeof trace.backtracks === "number" && trace.backtracks > 0 ? `backtracks=${trace.backtracks}` : null,
+            typeof trace.dead_ends === "number" && trace.dead_ends > 0 ? `dead_ends=${trace.dead_ends}` : null,
+            scoreVal !== null ? `score=${scoreVal}/10` : null
+          ].filter(Boolean).join(" \xB7 ") : scoreVal !== null ? `score=${scoreVal}/10` : "";
+          const normalizedFrames = sourceFrames.map((raw, idx) => {
+            const imgPath = String(raw.imagePath ?? raw.image ?? "").trim();
+            const hydratedImg = imgPath ? readWorkspaceImageDataUri(dir, imgPath) ?? imgPath : null;
+            const kindVal = hydratedImg && !raw.html ? "image" : "html";
+            const title = String(raw.title ?? `Step ${typeof raw.step === "number" ? raw.step : idx + 1}`).trim();
+            const actionText = typeof raw.action === "string" && raw.action.trim() ? raw.action.trim() : "";
+            const settleText = typeof raw.settle_ms === "number" ? `${Math.round(raw.settle_ms)}ms settle` : "";
+            const frameNoteParts = [
+              typeof raw.notes === "string" && raw.notes.trim() ? raw.notes.trim() : "",
+              typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : "",
+              actionText ? `Action: ${actionText}` : "",
+              settleText,
+              idx === 0 && traceSummary ? traceSummary : ""
+            ].filter(Boolean);
+            const autoPins = [];
+            const click = raw.click;
+            if (click && typeof click.x === "number" && typeof click.y === "number" && click.x >= 0 && click.x <= 1 && click.y >= 0 && click.y <= 1) {
+              autoPins.push({
+                x: click.x,
+                y: click.y,
+                kind: "step",
+                forAgents: false,
+                text: `[click] Step ${idx + 1}${actionText ? `: ${actionText}` : ""}`
+              });
+            }
+            for (const iss of judgeIssues) {
+              const fIdx = Number(iss.frame ?? 1) - 1;
+              if (fIdx !== idx) continue;
+              const ix = Number(iss.x ?? 0.5);
+              const iy = Number(iss.y ?? 0.5);
+              const itext = String(iss.text ?? "").trim();
+              if (!itext || !Number.isFinite(ix) || !Number.isFinite(iy)) continue;
+              const sev = String(iss.severity ?? "medium").toUpperCase();
+              autoPins.push({
+                x: Math.max(0, Math.min(1, ix)),
+                y: Math.max(0, Math.min(1, iy)),
+                kind: "point",
+                forAgents: true,
+                text: `[judge:${sev}] ${itext}`
+              });
+            }
+            const vp = raw.viewport ?? trace?.viewport;
+            return {
+              title,
+              key: typeof raw.key === "string" && raw.key.trim() ? raw.key.trim() : defaultKey,
+              criterionId: typeof raw.criterionId === "string" && raw.criterionId.trim() ? raw.criterionId.trim() : defaultCrit,
+              kind: kindVal,
+              html: kindVal === "html" ? String(raw.html ?? "") : "",
+              ...hydratedImg ? { imagePath: hydratedImg } : {},
+              ...vp && typeof vp.width === "number" && typeof vp.height === "number" ? { viewport: { width: vp.width, height: vp.height } } : {},
+              ...frameNoteParts.length > 0 ? { notes: frameNoteParts.join(" \xB7 ") } : {},
+              autoPins
+            };
+          });
+          repo.act(
+            pid,
+            {
+              op: "sync_flow_filmstrip",
+              flowName,
+              folder: input2.folder?.trim() || "Flow Climbs",
+              ...input2.designKit?.trim() ? { designKit: input2.designKit.trim() } : {},
+              ref: refTag,
+              frames: normalizedFrames
+            },
+            { actor, via: "mcp" }
+          );
+          const after2 = repo.view(pid, "main");
+          const syncedFlow = after2.flows.find((f2) => f2.name === flowName) ?? null;
+          const totalAutoPins = normalizedFrames.reduce((sum, f2) => sum + f2.autoPins.length, 0);
+          return jsonResult(
+            {
+              ok: true,
+              projectId: pid,
+              flowName,
+              frameCount: normalizedFrames.length,
+              version: syncedFlow?.frames[0]?.version ?? 1,
+              autoPinsPlaced: totalAutoPins,
+              ref: refTag,
+              ...syncedFlow ? {
+                inlineDecision: {
+                  kind: "flow_inspect",
+                  projectId: pid,
+                  projectDirectory: dir,
+                  flow: { ...syncedFlow, frames: syncedFlow.frames.map(hydrateFrameImage) },
+                  note: `Synced ${normalizedFrames.length} filmstrip frame(s) (${refTag}) with ${totalAutoPins} click/judge pin(s). Open Flows to scrub Before/After versions or drop human feedback pins.`
+                }
+              } : {}
+            },
+            `Synced visual flow filmstrip "${flowName}" (${normalizedFrames.length} frames, v${syncedFlow?.frames[0]?.version ?? 1}, ${totalAutoPins} click/judge pins).`
+          );
         }
         if (!input2.flowName?.trim()) throw new Error("Pass `flowName` for mode='propose'.");
         const existingTree = repo.read(pid);

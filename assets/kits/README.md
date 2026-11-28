@@ -1,6 +1,6 @@
 # Benchmark kits
 
-Five reusable starter kits for the scored climb. Each kit is a manifest, a
+Six reusable starter kits for the scored climb. Each kit is a manifest, a
 scorer, a labelled sample fixture and a preflight CLI. They are installed
 verbatim from `assets/kits/` to `.hill-climb/kits/`, so a project can measure
 its own real data without inventing a scorer.
@@ -12,6 +12,7 @@ its own real data without inventing a scorer.
 | `retrieval` | mean reciprocal rank over judged queries | max |
 | `agent-outcomes` | tasks completed across repeated trials | max |
 | `tuning` | validation objective of the selected candidate | min |
+| `flow-ux` | composite naive-user behavioral + visual filmstrip UX score (0–10) | max |
 
 Standard library only. No model, network, or vendor client.
 

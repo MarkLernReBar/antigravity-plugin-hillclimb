@@ -966,8 +966,8 @@ experiments:
       );
       assert.equal(getClimbStatus(repoDir, "cr-test").summary.baseline, 2);
 
-      // 2. All 5 benchmark kits pass preflight without generating __pycache__
-      for (const kitId of ["correctness", "latency-cost", "retrieval", "agent-outcomes", "tuning"]) {
+      // 2. All 6 benchmark kits pass preflight without generating __pycache__
+      for (const kitId of ["correctness", "latency-cost", "retrieval", "agent-outcomes", "tuning", "flow-ux"]) {
         const res = spawnSync("python3", [join(PLUGIN_ROOT, "assets", "kits", "preflight.py"), "preflight", "--kit", kitId], {
           encoding: "utf8",
         });
@@ -3085,6 +3085,314 @@ experiments:
       assert.equal(healthy.summary.lowTransferWarning, null, "strong holdout transfer (83%) must clear LOW TRANSFER WARNING");
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("v0.11.0 cross-category generalization audit & flow-ux visual user-story climb: strict transfer/bloat gate, flow-ux kit, judge.py --mode filmstrip, and hillclimb_design sync_filmstrip", async () => {
+    const repoDir = tempDir("hc-v011-repo-");
+    const dataDir = tempDir("hc-v011-data-");
+    const binDir = tempDir("hc-v011-bin-");
+    try {
+      const { chmodSync, mkdirSync } = await import("node:fs");
+
+      // 1. Strict transfer + narrow-heuristic bloat gate in climb.py audit --strict
+      initGitRepo(repoDir);
+      installEngine(repoDir);
+      const climbPy = join(repoDir, ".hill-climb", "engine", "climb.py");
+      const judgePy = join(repoDir, ".hill-climb", "engine", "judge.py");
+      assert.ok(existsSync(join(repoDir, ".hill-climb", "kits", "flow-ux", "kit.json")), "installEngine must bundle flow-ux kit");
+
+      writeFileSync(join(repoDir, "classifier.py"), "import re\nDEV = 0.50\nHOLDOUT = 0.50\n", "utf8");
+      writeFileSync(join(repoDir, "check_dev.py"), "import classifier\nprint(f'{classifier.DEV:.4f}')\n", "utf8");
+      writeFileSync(join(repoDir, "check_ho.py"), "import classifier\nprint(f'{classifier.HOLDOUT:.4f}')\n", "utf8");
+      execFileSync("git", ["add", "classifier.py", "check_dev.py", "check_ho.py"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "seed v011 generalization repo"], { cwd: repoDir });
+
+      execFileSync(
+        "python3",
+        [
+          climbPy, "init", "gen-audit",
+          "--goal", "Reach 0.90 across unseen categories",
+          "--check", "python3 -B check_dev.py",
+          "--holdout", "python3 -B check_ho.py",
+          "--direction", "max",
+          "--target", "0.90",
+          "--min-gain", "0.01",
+          "--lock", "check_dev.py",
+          "--lock", "check_ho.py",
+        ],
+        { cwd: repoDir, encoding: "utf8" },
+      );
+
+      // Add 14 narrow regex rules that boost Dev +0.20 while Holdout moves only +0.03 (15% transfer)
+      const regexSpam = Array.from({ length: 14 }, (_, i) => `PAT_${i} = re.compile(r"narrow_rule_${i}")`).join("\n");
+      writeFileSync(join(repoDir, "classifier.py"), `import re\nDEV = 0.70\nHOLDOUT = 0.53\n${regexSpam}\n`, "utf8");
+      execFileSync("python3", [climbPy, "try", "stack narrow category regexes"], { cwd: repoDir, encoding: "utf8" });
+      execFileSync("python3", [climbPy, "holdout", "--why", "mid-check"], { cwd: repoDir, encoding: "utf8" });
+
+      const audit = JSON.parse(
+        execFileSync("python3", [climbPy, "audit", "--json"], { cwd: repoDir, encoding: "utf8" }),
+      ) as {
+        added_regexes: number;
+        low_transfer_warning: string | null;
+        heuristic_bloat_warning: string | null;
+        findings: string[];
+      };
+      assert.ok(audit.added_regexes >= 14, `expected >=14 added_regexes, got ${audit.added_regexes}`);
+      assert.match(audit.low_transfer_warning ?? "", /LOW TRANSFER WARNING/);
+      assert.match(audit.heuristic_bloat_warning ?? "", /NARROW HEURISTIC BLOAT WARNING/);
+
+      // --strict must FAIL on low-transfer + heuristic bloat unless --allow-low-transfer is passed!
+      let strictBlocked = false;
+      try {
+        execFileSync("python3", [climbPy, "audit", "--strict"], { cwd: repoDir, encoding: "utf8" });
+      } catch {
+        strictBlocked = true;
+      }
+      assert.equal(strictBlocked, true, "climb.py audit --strict must fail on low-transfer / narrow-heuristic bloat");
+      const allowedOut = execFileSync("python3", [climbPy, "audit", "--strict", "--allow-low-transfer"], {
+        cwd: repoDir,
+        encoding: "utf8",
+      });
+      assert.match(allowedOut, /NARROW HEURISTIC BLOAT WARNING/);
+
+      // 2. RigEditor flow-ux kit registration + round-trip
+      const flowKit = kitById("flow-ux");
+      assert.ok(flowKit, "flow-ux must be registered in RigEditor KITS");
+      assert.equal(flowKit.direction, "max");
+      assert.equal(flowKit.guards.length, 6);
+      const outcome: Outcome = {
+        key: "UX-ONBOARD",
+        goalKey: "G-UX",
+        version: 1,
+        title: "First-time user completes onboarding cleanly",
+        story: "As a new user, I create a project without dead ends or confusing copy.",
+        criteria: [{ id: "c1", given: "empty account", when: "user creates project", then: "workspace opens cleanly" }],
+        dependsOn: [],
+        rank: 1,
+        recheckDays: null,
+        created: "2026-01-01T00:00:00Z",
+        updated: "2026-01-01T00:00:00Z",
+      };
+      const flowDraft = {
+        ...draftForKit(emptyDraft("repo"), flowKit),
+        covers: { c1: true },
+        target: "8.5",
+        minGain: "0.4",
+        dataDir: ".hill-climb/flow-ux-data",
+        candidate: "python3 run_flow_ux.py --split dev",
+        holdoutCandidate: "python3 run_flow_ux.py --split holdout",
+      };
+      assert.deepEqual(validateDraft(flowDraft, outcome, flowKit, null), []);
+      const builtFlowRig = buildRig(flowDraft, outcome, null, flowKit);
+      assert.equal(builtFlowRig.errors.length, 0);
+      assert.equal(seedDraft(builtFlowRig.rig!, "repo").kit, "flow-ux");
+
+      // 3. judge.py --mode filmstrip --trace ... --out-json ... with mock judge CLI
+      const framesDir = join(repoDir, "flow-frames");
+      mkdirSync(framesDir, { recursive: true });
+      const tinyPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "base64",
+      );
+      writeFileSync(join(framesDir, "step_01.png"), tinyPng);
+      writeFileSync(join(framesDir, "step_02.png"), tinyPng);
+      const tracePath = join(framesDir, "trace.json");
+      writeFileSync(
+        tracePath,
+        JSON.stringify({
+          flow: "Onboarding First Project",
+          story: "Create first project cleanly",
+          completed: true,
+          outcome: "workspace_ready",
+          steps: 2,
+          optimal_steps: 2,
+          backtracks: 0,
+          dead_ends: 0,
+          viewport: { width: 1280, height: 800 },
+          frames: [
+            { step: 1, title: "Empty dashboard", image: "flow-frames/step_01.png", action: "Click Create Project", click: { x: 0.5, y: 0.52 }, settle_ms: 210 },
+            { step: 2, title: "Workspace ready", image: "flow-frames/step_02.png", action: "Submit name", click: { x: 0.62, y: 0.71 }, settle_ms: 420 },
+          ],
+        }),
+        "utf8",
+      );
+
+      // Mock `claude` executable returning structured filmstrip JSON with axes & frame_issues
+      const mockClaude = join(binDir, "claude");
+      writeFileSync(
+        mockClaude,
+        `#!/usr/bin/env python3
+import json, sys
+prompt = sys.stdin.read()
+assert "Step 1:" in prompt and "Step 2:" in prompt, "filmstrip prompt must enumerate ordered steps"
+assert "Onboarding First Project" in prompt, "filmstrip prompt must embed trace summary"
+print(json.dumps({
+  "score": 8.4,
+  "axes": {"clarity": 8.6, "continuity": 8.5, "trust": 8.0, "craft": 8.2, "story_alignment": 8.7},
+  "worst": "Secondary badge contrast is slightly faint on Step 1.",
+  "fix": "Darken the secondary status badge text on the empty dashboard.",
+  "frame_issues": [
+    {"frame": 1, "x": 0.72, "y": 0.18, "severity": "medium", "text": "Secondary badge text contrast is faint"}
+  ]
+}))
+`,
+        "utf8",
+      );
+      chmodSync(mockClaude, 0o755);
+
+      const judgeOutJson = join(framesDir, "judge.json");
+      const judgeNotes = join(framesDir, "judge-notes.md");
+      const judgeScoreOut = execFileSync(
+        "python3",
+        [
+          judgePy,
+          "--mode", "filmstrip",
+          "--rubric", join(repoDir, ".hill-climb", "kits", "flow-ux", "rubric.md"),
+          "--candidate", join(framesDir, "step_01.png"),
+          "--candidate", join(framesDir, "step_02.png"),
+          "--trace", tracePath,
+          "--panel", "claude",
+          "--rounds", "2",
+          "--notes", judgeNotes,
+          "--out-json", judgeOutJson,
+        ],
+        { cwd: repoDir, encoding: "utf8", env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` } },
+      ).trim();
+      assert.equal(judgeScoreOut, "8.4");
+      const judgeParsed = JSON.parse(readFileSync(judgeOutJson, "utf8")) as {
+        mode: string;
+        score: number;
+        axes: Record<string, number>;
+        frame_issues: Array<{ frame: number; x: number; y: number; severity: string; text: string }>;
+      };
+      assert.equal(judgeParsed.mode, "filmstrip");
+      assert.equal(judgeParsed.axes.clarity, 8.6);
+      assert.equal(judgeParsed.frame_issues.length, 1);
+      assert.equal(judgeParsed.frame_issues[0]?.frame, 1);
+
+      // 4. End-to-end MCP hillclimb_design(mode="sync_filmstrip"): v1 -> human pin -> v2 preserves human pin & Before/After history
+      const db = openDatabase(dataDir);
+      const repo = createRepository(db);
+      repo.registerProject({ id: "ux-proj", name: "UX Demo", directory: repoDir });
+      repo.act("ux-proj", { op: "create_goal", key: "G-UX", title: "Intuitive UX", brief: "Zero confusion", parentGoalKey: null, rank: 1 });
+      repo.act("ux-proj", {
+        op: "create_outcome",
+        key: "UX-ONBOARD",
+        goalKey: "G-UX",
+        contract: {
+          title: outcome.title,
+          story: outcome.story,
+          criteria: outcome.criteria,
+          dependsOn: [],
+          rank: 1,
+          recheckDays: null,
+        },
+      });
+      repo.close();
+
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [join(PLUGIN_ROOT, "dist", "mcp-server.mjs"), "--data-dir", dataDir],
+        env: { ...process.env, HILLCLIMB_DISABLE_CONVERSATION_SERVICE: "1" },
+      });
+      const client = new Client({ name: "v011-test-client", version: "1.0.0" });
+      await client.connect(transport);
+      try {
+        // v1 sync
+        const sync1 = await client.callTool({
+          name: "hillclimb_design",
+          arguments: {
+            mode: "sync_filmstrip",
+            projectId: "ux-proj",
+            flowName: "Onboarding First Project",
+            outcomeKey: "UX-ONBOARD",
+            criterionId: "c1",
+            climbName: "onboarding-ux",
+            step: 1,
+            tracePath: "flow-frames/trace.json",
+            judgeJsonPath: "flow-frames/judge.json",
+          },
+        });
+        assert.ok(!sync1.isError, `sync_filmstrip v1 failed: ${JSON.stringify(sync1)}`);
+        const s1Data = sync1.structuredContent as {
+          version: number;
+          frameCount: number;
+          autoPinsPlaced: number;
+          inlineDecision?: { kind: string; flow: { frames: Array<{ imagePath?: string; pins: Array<{ text: string }> }> } };
+        };
+        assert.equal(s1Data.version, 1);
+        assert.equal(s1Data.frameCount, 2);
+        assert.equal(s1Data.autoPinsPlaced, 3, "2 click pins + 1 judge pin");
+        assert.ok(s1Data.inlineDecision?.flow.frames[0]?.imagePath?.startsWith("data:image/png;base64,"));
+
+        // Human drops a custom pin on frame 0
+        await client.callTool({
+          name: "hillclimb_act",
+          arguments: {
+            projectId: "ux-proj",
+            action: {
+              op: "pin",
+              name: "Onboarding First Project",
+              frame: 0,
+              x: 0.25,
+              y: 0.3,
+              text: "Make primary CTA copy say Create first workspace",
+              forAgents: true,
+            },
+          },
+        });
+
+        // v2 sync preserves human pin and archives v1 into frame.history for Before/After comparison
+        const sync2 = await client.callTool({
+          name: "hillclimb_design",
+          arguments: {
+            mode: "sync_filmstrip",
+            projectId: "ux-proj",
+            flowName: "Onboarding First Project",
+            outcomeKey: "UX-ONBOARD",
+            criterionId: "c1",
+            climbName: "onboarding-ux",
+            step: 2,
+            score: 9.1,
+            tracePath: "flow-frames/trace.json",
+          },
+        });
+        assert.ok(!sync2.isError);
+        const s2Data = sync2.structuredContent as {
+          version: number;
+          inlineDecision?: { flow: { frames: Array<{ version: number; history?: unknown[]; pins: Array<{ text: string }> }> } };
+        };
+        assert.equal(s2Data.version, 2);
+        const f0 = s2Data.inlineDecision?.flow.frames[0];
+        assert.equal(f0?.history?.length, 1, "v1 must be saved in history for Before/After compare");
+        assert.ok(
+          f0?.pins.some((p) => p.text.includes("Create first workspace")),
+          "human-drawn pin must be preserved across filmstrip refreshes",
+        );
+        assert.ok(
+          !f0?.pins.some((p) => p.text.startsWith("[judge:")),
+          "stale automated judge pin must clear when refreshed without judge issues",
+        );
+
+        // Path traversal must be rejected
+        const escaped = await client.callTool({
+          name: "hillclimb_design",
+          arguments: {
+            mode: "sync_filmstrip",
+            projectId: "ux-proj",
+            flowName: "Escape",
+            tracePath: "../outside.json",
+          },
+        });
+        assert.equal(escaped.isError, true, "sync_filmstrip must reject workspace-escaping tracePath");
+      } finally {
+        await client.close();
+      }
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(binDir, { recursive: true, force: true });
     }
   });
 });

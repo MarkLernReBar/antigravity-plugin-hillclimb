@@ -1,0 +1,2 @@
+{"flow": "onboarding-first-project", "completed": true, "outcome": "workspace_ready", "steps": 4, "frames": [{"step": 1, "image": "frames/onboard_01.png"}], "visual_score": 8.5}
+{"flow": "filter-and-export", "completed": true, "outcome": "csv_downloaded", "steps": 3, "frames": [{"step": 1, "image": "frames/export_01.png"}], "visual_score": 8.0}

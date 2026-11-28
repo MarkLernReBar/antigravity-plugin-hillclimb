@@ -1062,6 +1062,204 @@ def _tuning_guards(
 
 
 # ---------------------------------------------------------------------------
+# flow-ux (visual & behavioral user story / flow evaluation)
+# ---------------------------------------------------------------------------
+
+
+_FLOW_UX_AXES = ("clarity", "continuity", "trust", "craft", "story_alignment")
+
+
+def _nonneg_int(value: object, label: str) -> int:
+    require(
+        isinstance(value, int) and not isinstance(value, bool) and value >= 0,
+        f"{label} must be a nonnegative integer",
+    )
+    return int(value)
+
+
+def _nonneg_float(value: object, label: str) -> float:
+    require(is_finite_number(value) and float(value) >= 0.0, f"{label} must be a finite nonnegative number")
+    return float(value)
+
+
+def _flow_ux_score(manifest: dict, rows: list[dict], _holdout: dict | None = None) -> dict:
+    flow_specs = cases(manifest, "flows")
+    by_id = {spec["id"]: spec for spec in flow_specs}
+    by_flow: dict[str, dict] = {}
+    for row in rows:
+        fid = row.get("flow")
+        require(isinstance(fid, str) and fid, "every row needs a nonempty string flow id")
+        require(fid in by_id, f"unknown flow {fid!r}")
+        require(fid not in by_flow, f"duplicate flow {fid!r}")
+        by_flow[fid] = row
+    missing = [fid for fid in by_id if fid not in by_flow]
+    require(not missing, f"missing flow(s): {', '.join(missing)}")
+
+    scores: list[float] = []
+    per_flow: dict[str, dict] = {}
+    for spec in flow_specs:
+        fid = spec["id"]
+        row = by_flow[fid]
+        completed = row.get("completed")
+        require(isinstance(completed, bool), f"flow {fid}: completed must be a boolean")
+        outcome = row.get("outcome")
+        require(isinstance(outcome, str), f"flow {fid}: outcome must be a string")
+        optimal = _nonneg_int(spec.get("optimal_steps", 1), f"manifest flow {fid}: optimal_steps")
+        require(optimal >= 1, f"manifest flow {fid}: optimal_steps must be >= 1")
+        steps = _nonneg_int(row.get("steps"), f"flow {fid}: steps")
+        require(steps >= 1, f"flow {fid}: steps must be >= 1")
+        backtracks = _nonneg_int(row.get("backtracks", 0), f"flow {fid}: backtracks")
+        dead_ends = _nonneg_int(row.get("dead_ends", 0), f"flow {fid}: dead_ends")
+        dead_air_s = _nonneg_float(row.get("dead_air_s", 0.0), f"flow {fid}: dead_air_s")
+        max_settle_ms = _nonneg_float(row.get("max_settle_ms", 0.0), f"flow {fid}: max_settle_ms")
+        console_errors = _nonneg_int(row.get("console_errors", 0), f"flow {fid}: console_errors")
+        network_errors = _nonneg_int(row.get("network_errors", 0), f"flow {fid}: network_errors")
+        overflow_px = _nonneg_float(row.get("overflow_px", 0.0), f"flow {fid}: overflow_px")
+        overlap_count = _nonneg_int(row.get("overlap_count", 0), f"flow {fid}: overlap_count")
+        a11y_critical = _nonneg_int(row.get("a11y_critical", 0), f"flow {fid}: a11y_critical")
+
+        frames = row.get("frames")
+        require(isinstance(frames, list), f"flow {fid}: frames must be a list")
+
+        visual_score: float | None = None
+        if row.get("visual_score") is not None:
+            raw_vs = row["visual_score"]
+            require(
+                is_finite_number(raw_vs) and 0.0 <= float(raw_vs) <= 10.0,
+                f"flow {fid}: visual_score must be finite in [0, 10]",
+            )
+            visual_score = float(raw_vs)
+        elif row.get("visual_axes") is not None:
+            axes = row["visual_axes"]
+            require(isinstance(axes, dict) and axes, f"flow {fid}: visual_axes must be a nonempty object")
+            vals: list[float] = []
+            for k, v in axes.items():
+                require(k in _FLOW_UX_AXES, f"flow {fid}: unknown visual axis {k!r}")
+                require(
+                    is_finite_number(v) and 0.0 <= float(v) <= 10.0,
+                    f"flow {fid}: visual_axes.{k} must be finite in [0, 10]",
+                )
+                vals.append(float(v))
+            visual_score = sum(vals) / len(vals)
+
+        expected_outcome = spec.get("expected_outcome")
+        matched_outcome = completed and (expected_outcome is None or outcome == expected_outcome)
+
+        raw_beh = 10.0 if matched_outcome else 2.0
+        if steps > optimal:
+            excess_ratio = (steps - optimal) / float(optimal)
+            raw_beh -= min(3.5, excess_ratio * 2.5)
+        raw_beh -= backtracks * 0.8
+        raw_beh -= dead_ends * 1.0
+        if dead_air_s > 2.0:
+            raw_beh -= min(3.0, (dead_air_s - 2.0) * 0.35)
+        raw_beh -= (console_errors + network_errors) * 1.5
+        if overflow_px > 0.0:
+            raw_beh -= 1.2
+        raw_beh -= overlap_count * 1.0
+        raw_beh -= a11y_critical * 1.0
+        behavioral = round(max(0.0, min(10.0, raw_beh)), 4)
+
+        composite = (0.40 * behavioral + 0.60 * visual_score) if visual_score is not None else behavioral
+        if not matched_outcome:
+            composite = min(composite, 2.5)
+        composite = round(max(0.0, min(10.0, composite)), 4)
+
+        scores.append(composite)
+        per_flow[fid] = {
+            "score": composite,
+            "behavioral": behavioral,
+            "visual": round(visual_score, 4) if visual_score is not None else None,
+            "completed": matched_outcome,
+            "steps": steps,
+            "optimal_steps": optimal,
+            "backtracks": backtracks,
+            "dead_ends": dead_ends,
+            "dead_air_s": dead_air_s,
+            "max_settle_ms": max_settle_ms,
+            "errors": console_errors + network_errors,
+            "overflow_px": overflow_px,
+            "overlap_count": overlap_count,
+            "a11y_critical": a11y_critical,
+            "frames": len(frames),
+        }
+
+    mean_score = round(sum(scores) / len(scores), 4)
+    return {
+        "score": mean_score,
+        "metric": "flow_ux_score",
+        "direction": "max",
+        "unit": "score",
+        "flows_total": len(flow_specs),
+        "flows_completed": sum(1 for item in per_flow.values() if item["completed"]),
+        "per_flow": per_flow,
+        "warnings": sample_warnings(manifest),
+    }
+
+
+def _flow_ux_guards(
+    manifest: dict, rows: list[dict], _result: dict, _holdout: dict | None = None
+) -> dict[str, list[str]]:
+    flow_specs = cases(manifest, "flows")
+    by_id = {spec["id"]: spec for spec in flow_specs}
+    by_flow = {row["flow"]: row for row in rows if isinstance(row.get("flow"), str)}
+    max_allowed_settle = float(manifest.get("max_settle_ms", 5000))
+
+    completeness: list[str] = []
+    task_completion: list[str] = []
+    no_runtime_errors: list[str] = []
+    no_layout_breaks: list[str] = []
+    a11y_clean: list[str] = []
+    visual_evidence: list[str] = []
+
+    for spec in flow_specs:
+        fid = spec["id"]
+        row = by_flow.get(fid)
+        if row is None:
+            completeness.append(f"missing flow {fid}")
+            continue
+        expected_outcome = spec.get("expected_outcome")
+        if not row.get("completed"):
+            task_completion.append(f"{fid}: naive user did not complete flow")
+        elif expected_outcome is not None and row.get("outcome") != expected_outcome:
+            task_completion.append(f"{fid}: outcome {row.get('outcome')!r} != expected {expected_outcome!r}")
+        c_err = int(row.get("console_errors", 0))
+        n_err = int(row.get("network_errors", 0))
+        if c_err > 0 or n_err > 0:
+            no_runtime_errors.append(f"{fid}: {c_err} console error(s), {n_err} network error(s)")
+        ov = float(row.get("overflow_px", 0.0))
+        ol = int(row.get("overlap_count", 0))
+        if ov > 0.0 or ol > 0:
+            no_layout_breaks.append(f"{fid}: overflow={ov:g}px, overlaps={ol}")
+        a11y = int(row.get("a11y_critical", 0))
+        if a11y > 0:
+            a11y_clean.append(f"{fid}: {a11y} critical a11y violation(s)")
+        frames = row.get("frames") or []
+        if not frames:
+            visual_evidence.append(f"{fid}: no captured screenshot frames")
+        else:
+            missing_img = [
+                idx + 1
+                for idx, fr in enumerate(frames)
+                if not isinstance(fr, dict) or not isinstance(fr.get("image"), str) or not fr["image"].strip()
+            ]
+            if missing_img:
+                visual_evidence.append(f"{fid}: frame(s) {missing_img} missing image path")
+        settle = float(row.get("max_settle_ms", 0.0))
+        if settle > max_allowed_settle:
+            visual_evidence.append(f"{fid}: max_settle_ms {settle:g}ms > {max_allowed_settle:g}ms limit")
+
+    return {
+        "completeness": completeness,
+        "task_completion": task_completion,
+        "no_runtime_errors": no_runtime_errors,
+        "no_layout_breaks": no_layout_breaks,
+        "a11y_clean": a11y_clean,
+        "visual_evidence": visual_evidence,
+    }
+
+
+# ---------------------------------------------------------------------------
 # dispatch
 # ---------------------------------------------------------------------------
 
@@ -1072,6 +1270,7 @@ SCORERS = {
     "retrieval": _retrieval_score,
     "agent-outcomes": _agent_score,
     "tuning": _tuning_score,
+    "flow-ux": _flow_ux_score,
 }
 
 GUARDS = {
@@ -1080,6 +1279,7 @@ GUARDS = {
     "retrieval": _retrieval_guards,
     "agent-outcomes": _agent_guards,
     "tuning": _tuning_guards,
+    "flow-ux": _flow_ux_guards,
 }
 
 
@@ -1098,7 +1298,15 @@ def guard_failures(
 def _require_disjoint(kit: str, manifest: dict, holdout: dict) -> None:
     if kit == "tuning":
         return
-    key = "queries" if kit == "retrieval" else "tasks" if kit == "agent-outcomes" else "cases"
+    key = (
+        "queries"
+        if kit == "retrieval"
+        else "tasks"
+        if kit == "agent-outcomes"
+        else "flows"
+        if kit == "flow-ux"
+        else "cases"
+    )
     main_ids = {row["id"] for row in cases(manifest, key)}
     holdout_ids = {row["id"] for row in cases(holdout, key)}
     overlap = main_ids & holdout_ids
@@ -1259,6 +1467,12 @@ def score_main(kit: str, argv: list[str]) -> int:
             return EXIT_OK
         for warning in result.get("warnings", []):
             print(f"warning: {warning}", file=sys.stderr)
+        if kit == "flow-ux" and args.holdout is None and isinstance(result.get("per_flow"), dict):
+            parts = []
+            for fid, info in result["per_flow"].items():
+                vis_s = f",vis={info['visual']:g}" if info["visual"] is not None else ""
+                parts.append(f"{fid}={info['score']:g}(beh={info['behavioral']:g}{vis_s},steps={info['steps']}/{info['optimal_steps']})")
+            print(f"FLOW_UX {' '.join(parts)}", file=sys.stderr)
         print(
             f"{kit}: {format_number(result['score'])} {result['unit']} "
             f"({result['direction']}); {result['metric']}",

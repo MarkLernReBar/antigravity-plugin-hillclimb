@@ -275,7 +275,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     return projects[0]?.id ?? repo.resolveProjectId();
   };
   const server = new McpServer(
-    { name: "hillclimb", version: "0.10.2" },
+    { name: "hillclimb", version: "0.11.0" },
     {
       capabilities: {
         tools: {},
@@ -319,7 +319,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_open",
     {
       title: "Hill Climb",
-      description: "Open interactive Hill Climb UI (outcomes, climbs, inbox, roadmap, flows, insights, reports).",
+      description: "Open Hill Climb UI (outcomes, climbs, decisions, flows, roadmap, reports).",
       inputSchema: {
         projectId: z.string().optional(),
         page: z.enum(["tree", "climbs", "inbox", "roadmap", "flows", "insights", "reports"]).optional(),
@@ -377,7 +377,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_setup",
     {
       title: "Install engine",
-      description: "Install climb.py, judge.py, and 5 kits into `.hill-climb/` and exclude it in `.git/info/exclude`.",
+      description: "Install climb.py, judge.py, and 6 kits into .hill-climb/.",
       inputSchema: {
         directory: z.string().min(1).max(1024).optional(),
       },
@@ -397,7 +397,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_status",
     {
       title: "Climb status",
-      description: "Read climb score, bar, trail, and verdict from card.json/log.jsonl without running checks.",
+      description: "Read climb score, bar, trail, and verdict without running checks.",
       inputSchema: {
         name: z.string().min(1).max(64).optional(),
         directory: z.string().min(1).max(1024).optional(),
@@ -758,7 +758,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_outcome",
     {
       title: "Outcome",
-      description: "Read one outcome: contract, goal chain, signal, claim, plan, evidence, comments, and flows.",
+      description: "Read one outcome: contract, signal, claim, plan, evidence, comments, flows.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1200,7 +1200,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_plan_write",
     {
       title: "Write or revise outcome plan",
-      description: "Write version 1 or append a revised full-text implementation plan for an outcome.",
+      description: "Write v1 or append a revised implementation plan for an outcome.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1726,7 +1726,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_search_status",
     {
       title: "Live search status",
-      description: "Read live climb/search baseline, best, target, steps, MAP-Elites cells, and worker status.",
+      description: "Read live climb/search score, steps, MAP-Elites cells, and worker status.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1772,7 +1772,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_search_summit",
     {
       title: "Verify summit",
-      description: "Reconcile runs, verify receipt against contract version/criteria, and confirm evidence.",
+      description: "Reconcile runs, verify receipt against contract, and confirm evidence.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1983,7 +1983,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_search",
     {
       title: "Search",
-      description: "Full-text FTS5 search across goals, outcomes, plans, evidence, comments, flows, artifacts, and climbs.",
+      description: "FTS5 search across goals, outcomes, plans, evidence, comments, flows, climbs.",
       inputSchema: {
         query: z.string().trim().min(1),
         projectId: z.string().optional(),
@@ -2188,9 +2188,9 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     server,
     "hillclimb_design",
     {
-      description: "Scan repo UI components/tokens (`kit`), propose inline HTML/image mockups (`propose`), inspect flows (`inspect`), or resolve pins (`resolve_pin`).",
+      description: "UI kit scan (`kit`), inline mockup (`propose`), flows (`inspect`/`resolve_pin`), or `sync_filmstrip`.",
       inputSchema: {
-        mode: z.enum(["kit", "propose", "inspect", "resolve_pin"]).default("kit"),
+        mode: z.enum(["kit", "propose", "inspect", "resolve_pin", "sync_filmstrip"]).default("kit"),
         projectId: z.string().optional(),
         directory: z.string().optional(),
         componentQuery: z.string().optional(),
@@ -2211,6 +2211,13 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
         pinIndex: z.number().optional(),
         resolved: z.boolean().default(true),
         resolvedBy: z.string().optional(),
+        tracePath: z.string().optional(),
+        judgeJsonPath: z.string().optional(),
+        outcomeKey: z.string().optional(),
+        criterionId: z.string().optional(),
+        climbName: z.string().optional(),
+        step: z.number().optional(),
+        score: z.number().optional(),
       },
       _meta: INLINE_DECISION_META,
     },
@@ -2376,6 +2383,189 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
               flow: { ...flow, frames: flow.frames.map(hydrateFrameImage) },
             },
           });
+        }
+
+        if (input.mode === "sync_filmstrip") {
+          const readContainedJson = (relPath: string | undefined): Record<string, unknown> | null => {
+            if (!relPath?.trim()) return null;
+            if (!dir) throw new Error("Workspace directory required to read tracePath / judgeJsonPath.");
+            const baseReal = realpathSync(dir);
+            const target = resolve(baseReal, relPath.trim());
+            const targetReal = realpathSync(target);
+            if (targetReal !== baseReal && !targetReal.startsWith(`${baseReal}/`)) {
+              throw new Error(`Path escapes workspace root: ${relPath}`);
+            }
+            const parsed: unknown = JSON.parse(readFileSync(targetReal, "utf8"));
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error(`${relPath} must contain a JSON object.`);
+            }
+            return parsed as Record<string, unknown>;
+          };
+
+          const trace = readContainedJson(input.tracePath);
+          const judge = readContainedJson(input.judgeJsonPath);
+          const flowName = (
+            input.flowName?.trim() ||
+            (typeof trace?.flow === "string" ? trace.flow.trim() : "")
+          );
+          if (!flowName) throw new Error("Pass `flowName` (or `tracePath` with a `flow` field) for mode='sync_filmstrip'.");
+
+          const treeNow = repo.read(pid);
+          const defaultKey = input.outcomeKey?.trim() || treeNow.outcomes[0]?.key || "";
+          const outcomeObj = treeNow.outcomes.find((o) => o.key === defaultKey);
+          const defaultCrit = input.criterionId?.trim() || outcomeObj?.criteria[0]?.id || "";
+          if (!defaultKey || !defaultCrit) {
+            throw new Error("Pass `outcomeKey` and `criterionId` (or create an outcome first) so filmstrip frames bind to a contract criterion.");
+          }
+
+          const judgeIssues = Array.isArray(judge?.frame_issues)
+            ? (judge!.frame_issues as Array<Record<string, unknown>>)
+            : [];
+          const scoreVal =
+            typeof input.score === "number"
+              ? input.score
+              : typeof judge?.score === "number"
+                ? (judge.score as number)
+                : typeof trace?.visual_score === "number"
+                  ? (trace.visual_score as number)
+                  : null;
+          const refTag =
+            input.ref?.trim() ||
+            [
+              input.climbName ? `climb:${input.climbName}` : "flow-ux",
+              input.step !== undefined ? `step:${input.step}` : null,
+              scoreVal !== null ? `score:${scoreVal}` : null,
+            ]
+              .filter(Boolean)
+              .join(" ");
+
+          const traceFrames = Array.isArray(trace?.frames) ? (trace!.frames as Array<Record<string, unknown>>) : [];
+          const explicitFrames = Array.isArray(input.frames) ? (input.frames as Array<Record<string, unknown>>) : [];
+          const sourceFrames: Array<Record<string, unknown>> = explicitFrames.length > 0 ? explicitFrames : traceFrames;
+          if (sourceFrames.length === 0) {
+            throw new Error("sync_filmstrip requires `frames` or a `tracePath` containing a non-empty `frames` array.");
+          }
+
+          const traceSummary = trace
+            ? [
+                trace.completed !== undefined ? `completed=${String(trace.completed)}` : null,
+                typeof trace.steps === "number" ? `steps=${trace.steps}` : null,
+                typeof trace.backtracks === "number" && trace.backtracks > 0 ? `backtracks=${trace.backtracks}` : null,
+                typeof trace.dead_ends === "number" && trace.dead_ends > 0 ? `dead_ends=${trace.dead_ends}` : null,
+                scoreVal !== null ? `score=${scoreVal}/10` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : scoreVal !== null
+              ? `score=${scoreVal}/10`
+              : "";
+
+          const normalizedFrames = sourceFrames.map((raw, idx) => {
+            const imgPath = String(raw.imagePath ?? raw.image ?? "").trim();
+            const hydratedImg = imgPath ? (readWorkspaceImageDataUri(dir, imgPath) ?? imgPath) : null;
+            const kindVal = hydratedImg && !raw.html ? ("image" as const) : ("html" as const);
+            const title = String(raw.title ?? `Step ${typeof raw.step === "number" ? raw.step : idx + 1}`).trim();
+            const actionText = typeof raw.action === "string" && raw.action.trim() ? raw.action.trim() : "";
+            const settleText = typeof raw.settle_ms === "number" ? `${Math.round(raw.settle_ms)}ms settle` : "";
+            const frameNoteParts = [
+              typeof raw.notes === "string" && raw.notes.trim() ? raw.notes.trim() : "",
+              typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : "",
+              actionText ? `Action: ${actionText}` : "",
+              settleText,
+              idx === 0 && traceSummary ? traceSummary : "",
+            ].filter(Boolean);
+
+            const autoPins: Array<{ x: number; y: number; text: string; kind?: "point" | "step"; forAgents?: boolean }> = [];
+            const click = raw.click as { x?: unknown; y?: unknown } | undefined;
+            if (
+              click &&
+              typeof click.x === "number" &&
+              typeof click.y === "number" &&
+              click.x >= 0 &&
+              click.x <= 1 &&
+              click.y >= 0 &&
+              click.y <= 1
+            ) {
+              autoPins.push({
+                x: click.x,
+                y: click.y,
+                kind: "step",
+                forAgents: false,
+                text: `[click] Step ${idx + 1}${actionText ? `: ${actionText}` : ""}`,
+              });
+            }
+            for (const iss of judgeIssues) {
+              const fIdx = Number(iss.frame ?? 1) - 1;
+              if (fIdx !== idx) continue;
+              const ix = Number(iss.x ?? 0.5);
+              const iy = Number(iss.y ?? 0.5);
+              const itext = String(iss.text ?? "").trim();
+              if (!itext || !Number.isFinite(ix) || !Number.isFinite(iy)) continue;
+              const sev = String(iss.severity ?? "medium").toUpperCase();
+              autoPins.push({
+                x: Math.max(0, Math.min(1, ix)),
+                y: Math.max(0, Math.min(1, iy)),
+                kind: "point",
+                forAgents: true,
+                text: `[judge:${sev}] ${itext}`,
+              });
+            }
+
+            const vp = (raw.viewport ?? trace?.viewport) as { width?: number; height?: number } | undefined;
+            return {
+              title,
+              key: typeof raw.key === "string" && raw.key.trim() ? raw.key.trim() : defaultKey,
+              criterionId: typeof raw.criterionId === "string" && raw.criterionId.trim() ? raw.criterionId.trim() : defaultCrit,
+              kind: kindVal,
+              html: kindVal === "html" ? String(raw.html ?? "") : "",
+              ...(hydratedImg ? { imagePath: hydratedImg } : {}),
+              ...(vp && typeof vp.width === "number" && typeof vp.height === "number"
+                ? { viewport: { width: vp.width, height: vp.height } }
+                : {}),
+              ...(frameNoteParts.length > 0 ? { notes: frameNoteParts.join(" · ") } : {}),
+              autoPins,
+            };
+          });
+
+          repo.act(
+            pid,
+            {
+              op: "sync_flow_filmstrip",
+              flowName,
+              folder: input.folder?.trim() || "Flow Climbs",
+              ...(input.designKit?.trim() ? { designKit: input.designKit.trim() } : {}),
+              ref: refTag,
+              frames: normalizedFrames,
+            },
+            { actor, via: "mcp" },
+          );
+
+          const after = repo.view(pid, "main");
+          const syncedFlow = after.flows.find((f) => f.name === flowName) ?? null;
+          const totalAutoPins = normalizedFrames.reduce((sum, f) => sum + f.autoPins.length, 0);
+          return jsonResult(
+            {
+              ok: true,
+              projectId: pid,
+              flowName,
+              frameCount: normalizedFrames.length,
+              version: syncedFlow?.frames[0]?.version ?? 1,
+              autoPinsPlaced: totalAutoPins,
+              ref: refTag,
+              ...(syncedFlow
+                ? {
+                    inlineDecision: {
+                      kind: "flow_inspect" as const,
+                      projectId: pid,
+                      projectDirectory: dir,
+                      flow: { ...syncedFlow, frames: syncedFlow.frames.map(hydrateFrameImage) },
+                      note: `Synced ${normalizedFrames.length} filmstrip frame(s) (${refTag}) with ${totalAutoPins} click/judge pin(s). Open Flows to scrub Before/After versions or drop human feedback pins.`,
+                    },
+                  }
+                : {}),
+            },
+            `Synced visual flow filmstrip "${flowName}" (${normalizedFrames.length} frames, v${syncedFlow?.frames[0]?.version ?? 1}, ${totalAutoPins} click/judge pins).`,
+          );
         }
 
         // mode === "propose"

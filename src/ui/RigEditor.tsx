@@ -3,6 +3,7 @@ import latencyKit from "../../assets/kits/latency-cost/kit.json"
 import retrievalKit from "../../assets/kits/retrieval/kit.json"
 import agentKit from "../../assets/kits/agent-outcomes/kit.json"
 import tuningKit from "../../assets/kits/tuning/kit.json"
+import flowUxKit from "../../assets/kits/flow-ux/kit.json"
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import type { Outcome } from '../model.js'
 import type { RepoRig, Rig, SearchRig } from '../search-bridge.js'
@@ -38,7 +39,7 @@ export interface KitMeta {
   notes: string
 }
 
-export const KITS: readonly KitMeta[] = [correctnessKit, latencyKit, retrievalKit, agentKit, tuningKit].map(kit => {
+export const KITS: readonly KitMeta[] = [correctnessKit, latencyKit, retrievalKit, agentKit, tuningKit, flowUxKit].map(kit => {
   if (kit.direction !== "min" && kit.direction !== "max") throw new Error("Invalid direction in " + kit.id);
   const knownBad = kit.knownBad.map(control => {
     const expect = control.expect;

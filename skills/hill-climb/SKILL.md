@@ -141,7 +141,7 @@ Pick the strongest command that prints a score (see `references/checks.md`, `ref
 1. **Exact:** reference match count or test failure count.
 2. **Work count:** round trips, queries, bytes, allocations, tokens (steady and fast).
 3. **Clock:** only when no count fits—use `--runs 3+` and `--paired` on shared machines.
-4. **Judge panel:** `.hill-climb/engine/judge.py` with locked rubric & reference screenshots when only taste can tell (`--rounds 2+`, `--min-gain 0.5+`, multi-provider `--panel`).
+4. **Judge panel & Visual Flow Climbs (`flow-ux`):** `.hill-climb/engine/judge.py` with locked rubric & reference screenshots when only taste can tell (`--rounds 2+`, `--min-gain 0.5+`, multi-provider `--panel`). For interactive user stories & UX flows, use the **`flow-ux`** kit (`assets/kits/flow-ux/` + `judge.py --mode filmstrip --trace ... --out-json ...` + `hillclimb_design(mode="sync_filmstrip")`); see `references/flow-ux.md`.
 
 Key check flags and rules:
 - Use `--score '<regex>'` to extract numbers from runner summaries (last matching line, captures summed; passing run with no match = `0`). Use `--score-mode failure-count` when a passing runner omits `0 failed`. Repeat `--check` to sum multiple commands.

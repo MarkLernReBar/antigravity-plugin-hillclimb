@@ -1301,8 +1301,40 @@ def holdout_transfer_warning(card, holdouts):
     )
 
 
-def low_transfer_warning(card, holdouts):
-    """Warn when holdout improved only weakly (<30% transfer) relative to a material visible gain."""
+_ADDED_REGEX_RE = re.compile(r"\b(?:re\.(?:compile|search|match|findall|fullmatch|sub)\s*\(|new\s+RegExp\s*\()")
+
+
+def audit_diff_generalization(card):
+    """Measure added production LOC and regex density across start_commit..HEAD (ignoring locked & test files)."""
+    start_commit = card.get("start_commit")
+    if not start_commit:
+        return {"added_prod_lines": 0, "added_regexes": 0, "prod_files": 0}
+    diff_text = git("diff", "-U0", f"{start_commit}..HEAD", check=False)
+    if not diff_text:
+        return {"added_prod_lines": 0, "added_regexes": 0, "prod_files": 0}
+    locked = card.get("lock") or []
+    added_lines = 0
+    added_regexes = 0
+    prod_files = set()
+    cur_file = ""
+    skip_file = True
+    for line in diff_text.splitlines():
+        if line.startswith("+++ b/"):
+            cur_file = line[6:]
+            is_locked = bool(locked) and not outside([cur_file], locked)
+            skip_file = is_locked or bool(_TEST_FILE_RE.search(cur_file)) or cur_file.startswith(".hill-climb/")
+        elif not skip_file and line.startswith("+") and not line.startswith("+++"):
+            body = line[1:].strip()
+            if not body or body.startswith("#") or body.startswith("//"):
+                continue
+            added_lines += 1
+            prod_files.add(cur_file)
+            added_regexes += len(_ADDED_REGEX_RE.findall(body))
+    return {"added_prod_lines": added_lines, "added_regexes": added_regexes, "prod_files": len(prod_files)}
+
+
+def low_transfer_warning(card, holdouts, min_ratio=LOW_TRANSFER_RATIO):
+    """Warn when holdout improved only weakly (<min_ratio transfer) relative to a material visible gain."""
     if len(holdouts) < 2 or holdout_transfer_warning(card, holdouts):
         return None
     baseline = card["baseline"]
@@ -1331,7 +1363,7 @@ def low_transfer_warning(card, holdouts):
     if win_dev_gain < floor:
         return None
     ratio = h_gain / win_dev_gain
-    if ratio >= LOW_TRANSFER_RATIO:
+    if ratio >= min_ratio:
         return None
     pct = round(ratio * 100)
     return (
@@ -1839,8 +1871,9 @@ def cmd_audit(args):
     behind = branch_behind_base(card)
     stale_notes = notes_staleness(folder, steps)
     since_h = kept_since_holdout(log)
+    min_transfer = getattr(args, "min_transfer", LOW_TRANSFER_RATIO)
     overfit_warn = holdout_transfer_warning(card, holdouts)
-    low_tr_warn = low_transfer_warning(card, holdouts)
+    low_tr_warn = low_transfer_warning(card, holdouts, min_ratio=min_transfer)
     cp_warn = holdout_checkpoint_warning(card, log)
     p_warn = probe_warning(card, log)
     thrash = detect_thrash(steps, card["best"]["step"])
@@ -1849,6 +1882,7 @@ def cmd_audit(args):
     kept_diffs = [r["diff_lines"] for r in kept if isinstance(r.get("diff_lines"), int) and r["diff_lines"] > 0]
     bundled_kept = sum(1 for d in kept_diffs if d >= MEGA_DIFF_LINES)
     median_kept_diff = int(statistics.median(kept_diffs)) if kept_diffs else None
+    gen_stats = audit_diff_generalization(card)
     start_commit = card.get("start_commit")
     diff_stat = git("diff", "--stat", f"{start_commit}..HEAD", check=False) if start_commit else ""
 
@@ -1863,6 +1897,18 @@ def cmd_audit(args):
         if isinstance(v0, (int, float)) and isinstance(v1, (int, float)) and abs(v1 - v0) > 1e-9:
             win_dev_gain = (v1 - v0) if card["direction"] == "max" else (v0 - v1)
     transfer_ratio = round(h_gain / win_dev_gain, 3) if (h_gain is not None and win_dev_gain > 1e-9) else None
+    bloat_warn = None
+    if (
+        transfer_ratio is not None
+        and transfer_ratio < 0.40
+        and (gen_stats["added_regexes"] >= 12 or gen_stats["added_prod_lines"] >= 1200)
+    ):
+        bloat_warn = (
+            f"NARROW HEURISTIC BLOAT WARNING: added {gen_stats['added_prod_lines']} prod lines and "
+            f"{gen_stats['added_regexes']} regex pattern(s) across {gen_stats['prod_files']} file(s) while only "
+            f"{round(transfer_ratio * 100)}% of visible gain transferred to blind holdout — prune category-specific "
+            "rules and generalize the underlying mechanism."
+        )
 
     findings = []
     if leaks:
@@ -1871,6 +1917,8 @@ def cmd_audit(args):
         findings.append(overfit_warn)
     elif low_tr_warn:
         findings.append(low_tr_warn)
+    if bloat_warn:
+        findings.append(bloat_warn)
     if cp_warn:
         findings.append(cp_warn)
     if card.get("holdout") and not holdouts and not card.get("holdout_once"):
@@ -1920,6 +1968,9 @@ def cmd_audit(args):
         "kept_since_holdout": since_h,
         "transfer_ratio": transfer_ratio,
         "low_transfer_warning": low_tr_warn,
+        "heuristic_bloat_warning": bloat_warn,
+        "added_prod_lines": gen_stats["added_prod_lines"],
+        "added_regexes": gen_stats["added_regexes"],
         "probe_warning": p_warn,
         "case_id_leaks": leaks,
         "cancel_out_steps": cancel_outs,
@@ -1943,7 +1994,10 @@ def cmd_audit(args):
             print(f"Holdout: configured, 0 runs recorded | kept_since_holdout={since_h}")
         else:
             print("Holdout: none configured (visible-only)")
-        print(f"Relocks: {len(relocks)} | Case-ID leak hits: {len(leaks)} | Cancel-outs: {cancel_outs} | Zero-case-change: {zero_changes} | Behind base: {behind}")
+        print(
+            f"Relocks: {len(relocks)} | Case-ID leak hits: {len(leaks)} | Added prod: +{gen_stats['added_prod_lines']} LOC / {gen_stats['added_regexes']} regexes | "
+            f"Cancel-outs: {cancel_outs} | Behind base: {behind}"
+        )
         for r in relocks:
             files_s = ", ".join(r.get("files") or []) or "(files not recorded)"
             print(f"  relock: {r.get('why')} [{files_s}]")
@@ -1958,9 +2012,13 @@ def cmd_audit(args):
                 print(f"  - {f}")
         else:
             print("AUDIT CLEAN: no automated integrity, leak, overfit, or hygiene warnings.")
-        print("Next: run a fresh-context Adversarial Win Audit (read-only research subagent) against every outcome criterion before confirming or merging.")
-    if args.strict and (leaks or overfit_warn):
-        raise Fail("Strict audit failed: resolve case-ID leaks or overfit warnings before shipping.")
+        print("Next: run a fresh-context Adversarial Win Audit (read-only research subagent) verifying cross-category generalization against every outcome criterion before confirming or merging.")
+    allow_low = getattr(args, "allow_low_transfer", False)
+    if args.strict and (leaks or overfit_warn or (not allow_low and (low_tr_warn or bloat_warn))):
+        raise Fail(
+            "Strict audit failed: resolve case-ID leaks, overfit, low-transfer, or narrow-heuristic bloat warnings before shipping "
+            "(or pass --allow-low-transfer only after explicit human sign-off)."
+        )
 
 
 def cmd_budget(args):
@@ -2213,10 +2271,12 @@ def parse(argv):
     noise.add_argument("name", nargs="?")
     noise.add_argument("--runs", type=int, default=3, help="number of identical clean-HEAD runs (default 3)")
 
-    audit = sub.add_parser("audit", help="pre-ship integrity audit: case-ID leak scan, relock ledger, holdout transfer, and hygiene")
+    audit = sub.add_parser("audit", help="pre-ship integrity audit: case-ID leak scan, relock ledger, holdout transfer, heuristic bloat, and hygiene")
     audit.add_argument("name", nargs="?")
     audit.add_argument("--json", action="store_true", help="print structured JSON audit report")
-    audit.add_argument("--strict", action="store_true", help="exit non-zero on case-ID leaks or overfit warnings")
+    audit.add_argument("--strict", action="store_true", help="exit non-zero on case-ID leaks, overfit, low transfer, or narrow-heuristic bloat")
+    audit.add_argument("--min-transfer", type=float, default=LOW_TRANSFER_RATIO, help="minimum blind holdout transfer ratio before LOW TRANSFER WARNING fires (default 0.30)")
+    audit.add_argument("--allow-low-transfer", action="store_true", help="allow --strict to pass low-transfer/bloat warnings (only after explicit human approval)")
     return parser.parse_args(argv)
 
 

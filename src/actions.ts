@@ -214,6 +214,30 @@ export const planningActions = z.discriminatedUnion("op", [
     driftDetected: z.boolean(),
     driftNote: optionalWord.optional(),
   }),
+  z.object({
+    op: z.literal("sync_flow_filmstrip"),
+    flowName: word,
+    folder: optionalWord.optional(),
+    designKit: optionalWord.optional(),
+    ref: optionalWord.optional(),
+    frames: z
+      .array(
+        frameInput.extend({
+          autoPins: z
+            .array(
+              z.object({
+                x: z.number().min(0).max(1),
+                y: z.number().min(0).max(1),
+                text: word,
+                kind: z.enum(["point", "rect", "arrow", "path", "step"]).optional(),
+                forAgents: z.boolean().optional(),
+              }),
+            )
+            .optional(),
+        }),
+      )
+      .min(1),
+  }),
 ]);
 export const actionSchema = z.union([coreActions, planningActions]);
 export type CoreAction = z.infer<typeof coreActions>;

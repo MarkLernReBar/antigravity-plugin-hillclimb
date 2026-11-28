@@ -258,108 +258,119 @@ export function FrameAnnotator(props: FrameAnnotatorProps): JSX.Element {
     return null;
   };
 
+  const pinLayer = (
+    <div
+      ref={overlayRef}
+      className={`pf-pin-layer${drawTool ? " is-capturing" : ""}`}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+    >
+      <svg className="pf-pin-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <marker
+            id={`hc-arrow-${markerId}`}
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="5"
+            markerHeight="5"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="currentColor" />
+          </marker>
+        </defs>
+        {allShapes.map(renderShape)}
+        {dragState?.kind === "rect" ? (
+          <rect
+            x={Math.min(dragState.startX, dragState.curX) * 100}
+            y={Math.min(dragState.startY, dragState.curY) * 100}
+            width={Math.max(1, Math.abs(dragState.curX - dragState.startX) * 100)}
+            height={Math.max(1, Math.abs(dragState.curY - dragState.startY) * 100)}
+            rx={1.5}
+            className="pf-ann-shape is-agent"
+          />
+        ) : null}
+        {dragState?.kind === "arrow" ? (
+          <line
+            x1={dragState.startX * 100}
+            y1={dragState.startY * 100}
+            x2={dragState.curX * 100}
+            y2={dragState.curY * 100}
+            markerEnd={`url(#hc-arrow-${markerId})`}
+            className="pf-ann-arrow is-agent"
+          />
+        ) : null}
+        {dragState?.kind === "path" && dragState.points.length >= 4 ? (
+          <polyline
+            points={dragState.points
+              .reduce<string[]>((acc, val, i, arr) => {
+                if (i % 2 === 0 && i + 1 < arr.length) acc.push(`${(val * 100).toFixed(1)},${(arr[i + 1]! * 100).toFixed(1)}`);
+                return acc;
+              }, [])
+              .join(" ")}
+            fill="none"
+            className="pf-ann-arrow is-agent"
+          />
+        ) : null}
+      </svg>
+
+      {pins.map((pin, idx) => (
+        <button
+          key={`p:${idx}`}
+          type="button"
+          className={`pf-pin${pin.resolved ? " is-resolved" : ""}${pin.forAgents ? " is-agent" : ""}`}
+          style={{
+            left: `${(clamp01(pin.x) * 100).toFixed(2)}%`,
+            top: `${(clamp01(pin.y) * 100).toFixed(2)}%`,
+            borderColor: pin.resolved ? undefined : `hsl(${accentHue} 65% 45%)`,
+          }}
+          title={`${pin.forAgents ? "[for agents] " : ""}${pin.resolved ? "[resolved] " : ""}${pin.text}`}
+          aria-label={`Pin ${idx + 1}: ${pin.text}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectPin?.(idx);
+          }}
+        >
+          {pin.kind === "step" ? `S${idx + 1}` : idx + 1}
+        </button>
+      ))}
+
+      {draftPins.map((pin, idx) => (
+        <span
+          key={`d:${idx}`}
+          className="pf-pin pf-pin-new"
+          style={{ left: `${(clamp01(pin.x) * 100).toFixed(2)}%`, top: `${(clamp01(pin.y) * 100).toFixed(2)}%` }}
+          title={pin.text}
+        >
+          {pin.kind === "step" ? `S${idx + 1}` : idx + 1}
+        </span>
+      ))}
+    </div>
+  );
+
+  if (isImage && resolvedImg) {
+    return (
+      <div className={`pf-frame-canvas pf-frame-canvas-img${compact ? " pf-frame-canvas-inline" : ""}`} style={canvasStyle}>
+        <div className="pf-frame-stage">
+          <img src={resolvedImg} alt={title} className="pf-frame-img-fit" />
+          {pinLayer}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className={`pf-frame-canvas${compact ? " pf-frame-canvas-inline" : ""}`} style={canvasStyle}>
-      {isImage && resolvedImg ? (
-        <img src={resolvedImg} alt={title} className="pf-frame-img" />
-      ) : (
-        <iframe
-          title={title}
-          sandbox={FRAME_SANDBOX}
-          referrerPolicy="no-referrer"
-          loading="lazy"
-          srcDoc={isolatedHtml}
-        />
-      )}
-      <div
-        ref={overlayRef}
-        className={`pf-pin-layer${drawTool ? " is-capturing" : ""}`}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
-      >
-        <svg className="pf-pin-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-          <defs>
-            <marker
-              id={`hc-arrow-${markerId}`}
-              viewBox="0 0 10 10"
-              refX="8"
-              refY="5"
-              markerWidth="5"
-              markerHeight="5"
-              orient="auto-start-reverse"
-            >
-              <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="currentColor" />
-            </marker>
-          </defs>
-          {allShapes.map(renderShape)}
-          {dragState?.kind === "rect" ? (
-            <rect
-              x={Math.min(dragState.startX, dragState.curX) * 100}
-              y={Math.min(dragState.startY, dragState.curY) * 100}
-              width={Math.max(1, Math.abs(dragState.curX - dragState.startX) * 100)}
-              height={Math.max(1, Math.abs(dragState.curY - dragState.startY) * 100)}
-              rx={1.5}
-              className="pf-ann-shape is-agent"
-            />
-          ) : null}
-          {dragState?.kind === "arrow" ? (
-            <line
-              x1={dragState.startX * 100}
-              y1={dragState.startY * 100}
-              x2={dragState.curX * 100}
-              y2={dragState.curY * 100}
-              markerEnd={`url(#hc-arrow-${markerId})`}
-              className="pf-ann-arrow is-agent"
-            />
-          ) : null}
-          {dragState?.kind === "path" && dragState.points.length >= 4 ? (
-            <polyline
-              points={dragState.points
-                .reduce<string[]>((acc, val, i, arr) => {
-                  if (i % 2 === 0 && i + 1 < arr.length) acc.push(`${(val * 100).toFixed(1)},${(arr[i + 1]! * 100).toFixed(1)}`);
-                  return acc;
-                }, [])
-                .join(" ")}
-              fill="none"
-              className="pf-ann-arrow is-agent"
-            />
-          ) : null}
-        </svg>
-
-        {pins.map((pin, idx) => (
-          <button
-            key={`p:${idx}`}
-            type="button"
-            className={`pf-pin${pin.resolved ? " is-resolved" : ""}${pin.forAgents ? " is-agent" : ""}`}
-            style={{
-              left: `${(clamp01(pin.x) * 100).toFixed(2)}%`,
-              top: `${(clamp01(pin.y) * 100).toFixed(2)}%`,
-              borderColor: pin.resolved ? undefined : `hsl(${accentHue} 65% 45%)`,
-            }}
-            title={`${pin.forAgents ? "[for agents] " : ""}${pin.resolved ? "[resolved] " : ""}${pin.text}`}
-            aria-label={`Pin ${idx + 1}: ${pin.text}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onSelectPin?.(idx);
-            }}
-          >
-            {pin.kind === "step" ? `S${idx + 1}` : idx + 1}
-          </button>
-        ))}
-
-        {draftPins.map((pin, idx) => (
-          <span
-            key={`d:${idx}`}
-            className="pf-pin pf-pin-new"
-            style={{ left: `${(clamp01(pin.x) * 100).toFixed(2)}%`, top: `${(clamp01(pin.y) * 100).toFixed(2)}%` }}
-            title={pin.text}
-          >
-            {pin.kind === "step" ? `S${idx + 1}` : idx + 1}
-          </span>
-        ))}
-      </div>
+      <iframe
+        title={title}
+        sandbox={FRAME_SANDBOX}
+        referrerPolicy="no-referrer"
+        loading="lazy"
+        srcDoc={isolatedHtml}
+      />
+      {pinLayer}
     </div>
   );
 }

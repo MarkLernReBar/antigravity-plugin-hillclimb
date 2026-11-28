@@ -1,0 +1,111 @@
+{
+  "id": "flow-ux",
+  "name": "flow-ux",
+  "version": "1.0.0",
+  "title": "User flows & UX",
+  "summary": "Score interactive user stories visually and behaviorally across filmstrip screenshots, naive-user friction telemetry, and hard UI guards.",
+  "goal": "Raise end-to-end user story usability and visual craft (0–10 composite of naive-user behavioral flow efficiency + multi-frame vision judge rubric) with 100% task completion and zero console, network, layout, or critical accessibility errors.",
+  "metric": "flow_ux_score",
+  "metricLabel": "composite flow UX score (0–10)",
+  "unit": "score",
+  "scoreMode": "composite",
+  "direction": "max",
+  "targetGuidance": "Aim for >= 8.0/10 across all visible flows with 100% naive-user task completion, zero hard-guard failures, and holdout transfer >= 30% on unseen stress/empty-state/mobile flows.",
+  "check": "python3 {kit}/score.py --manifest {manifest} --candidate {candidate}",
+  "guards": [
+    "completeness",
+    "task_completion",
+    "no_runtime_errors",
+    "no_layout_breaks",
+    "a11y_clean",
+    "visual_evidence"
+  ],
+  "guardDetails": {
+    "completeness": "Every user-story flow in the manifest has a scored trace row.",
+    "task_completion": "A naive user with zero codebase hints completes every story and reaches its expected outcome.",
+    "no_runtime_errors": "Zero console errors, uncaught page errors, or unexpected HTTP 4xx/5xx network errors.",
+    "no_layout_breaks": "Zero horizontal overflow (overflow_px == 0) and zero overlapping interactive elements.",
+    "a11y_clean": "Zero critical accessibility violations (missing labels, broken keyboard focus, unreadable contrast).",
+    "visual_evidence": "Every flow attaches captured filmstrip screenshot frames and stays within max_settle_ms."
+  },
+  "holdout": "python3 {kit}/score.py --manifest {manifest} --holdout {holdout} --candidate {candidate}",
+  "data": {
+    "manifest": "cases.json",
+    "holdout": "holdout.json",
+    "sample": true,
+    "label": "SAMPLE FIXTURE — replace with real user-story flow traces, screenshots, and blind holdout personas",
+    "resultFormat": "JSONL rows: {\"flow\": \"...\", \"completed\": true, \"outcome\": \"...\", \"steps\": 4, \"backtracks\": 0, \"dead_ends\": 0, \"dead_air_s\": 0.5, \"max_settle_ms\": 600, \"console_errors\": 0, \"network_errors\": 0, \"overflow_px\": 0, \"overlap_count\": 0, \"a11y_critical\": 0, \"frames\": [{\"step\": 1, \"title\": \"...\", \"image\": \"frames/step_01.png\", \"action\": \"...\", \"click\": {\"x\": 0.5, \"y\": 0.6}}], \"visual_score\": 8.5}"
+  },
+  "baseline": {
+    "fixture": "fixtures/sample-good.jsonl",
+    "expected": 8.8,
+    "valid": true
+  },
+  "knownBad": [
+    {
+      "id": "unfinishable-flow",
+      "fixture": "fixtures/known-bad-unfinishable.jsonl",
+      "expect": "guard_fail",
+      "guard": "task_completion",
+      "reason": "Naive user got stuck and could not finish the user story; score is capped and task_completion guard fails."
+    },
+    {
+      "id": "runtime-errors",
+      "fixture": "fixtures/known-bad-runtime-error.jsonl",
+      "expect": "guard_fail",
+      "guard": "no_runtime_errors",
+      "reason": "A console error and HTTP 500 occurred during the flow."
+    },
+    {
+      "id": "layout-overflow",
+      "fixture": "fixtures/known-bad-overflow.jsonl",
+      "expect": "guard_fail",
+      "guard": "no_layout_breaks",
+      "reason": "Horizontal overflow and overlapping interactive controls broke the layout."
+    },
+    {
+      "id": "a11y-critical",
+      "fixture": "fixtures/known-bad-a11y.jsonl",
+      "expect": "guard_fail",
+      "guard": "a11y_clean",
+      "reason": "Critical accessibility violations (unlabeled controls / broken contrast) were detected."
+    },
+    {
+      "id": "missing-screenshots",
+      "fixture": "fixtures/known-bad-no-screenshots.jsonl",
+      "expect": "guard_fail",
+      "guard": "visual_evidence",
+      "reason": "Flow claimed completion without attaching visual filmstrip screenshot frames."
+    },
+    {
+      "id": "high-friction-ux",
+      "fixture": "fixtures/known-bad-high-friction.jsonl",
+      "expect": "worse",
+      "reason": "Flow eventually completed, but extra detours, backtracks, dead-ends, and poor visual clarity drop the UX score."
+    },
+    {
+      "id": "missing",
+      "fixture": "fixtures/known-bad-missing.jsonl",
+      "expect": "rejected",
+      "reason": "One manifest flow is absent from candidate output."
+    },
+    {
+      "id": "duplicate",
+      "fixture": "fixtures/known-bad-duplicate.jsonl",
+      "expect": "rejected",
+      "reason": "The same flow id appears twice."
+    },
+    {
+      "id": "nonfinite",
+      "fixture": "fixtures/known-bad-nonfinite.jsonl",
+      "expect": "rejected",
+      "reason": "visual_score exceeds 10 or is non-finite."
+    }
+  ],
+  "repeats": {
+    "runs": 2,
+    "maxSpread": 0,
+    "why": "The adapter is deterministic; for live visual judging use judge.py --mode filmstrip --rounds 2+ and set --min-gain above judge variance."
+  },
+  "notes": "Combine naive-user blind walkthroughs (zero codebase hints) with judge.py --mode filmstrip and hillclimb_design(mode='sync_filmstrip') so every kept step updates the visual Before/After storyboard in Hill Climb Flows."
+}

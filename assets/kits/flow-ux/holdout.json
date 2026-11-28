@@ -1,0 +1,23 @@
+{
+  "kit": "flow-ux",
+  "sample": true,
+  "max_settle_ms": 5000,
+  "flows": [
+    {
+      "id": "empty-state-first-visit",
+      "story": "With zero existing records and a brand-new account, I immediately understand what to do first and complete setup without hitting broken placeholders.",
+      "persona": "cold-start user with empty account",
+      "optimal_steps": 3,
+      "expected_outcome": "first_item_created",
+      "viewport": { "width": 1280, "height": 800 }
+    },
+    {
+      "id": "narrow-viewport-high-volume",
+      "story": "On a 480px side-pane viewport with 150+ records and a transient network retry, I locate a specific item and complete the action with zero overflow or lost state.",
+      "persona": "side-pane / mobile reviewer",
+      "optimal_steps": 4,
+      "expected_outcome": "action_confirmed",
+      "viewport": { "width": 480, "height": 800 }
+    }
+  ]
+}

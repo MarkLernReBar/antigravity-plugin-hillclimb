@@ -19949,6 +19949,26 @@ var planningActions = external_exports.discriminatedUnion("op", [
     liveImagePath: optionalWord.optional(),
     driftDetected: external_exports.boolean(),
     driftNote: optionalWord.optional()
+  }),
+  external_exports.object({
+    op: external_exports.literal("sync_flow_filmstrip"),
+    flowName: word,
+    folder: optionalWord.optional(),
+    designKit: optionalWord.optional(),
+    ref: optionalWord.optional(),
+    frames: external_exports.array(
+      frameInput.extend({
+        autoPins: external_exports.array(
+          external_exports.object({
+            x: external_exports.number().min(0).max(1),
+            y: external_exports.number().min(0).max(1),
+            text: word,
+            kind: external_exports.enum(["point", "rect", "arrow", "path", "step"]).optional(),
+            forAgents: external_exports.boolean().optional()
+          })
+        ).optional()
+      })
+    ).min(1)
   })
 ]);
 var actionSchema = external_exports.union([coreActions, planningActions]);
@@ -21531,6 +21551,86 @@ function applyPlanning(tree, a, now, meta3) {
       frame.driftDetected = a.driftDetected;
       frame.driftNote = a.driftNote?.trim() || null;
       log(tree, at3, flowName, `Frame ${a.frameIndex} of "${flowName}" drift=${a.driftDetected ? "detected" : "cleared"}`, null, meta3);
+      return;
+    }
+    case "sync_flow_filmstrip": {
+      const flowName = text2(a.flowName, "flowName");
+      const rawSteps = Array.isArray(a.frames) ? a.frames : [];
+      if (rawSteps.length === 0) fail2("sync_flow_filmstrip requires at least one frame");
+      const refTag = a.ref?.trim() || "flow-ux";
+      const existing = tree.flows.find((f) => f.name === flowName) ?? null;
+      const buildPins = (stepIdx, existingPins, autoPins) => {
+        const kept = existingPins.filter((p) => !/^\[(?:judge|click)\b/i.test(p.text.trim()));
+        const taken = new Set(kept.map((p) => p.id).filter((id) => Boolean(id)));
+        const added = (autoPins ?? []).map((ap) => {
+          const pinId = nextId2("pin", `${flowName}_${stepIdx}`, taken);
+          taken.add(pinId);
+          return {
+            id: pinId,
+            x: ap.x,
+            y: ap.y,
+            text: text2(ap.text, "pin text"),
+            ...ap.kind ? { kind: ap.kind } : {},
+            forAgents: ap.forAgents ?? true,
+            resolved: false,
+            created: at3
+          };
+        });
+        return [...kept, ...added];
+      };
+      if (!existing) {
+        const frames = rawSteps.map((step, index) => {
+          const base = normalizeFrameInput(tree, step, `frame ${index}`);
+          return {
+            ...base,
+            pins: buildPins(index, [], step.autoPins)
+          };
+        });
+        tree.flows.push({
+          name: flowName,
+          folder: a.folder?.trim() || "Flow Climbs",
+          ...a.designKit?.trim() ? { designKit: a.designKit.trim() } : {},
+          frames
+        });
+        log(tree, at3, flowName, `Synced flow filmstrip "${flowName}" (${frames.length} frame(s), ${refTag})`, null, meta3);
+        return;
+      }
+      if (a.folder?.trim()) existing.folder = a.folder.trim();
+      if (a.designKit?.trim()) existing.designKit = a.designKit.trim();
+      const updated = rawSteps.map((step, index) => {
+        const nextFrame = normalizeFrameInput(tree, step, `frame ${index}`);
+        const current = existing.frames[index];
+        if (!current) {
+          return {
+            ...nextFrame,
+            pins: buildPins(index, [], step.autoPins)
+          };
+        }
+        const curVer = current.version ?? 1;
+        const history = [...current.history ?? []];
+        history.push({
+          version: curVer,
+          title: current.title,
+          html: current.html,
+          kind: current.kind,
+          imagePath: current.imagePath ?? null,
+          viewport: current.viewport ?? null,
+          notes: current.notes ?? null,
+          at: at3,
+          actor: meta3?.actor ?? null,
+          ref: refTag
+        });
+        return {
+          ...nextFrame,
+          version: curVer + 1,
+          history,
+          pins: buildPins(index, current.pins, step.autoPins),
+          driftDetected: false,
+          driftNote: null
+        };
+      });
+      existing.frames = updated;
+      log(tree, at3, flowName, `Updated flow filmstrip "${flowName}" (${updated.length} frame(s), ${refTag})`, null, meta3);
       return;
     }
     default:

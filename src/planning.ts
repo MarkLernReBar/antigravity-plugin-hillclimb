@@ -783,6 +783,96 @@ export function applyPlanning(tree: Tree, a: PlanningAction, now: string, meta?:
       return
     }
 
+    case 'sync_flow_filmstrip': {
+      const flowName = text(a.flowName, 'flowName')
+      const rawSteps = Array.isArray(a.frames) ? a.frames : []
+      if (rawSteps.length === 0) fail('sync_flow_filmstrip requires at least one frame')
+      const refTag = a.ref?.trim() || 'flow-ux'
+      const existing = tree.flows.find((f) => f.name === flowName) ?? null
+
+      const buildPins = (
+        stepIdx: number,
+        existingPins: Pin[],
+        autoPins: Array<{ x: number; y: number; text: string; kind?: Pin['kind']; forAgents?: boolean }> | undefined,
+      ): Pin[] => {
+        // Preserve all human-drawn pins; refresh previous automated [judge]/[click] pins.
+        const kept = existingPins.filter((p) => !/^\[(?:judge|click)\b/i.test(p.text.trim()))
+        const taken = new Set(kept.map((p) => p.id).filter((id): id is string => Boolean(id)))
+        const added: Pin[] = (autoPins ?? []).map((ap) => {
+          const pinId = nextId('pin', `${flowName}_${stepIdx}`, taken)
+          taken.add(pinId)
+          return {
+            id: pinId,
+            x: ap.x,
+            y: ap.y,
+            text: text(ap.text, 'pin text'),
+            ...(ap.kind ? { kind: ap.kind } : {}),
+            forAgents: ap.forAgents ?? true,
+            resolved: false,
+            created: at,
+          }
+        })
+        return [...kept, ...added]
+      }
+
+      if (!existing) {
+        const frames: Frame[] = rawSteps.map((step, index) => {
+          const base = normalizeFrameInput(tree, step, `frame ${index}`)
+          return {
+            ...base,
+            pins: buildPins(index, [], step.autoPins),
+          }
+        })
+        tree.flows.push({
+          name: flowName,
+          folder: a.folder?.trim() || 'Flow Climbs',
+          ...(a.designKit?.trim() ? { designKit: a.designKit.trim() } : {}),
+          frames,
+        })
+        log(tree, at, flowName, `Synced flow filmstrip "${flowName}" (${frames.length} frame(s), ${refTag})`, null, meta)
+        return
+      }
+
+      if (a.folder?.trim()) existing.folder = a.folder.trim()
+      if (a.designKit?.trim()) existing.designKit = a.designKit.trim()
+
+      const updated: Frame[] = rawSteps.map((step, index) => {
+        const nextFrame = normalizeFrameInput(tree, step, `frame ${index}`)
+        const current = existing.frames[index]
+        if (!current) {
+          return {
+            ...nextFrame,
+            pins: buildPins(index, [], step.autoPins),
+          }
+        }
+        const curVer = current.version ?? 1
+        const history = [...(current.history ?? [])]
+        history.push({
+          version: curVer,
+          title: current.title,
+          html: current.html,
+          kind: current.kind,
+          imagePath: current.imagePath ?? null,
+          viewport: current.viewport ?? null,
+          notes: current.notes ?? null,
+          at,
+          actor: meta?.actor ?? null,
+          ref: refTag,
+        })
+        return {
+          ...nextFrame,
+          version: curVer + 1,
+          history,
+          pins: buildPins(index, current.pins, step.autoPins),
+          driftDetected: false,
+          driftNote: null,
+        }
+      })
+      existing.frames = updated
+      log(tree, at, flowName, `Updated flow filmstrip "${flowName}" (${updated.length} frame(s), ${refTag})`, null, meta)
+      return
+    }
+
     default:
       fail(`unknown planning action "${(a as { op?: string }).op ?? ''}"`)
   }
