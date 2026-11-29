@@ -293,6 +293,11 @@ function plainSummary(climb: ScannedClimb): string {
 }
 
 function phaseLabel(running: ScannedClimbRunning): string {
+  if (running.kind === "init") {
+    if (running.phase === "val") return "Initializing baseline · scoring blind validation split";
+    if (running.phase === "guards") return "Initializing baseline · running pre-climb guards";
+    return "Initializing baseline · scoring dev check";
+  }
   if (running.kind === "holdout" || running.phase === "holdout") return "Running blind holdout check";
   if (running.phase === "val") return running.step ? `Step ${running.step} · scoring blind validation split` : "Scoring blind validation split";
   if (running.kind === "relock") return running.phase === "guards" ? "Relocking · running guards" : "Relocking · re-measuring check";
@@ -1885,13 +1890,11 @@ export function RepoClimbsView({
                   />
                 ) : null}
 
-                {chosen.status === "active" ? (
-                  <LiveActivityTail
-                    climb={chosen}
-                    selectedSource={chosenLogSource}
-                    onSelectSource={setChosenLogSource}
-                  />
-                ) : null}
+                <LiveActivityTail
+                  climb={chosen}
+                  selectedSource={chosenLogSource}
+                  onSelectSource={setChosenLogSource}
+                />
 
                 {chosen.status === "prepared" ? (
                   <div className="cl-section">

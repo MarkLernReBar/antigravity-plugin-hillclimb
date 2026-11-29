@@ -25621,7 +25621,9 @@ function scanProjectClimbs(repoPath, opts) {
       if (name === "bridge" || referencedSiblingDirs.has(name)) continue;
       const dir = joinPath(baseStateDir, name);
       const { count, samples, maxMtimeMs } = collectSampleFiles(dir);
-      const isLive = maxMtimeMs > 0 && nowMs - maxMtimeMs <= LIVE_RECENCY_MS;
+      const running = readRunningHeartbeat(dir, nowMs);
+      const runningLogTail = readRunningLogTail(dir, 24);
+      const isLive = Boolean(running) || maxMtimeMs > 0 && nowMs - maxMtimeMs <= LIVE_RECENCY_MS;
       climbs.push({
         id: `${root}::${name}`,
         name,
@@ -25656,7 +25658,10 @@ function scanProjectClimbs(repoPath, opts) {
         bestCommit: null,
         preparedFiles: count,
         preparedSampleFiles: samples,
-        updatedAt: maxMtimeMs > 0 ? new Date(maxMtimeMs).toISOString() : latestMtimeIso(dir)
+        updatedAt: maxMtimeMs > 0 ? new Date(maxMtimeMs).toISOString() : latestMtimeIso(dir),
+        running,
+        runningLogTail,
+        raceLanes: []
       });
     }
   }
@@ -25666,7 +25671,9 @@ function scanProjectClimbs(repoPath, opts) {
     return Number.isFinite(ms) ? ms : 0;
   };
   const originRank = (o) => o === "antigravity" ? 0 : o === "checkout" ? 1 : 2;
+  const isActivelyRunning = (c) => Boolean(c.running) || Boolean(c.raceLanes?.some((l) => l.status === "running"));
   climbs.sort((a, b2) => {
+    if (isActivelyRunning(a) !== isActivelyRunning(b2)) return isActivelyRunning(a) ? -1 : 1;
     if (originRank(a.origin) !== originRank(b2.origin)) return originRank(a.origin) - originRank(b2.origin);
     if (a.isLive !== b2.isLive) return a.isLive ? -1 : 1;
     return timeMs2(b2.updatedAt) - timeMs2(a.updatedAt) || a.name.localeCompare(b2.name);
