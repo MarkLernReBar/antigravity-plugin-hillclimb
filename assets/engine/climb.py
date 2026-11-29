@@ -7,6 +7,7 @@ commits kept steps, and writes the log. The model never grades itself.
 
 import argparse
 import fcntl
+import fnmatch
 import hashlib
 import io
 import json
@@ -20,6 +21,7 @@ import statistics
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import uuid
@@ -39,13 +41,17 @@ LOW_TRANSFER_RATIO = 0.30
 SLOW_CHECK_PROBE_SECONDS = 120
 NOTES_STALE_STEPS = 3
 HOLDOUT_CHECKPOINT_KEPT = 3
+MAX_RACE_LANES = 4
+RACE_LANE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+AUTO_LINK_PATHS = (".venv", "venv", "node_modules", ".env", ".env.local")
 FILE_LIMIT = 512_000
 KIT_LIMIT = 2_000_000
 COMMIT_LIMIT = 10_000_000
 STATE_WARN = 200_000_000
-KIT_KEYS = ("name", "goal", "check", "probe", "direction", "guards", "holdout", "holdout_every", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once")
+KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
 LEGACY_SCORE_MODE = "failure-count"
 SCORE_MODES = ("numeric", LEGACY_SCORE_MODE)
+SELECT_MODES = ("dev", "val", "min")
 SLOW_STEP = 120
 MORE = "Stop and report. If the user gives more, run: climb.py budget --hours N, --steps N, or --off"
 
@@ -135,12 +141,39 @@ def score_mode(card):
     return mode
 
 
+def select_mode(card):
+    mode = card.get("select_on") or "dev"
+    if mode not in SELECT_MODES:
+        raise Fail(f"The card says select_on {mode!r}, which this climb.py does not know. Use one of: {', '.join(SELECT_MODES)}")
+    return mode
+
+
+def select_score(card, dev_score, val_score):
+    mode = select_mode(card)
+    if mode == "val":
+        if val_score is None:
+            raise Fail("--select-on val requires a validation score from --val")
+        return val_score
+    if mode == "min":
+        if val_score is None:
+            raise Fail("--select-on min requires a validation score from --val")
+        return min(dev_score, val_score) if card["direction"] == "max" else max(dev_score, val_score)
+    return dev_score
+
+
+def _split_tag(card, dev_score, val_score):
+    if val_score is None:
+        return ""
+    return f" [select={select_mode(card)} | dev={number(dev_score)}, val={number(val_score)}]"
+
+
 def load(folder):
     card = json.loads((folder / "card.json").read_text())
     if isinstance(card["check"], str):
         card["check"] = [card["check"]]
     card["score"] = card.get("score") or []
     score_mode(card)
+    select_mode(card)
     return card
 
 
@@ -227,7 +260,7 @@ def _decode_pipe(data):
     return text.replace("\r\n", "\n")
 
 
-def _run(command, timeout, env=None):
+def _run(command, timeout, env=None, cwd=None):
     run_env = None
     if env is not None:
         run_env = os.environ.copy()
@@ -238,7 +271,7 @@ def _run(command, timeout, env=None):
                 run_env[key] = value
     process = subprocess.Popen(
         command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        start_new_session=True, env=run_env,
+        start_new_session=True, env=run_env, cwd=str(cwd) if cwd is not None else None,
     )
     with _ACTIVE_LOCK:
         _ACTIVE_PGS.add(process.pid)
@@ -266,21 +299,21 @@ def _run(command, timeout, env=None):
             _ACTIVE_PGS.discard(process.pid)
 
 
-def run(command, timeout, env=None):
-    return _run(command, timeout, env=env)[0]
+def run(command, timeout, env=None, cwd=None):
+    return _run(command, timeout, env=env, cwd=cwd)[0]
 
 
-def _together(commands, timeout, env=None):
+def _together(commands, timeout, env=None, cwd=None):
     with ThreadPoolExecutor() as pool:
         try:
-            return list(pool.map(lambda command: _run(command, timeout, env=env), commands))
+            return list(pool.map(lambda command: _run(command, timeout, env=env, cwd=cwd), commands))
         except BaseException:
             kill_active_pgs()
             raise
 
 
-def together(commands, timeout, env=None):
-    return [result for result, _, _ in _together(commands, timeout, env=env)]
+def together(commands, timeout, env=None, cwd=None):
+    return [result for result, _, _ in _together(commands, timeout, env=env, cwd=cwd)]
 
 
 def read_score(result, pattern, mode=LEGACY_SCORE_MODE):
@@ -339,7 +372,7 @@ def read_score(result, pattern, mode=LEGACY_SCORE_MODE):
     return score
 
 
-def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE_MODE, env=None):
+def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE_MODE, env=None, cwd=None):
     patterns = patterns or [None]
     if len(patterns) not in (1, len(checks)):
         raise Fail(f"Give one --score for all checks, or one per check: {len(patterns)} for {len(checks)} checks.")
@@ -347,7 +380,7 @@ def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE
     scores, seconds = [], []
     for attempt in range(runs + (runs > 1)):
         start = time.monotonic()
-        outcomes = _together(checks, timeout, env=env)
+        outcomes = _together(checks, timeout, env=env, cwd=cwd)
         seconds.append(time.monotonic() - start)
         results = [result for result, _, _ in outcomes]
         if output:
@@ -431,9 +464,9 @@ def paired(folder, card, cache_env=None):
     return card["best"]["score"] * new / base, [base, new], sum(seconds) / len(seconds)
 
 
-def failing_guards(guards, timeout, env=None):
+def failing_guards(guards, timeout, env=None, cwd=None):
     for command in guards:
-        result, out, err = _run(command, timeout, env=env)
+        result, out, err = _run(command, timeout, env=env, cwd=cwd)
         if result is None:
             snippet = tail(out + err)
             return command, f"timed out after {timeout}s" + (f"\n{snippet}" if snippet else "")
@@ -450,9 +483,9 @@ def ignored(files, folder):
     return set(found.splitlines())
 
 
-def fingerprint(paths):
+def fingerprint(paths, root=None):
     digest = hashlib.sha256()
-    root = repo()
+    root = Path(root) if root is not None else repo()
     for name in paths:
         target = root / name
         if not target.exists():
@@ -511,6 +544,30 @@ def reached(card, score):
     return score >= target if card["direction"] == "max" else score <= target
 
 
+def holdout_reached(card, holdouts):
+    ht = card.get("holdout_target")
+    if ht is None:
+        return True
+    if not holdouts:
+        return False
+    latest = holdouts[-1].get("score")
+    if not isinstance(latest, (int, float)):
+        return False
+    return latest >= ht if card["direction"] == "max" else latest <= ht
+
+
+def bar_fully_reached(card, score, holdouts):
+    has_sel = card.get("target") is not None
+    has_ht = card.get("holdout_target") is not None
+    if not has_sel and not has_ht:
+        return False
+    if has_sel and not reached(card, score):
+        return False
+    if has_ht and not holdout_reached(card, holdouts):
+        return False
+    return True
+
+
 def bar(text, baseline, direction):
     if text is None:
         return None
@@ -558,8 +615,8 @@ def hours(card):
     return (time.time() - card["started"]) / 3600 if card.get("started") else 0
 
 
-def changed_files(roots):
-    root = repo()
+def changed_files(roots, base_root=None):
+    root = Path(base_root) if base_root is not None else repo()
     return sorted({
         os.path.relpath(path / name, root)
         for path in roots
@@ -568,12 +625,27 @@ def changed_files(roots):
     })
 
 
-def too_big(paths):
-    return [path for path in paths if os.path.isfile(path) and os.path.getsize(path) > COMMIT_LIMIT]
+def too_big(paths, base_root=None):
+    root = Path(base_root) if base_root is not None else repo()
+    return [path for path in paths if (root / path).is_file() and (root / path).stat().st_size > COMMIT_LIMIT]
 
 
 def folder_size(folder):
-    return sum(path.stat().st_size for path in folder.rglob("*") if path.is_file() and not path.is_symlink())
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(folder):
+        rel_parts = Path(dirpath).relative_to(folder).parts
+        if ".lanes" in rel_parts:
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if d != ".lanes"]
+        for fname in filenames:
+            path = Path(dirpath) / fname
+            try:
+                if path.is_file() and not path.is_symlink():
+                    total += path.stat().st_size
+            except OSError:
+                pass
+    return total
 
 
 def dirty(roots):
@@ -642,11 +714,19 @@ def save_kit(folder, card):
     names = git("ls-files", "--", *inside).splitlines() if inside else []
     names += [str(path.relative_to(root)) for path in sorted(folder.rglob("*"))
               if path.name not in ("card.json", "log.jsonl", "last.txt", "best.txt", "pending-tree", "running.json")
-              and "data" not in path.relative_to(folder).parts[:1]]
+              and "data" not in path.relative_to(folder).parts[:1]
+              and "lanes" not in path.relative_to(folder).parts[:1]]
     files = [name for name in dict.fromkeys(names) if (root / name).is_file() and (root / name).stat().st_size <= FILE_LIMIT]
     meta = {key: card.get(key) for key in KIT_KEYS}
     meta["repos"] = [{"path": os.path.relpath(extra["path"], root)} for extra in card.get("repos", [])]
-    meta.update(repo=repo_key(), target=card.get("target_text"), best=card["best"]["score"], files=files, saved=time.strftime("%Y-%m-%d %H:%M"))
+    meta.update(
+        repo=repo_key(),
+        target=card.get("target_text"),
+        holdout_target=card.get("holdout_target_text") if card.get("holdout_target_text") is not None else card.get("holdout_target"),
+        best=card["best"]["score"],
+        files=files,
+        saved=time.strftime("%Y-%m-%d %H:%M"),
+    )
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         data = json.dumps(meta, indent=2).encode()
@@ -704,9 +784,20 @@ def init_command(meta):
     for pattern in meta.get("score") or []:
         words += ["--score", pattern]
     words += ["--score-mode", meta.get("score_mode") or LEGACY_SCORE_MODE]
-    for flag, key in (("--target", "target"), ("--probe", "probe"), ("--holdout", "holdout"), ("--holdout-every", "holdout_every"), ("--max-steps", "max_steps"), ("--max-hours", "max_hours")):
+    for flag, key in (
+        ("--target", "target"),
+        ("--holdout-target", "holdout_target"),
+        ("--probe", "probe"),
+        ("--val", "val"),
+        ("--holdout", "holdout"),
+        ("--holdout-every", "holdout_every"),
+        ("--max-steps", "max_steps"),
+        ("--max-hours", "max_hours"),
+    ):
         if meta.get(key) is not None:
             words += [flag, str(meta[key])]
+    if meta.get("select_on") and meta.get("select_on") != "dev":
+        words += ["--select-on", str(meta["select_on"])]
     words += ["--after", meta["after"], "--runs", str(meta["runs"]), "--min-gain", str(meta["min_gain"]), "--timeout", str(meta["timeout"])]
     for flag in ("paired", "hard", "holdout_once"):
         if meta.get(flag):
@@ -747,18 +838,39 @@ def _clear_running(folder):
         pass
 
 
+def measure_val(card, cwd=None):
+    """Run the blind aggregate-only steering validation command (never written to last.txt)."""
+    if not card.get("val"):
+        return None, 0.0
+    no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
+    val_score, _, seconds = measure([card["val"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache, cwd=cwd)
+    return val_score, seconds
+
+
 def run_holdout(folder, card, reason):
     if not card["holdout"]:
         return None
     no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
     score, _, _ = measure([card["holdout"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache)
-    append(folder, {"kind": "holdout", "score": score, "visible": card["best"]["score"], "why": reason})
+    entry = {"kind": "holdout", "score": score, "visible": card["best"]["score"], "why": reason}
+    if isinstance(card["best"].get("dev_score"), (int, float)):
+        entry["dev_score"] = card["best"]["dev_score"]
+    if isinstance(card["best"].get("val_score"), (int, float)):
+        entry["val_score"] = card["best"]["val_score"]
+    append(folder, entry)
     return score
 
 
 def cmd_init(args):
     if args.runs < 1:
         raise Fail("--runs must be at least 1")
+    sel_mode = getattr(args, "select_on", None) or "dev"
+    if sel_mode not in SELECT_MODES:
+        raise Fail(f"--select-on must be one of: {', '.join(SELECT_MODES)}")
+    if sel_mode != "dev" and not getattr(args, "val", None):
+        raise Fail(f"--select-on {sel_mode} requires --val <cmd>")
+    if args.paired and sel_mode != "dev":
+        raise Fail("--paired is only supported with --select-on dev")
     if args.holdout_every is not None:
         if args.holdout_every < 1:
             raise Fail("--holdout-every must be at least 1")
@@ -766,6 +878,17 @@ def cmd_init(args):
             raise Fail("--holdout-every requires --holdout")
         if args.holdout_once:
             raise Fail("--holdout-every cannot be combined with --holdout-once")
+    holdout_target_text = getattr(args, "holdout_target", None)
+    holdout_target = None
+    if holdout_target_text is not None:
+        if not args.holdout:
+            raise Fail("--holdout-target requires --holdout")
+        if holdout_target_text.endswith("x"):
+            if args.holdout_once:
+                raise Fail("A relative --holdout-target like 2x requires a holdout baseline (cannot combine with --holdout-once); pass an absolute number.")
+            bar(holdout_target_text, 1.0, args.direction)  # validate factor > 1
+        else:
+            holdout_target = bar(holdout_target_text, 1.0, args.direction)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", args.name):
         raise Fail("Use a short lowercase name with dashes, like build-speed.")
     folder = climbs_dir() / args.name
@@ -799,8 +922,16 @@ def cmd_init(args):
     folder.mkdir(parents=True, exist_ok=True)
     cache_path = folder / "candidate-cache.json"
     cache_env = _cache_env(folder, uuid.uuid4().hex)
+    val_cmd = getattr(args, "val", None)
+    val_score = None
+    val_seconds = 0.0
     try:
-        score, spread, seconds = measure(args.check, args.runs, args.timeout, folder / "best.txt", args.score, mode, env=cache_env)
+        dev_score, spread, dev_seconds = measure(args.check, args.runs, args.timeout, folder / "best.txt", args.score, mode, env=cache_env)
+        if val_cmd:
+            no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
+            val_score, _, val_seconds = measure([val_cmd], 1, args.timeout, None, None, mode, env=no_cache)
+        score = select_score({"direction": args.direction, "select_on": sel_mode}, dev_score, val_score)
+        seconds = dev_seconds + val_seconds
         if args.paired and score == 0:
             raise Fail("--paired needs a score that is never 0")
         target = bar(args.target, score, args.direction)
@@ -826,12 +957,16 @@ def cmd_init(args):
         "goal": args.goal,
         "check": args.check,
         "probe": args.probe,
+        "val": val_cmd,
+        "select_on": sel_mode,
         "score": args.score or [],
         "score_mode": mode,
         "direction": args.direction,
         "guards": args.guard or [],
         "target": target,
         "target_text": args.target,
+        "holdout_target": holdout_target,
+        "holdout_target_text": holdout_target_text,
         "after": args.after,
         "runs": args.runs,
         "min_gain": args.min_gain,
@@ -857,7 +992,13 @@ def cmd_init(args):
         (path / ".hill-climb").mkdir(exist_ok=True)
         (path / ".hill-climb" / "home").write_text(f"{repo()}\n")
     card["baseline"] = score
-    card["best"] = {"score": score, "commit": card["start_commit"], "step": 0}
+    best_obj = {"score": score, "commit": card["start_commit"], "step": 0}
+    if val_score is not None:
+        card["dev_baseline"] = dev_score
+        card["val_baseline"] = val_score
+        best_obj["dev_score"] = dev_score
+        best_obj["val_score"] = val_score
+    card["best"] = best_obj
     save(folder, card)
     notes_path = folder / "notes.md"
     if not notes_path.exists():
@@ -874,7 +1015,11 @@ def cmd_init(args):
             "## Next Highest-Leverage Bucket\n"
             "- (fill after profiling baseline)\n"
         )
-    append(folder, {"kind": "baseline", "score": score, "spread": spread, "seconds": round(seconds, 2)})
+    base_row = {"kind": "baseline", "score": score, "spread": spread, "seconds": round(seconds, 2)}
+    if val_score is not None:
+        base_row["dev_score"] = dev_score
+        base_row["val_score"] = val_score
+    append(folder, base_row)
     holdout = None
     holdout_error = None
     if card["holdout"] and not card["holdout_once"]:
@@ -882,10 +1027,14 @@ def cmd_init(args):
             holdout = run_holdout(folder, card, "baseline")
         except Fail as error:
             holdout_error = str(error).splitlines()[0]
+    if holdout_target_text is not None and holdout_target is None and holdout is not None:
+        card["holdout_target"] = bar(holdout_target_text, holdout, args.direction)
+        holdout_target = card["holdout_target"]
+        save(folder, card)
     also = f" in {len(roots)} repos" if len(roots) > 1 else ""
     print(f"Climb {args.name} started on {card['branch']}{also}. Check output: {folder / 'best.txt'}")
     print(save_kit(folder, card))
-    print(f"Baseline {number(score)} ({args.direction}), check takes {seconds:.1f}s.")
+    print(f"Baseline {number(score)} ({args.direction}){_split_tag(card, dev_score, val_score)}, check takes {seconds:.1f}s.")
     if holdout is not None:
         print(f"Holdout baseline {number(holdout)}.")
     elif holdout_error is not None:
@@ -912,8 +1061,12 @@ def cmd_init(args):
                 else "A kept step can break anything the check does not measure.")
         print(f"Warning: no guard. {risk} Add --guard with the tests that pass today, or a build or typecheck.")
     if target is not None:
-        print(f"Bar {number(target)}, then {args.after}.")
-    if target is not None and reached(card, score):
+        ht_note = f" + holdout bar {number(holdout_target)}" if holdout_target is not None else ""
+        print(f"Bar {number(target)}{ht_note}, then {args.after}.")
+    elif holdout_target is not None:
+        print(f"Holdout bar {number(holdout_target)}, then {args.after}.")
+    holdouts_init = [r for r in rows(folder) if r["kind"] == "holdout"]
+    if bar_fully_reached(card, score, holdouts_init):
         print("Warning: the baseline already meets the bar. Pick a harder bar.")
 
 
@@ -996,11 +1149,18 @@ def cmd_try(args):
                     print(warning)
                 return
         _set_running(folder, "try", phase="check", step=step, idea=args.idea, started_at=started_at)
+        val_score = None
         try:
             if card.get("paired"):
-                score, row["pair"], seconds = paired(folder, card, cache_env=cache_env)
+                dev_score, row["pair"], dev_seconds = paired(folder, card, cache_env=cache_env)
             else:
-                score, _, seconds = measure(card["check"], card["runs"], card["timeout"], folder / "last.txt", card["score"], score_mode(card), env=cache_env)
+                dev_score, _, dev_seconds = measure(card["check"], card["runs"], card["timeout"], folder / "last.txt", card["score"], score_mode(card), env=cache_env)
+            val_seconds = 0.0
+            if card.get("val"):
+                _set_running(folder, "try", phase="val", step=step, idea=args.idea, started_at=started_at)
+                val_score, val_seconds = measure_val(card)
+            score = select_score(card, dev_score, val_score)
+            seconds = dev_seconds + val_seconds
         except Fail as error:
             undo(card)
             (folder / "pending-tree").unlink(missing_ok=True)
@@ -1017,9 +1177,15 @@ def cmd_try(args):
                 print(warning)
             return
         row.update(score=score, seconds=round(seconds, 2))
+        if val_score is not None:
+            row["dev_score"] = dev_score
+            row["val_score"] = val_score
         held = score >= best if card["direction"] == "max" else score <= best
         strictly_better = score > best if card["direction"] == "max" else score < best
-        if not (better(card, score, best) or args.fix and held):
+        accept_drop = bool(getattr(args, "accept_drop", False))
+        if accept_drop and not args.fix:
+            raise Fail("--accept-drop requires --fix (reserved for human-approved anti-exploit / correctness fixes).")
+        if not (better(card, score, best) or (args.fix and (held or accept_drop))):
             delta_block, delta_summary = diff_check_outputs(folder / "best.txt", folder / "last.txt", card["direction"])
             if delta_summary:
                 row["delta_summary"] = delta_summary
@@ -1034,7 +1200,8 @@ def cmd_try(args):
                 reason = "no gain"
             logged = append(folder, {**row, "result": "undone", "why": reason})
             extra = f"  [{reason}]" if strictly_better and not args.fix else ""
-            print(f"step {step} undone  {number(score)} (best {number(best)})  {args.idea}{extra}\nOutput: {folder / 'last.txt'}")
+            split_info = _split_tag(card, dev_score, val_score)
+            print(f"step {step} undone  {number(score)} (best {number(best)}){split_info}  {args.idea}{extra}\nOutput: {folder / 'last.txt'}")
             if delta_block:
                 print(delta_block)
             if diff_lines >= BUNDLED_DIFF_LINES and (step - card["best"]["step"]) >= 2:
@@ -1082,39 +1249,69 @@ def cmd_try(args):
         return
     commit(roots, f"climb({card['name']}): step {step} {args.idea}\n\nscore {number(score)}, was {number(best)}")
     keep_output(folder)
-    card["best"] = {"score": score, "commit": git("rev-parse", "HEAD"), "step": step}
+    best_obj = {"score": score, "commit": git("rev-parse", "HEAD"), "step": step}
+    if val_score is not None:
+        best_obj["dev_score"] = dev_score
+        best_obj["val_score"] = val_score
+    card["best"] = best_obj
     save(folder, card)
-    append(folder, {**row, "result": "kept", "gain": better(card, score, best)})
-    print(f"step {step} kept    {number(score)} (was {number(best)}, start {number(card['baseline'])})  {args.idea}")
+    kept_entry = {**row, "result": "kept", "gain": better(card, score, best)}
+    if accept_drop and not held:
+        kept_entry["accepted_drop"] = True
+    append(folder, kept_entry)
+    drop_note = " [human-approved anti-exploit drop]" if (accept_drop and not held) else ""
+    split_info = _split_tag(card, dev_score, val_score)
+    print(f"step {step} kept    {number(score)} (was {number(best)}, start {number(card['baseline'])}){split_info}  {args.idea}{drop_note}")
     if diff_lines >= MEGA_DIFF_LINES:
         print(
             f"BUNDLED DIFF WARNING: kept step touched {diff_lines} lines across {len(files_changed)} file(s) — "
             f"prefer smaller atomic tries (<={MEGA_DIFF_LINES} lines) so each hypothesis's holdout transfer stays attributable."
         )
-    if reached(card, score):
+    sel_reached = reached(card, score)
+    prev_sel_reached = reached(card, best)
+    has_ht = card.get("holdout_target") is not None
+    log_now = rows(folder)
+    holdouts_now = [r for r in log_now if r["kind"] == "holdout"]
+    if sel_reached and (not has_ht or not prev_sel_reached):
         if card.get("holdout") and not card.get("holdout_once"):
             _set_running(folder, "holdout", phase="holdout", step=step, idea="bar reached holdout check")
         try:
             holdout = None if card.get("holdout_once") else run_holdout(folder, card, "bar reached")
         finally:
             _clear_running(folder)
-        print(f"BAR REACHED: {number(score)} meets {number(card['target'])}. The card says: {card['after']}.")
-        if holdout is not None:
-            print(f"Holdout now {number(holdout)}. Compare it with the holdout baseline before you claim a win.")
-            holdouts_bar = [r for r in rows(folder) if r["kind"] == "holdout"]
-            warn = holdout_transfer_warning(card, holdouts_bar) or low_transfer_warning(card, holdouts_bar)
-            if warn:
-                print(warn)
-        print(f"Pre-ship audit: run `climb.py audit {card['name']}` and a fresh-context Adversarial Win Audit before confirming criteria or merging.")
-    elif card.get("holdout") and not card.get("holdout_once"):
         log_now = rows(folder)
+        holdouts_now = [r for r in log_now if r["kind"] == "holdout"]
+        if bar_fully_reached(card, score, holdouts_now):
+            ht_msg = f" and holdout {number(holdouts_now[-1]['score'])} meets holdout bar {number(card['holdout_target'])}" if has_ht and holdouts_now else ""
+            print(f"BAR REACHED: {number(score)} meets {number(card['target'])}{ht_msg}. The card says: {card['after']}.")
+            if holdout is not None:
+                print(f"Holdout now {number(holdout)}. Compare it with the holdout baseline before you claim a win.")
+                warn = holdout_transfer_warning(card, holdouts_now) or low_transfer_warning(card, holdouts_now)
+                if warn:
+                    print(warn)
+            print(f"Pre-ship audit: run `climb.py audit {card['name']}` and a fresh-context Adversarial Win Audit before confirming criteria or merging.")
+        else:
+            h_cur = number(holdouts_now[-1]["score"]) if holdouts_now else "not yet run"
+            print(
+                f"SELECTION BAR REACHED ({number(score)} meets {number(card['target'])}), "
+                f"BUT HOLDOUT TARGET NOT MET ({h_cur} vs {number(card['holdout_target'])}) — "
+                "keep generalizing; visible/selection target alone is not victory."
+            )
+            if card.get("holdout_once") and not holdouts_now:
+                print(f"When ready for the one-shot blind test, run: climb.py holdout {card['name']} --why final")
+            if holdout is not None:
+                warn = holdout_transfer_warning(card, holdouts_now) or low_transfer_warning(card, holdouts_now)
+                if warn:
+                    print(warn)
+    elif card.get("holdout") and not card.get("holdout_once"):
         since_h = kept_since_holdout(log_now)
         every = card.get("holdout_every")
         if every and since_h >= every:
             _set_running(folder, "holdout", phase="holdout", step=step, idea=f"checkpoint step {step}")
             try:
                 h_score = run_holdout(folder, card, f"checkpoint step {step}")
-                holdouts_now = [r for r in rows(folder) if r["kind"] == "holdout"]
+                log_now = rows(folder)
+                holdouts_now = [r for r in log_now if r["kind"] == "holdout"]
                 if len(holdouts_now) >= 2:
                     h0 = holdouts_now[0]["score"]
                     print(
@@ -1126,6 +1323,12 @@ def cmd_try(args):
                         print(warn)
                 else:
                     print(f"Holdout checkpoint: {number(h_score)} (visible {number(score)}).")
+                if has_ht and bar_fully_reached(card, score, holdouts_now):
+                    print(
+                        f"BAR REACHED: holdout {number(h_score)} meets holdout bar {number(card['holdout_target'])}. "
+                        f"The card says: {card['after']}."
+                    )
+                    print(f"Pre-ship audit: run `climb.py audit {card['name']}` and a fresh-context Adversarial Win Audit before confirming criteria or merging.")
             except Fail as error:
                 print(f"Warning: automatic holdout checkpoint failed ({str(error).splitlines()[0]}). Kept step stands.")
             finally:
@@ -1134,8 +1337,14 @@ def cmd_try(args):
             cp_warn = holdout_checkpoint_warning(card, log_now)
             if cp_warn:
                 print(cp_warn)
-    if not reached(card, score):
-        p_warn = probe_warning(card, rows(folder))
+        if sel_reached and has_ht and not holdout_reached(card, holdouts_now):
+            h_cur = number(holdouts_now[-1]["score"]) if holdouts_now else "not yet run"
+            print(
+                f"Holdout target still unmet ({h_cur} vs {number(card['holdout_target'])}) — "
+                "keep generalizing before claiming BAR REACHED."
+            )
+    if not bar_fully_reached(card, score, holdouts_now):
+        p_warn = probe_warning(card, log_now)
         if p_warn:
             print(p_warn)
 
@@ -1168,7 +1377,8 @@ def holdout_checkpoint_warning(card, log):
     """Warn when a climb with holdout has accumulated kept steps without a mid-climb transfer check."""
     if not card.get("holdout") or card.get("holdout_once"):
         return None
-    if card.get("target") is not None and reached(card, card["best"]["score"]):
+    holdouts = [row for row in log if row.get("kind") == "holdout"]
+    if bar_fully_reached(card, card["best"]["score"], holdouts):
         return None
     since_h = kept_since_holdout(log)
     cadence = card.get("holdout_every") or HOLDOUT_CHECKPOINT_KEPT
@@ -1305,17 +1515,17 @@ def holdout_transfer_warning(card, holdouts):
     )
 
 
-_ADDED_REGEX_RE = re.compile(r"\b(?:re\.(?:compile|search|match|findall|fullmatch|sub)\s*\(|new\s+RegExp\s*\()")
+_ADDED_REGEX_RE = re.compile(r"\b(?:re\.(?:compile|search|match|findall|fullmatch|sub|finditer)\s*\(|new\s+RegExp\s*\()")
 
 
 def audit_diff_generalization(card):
     """Measure added production LOC and regex density across start_commit..HEAD (ignoring locked & test files)."""
     start_commit = card.get("start_commit")
     if not start_commit:
-        return {"added_prod_lines": 0, "added_regexes": 0, "prod_files": 0}
+        return {"added_prod_lines": 0, "added_regexes": 0, "prod_files": 0, "touched_prod_files": []}
     diff_text = git("diff", "-U0", f"{start_commit}..HEAD", check=False)
     if not diff_text:
-        return {"added_prod_lines": 0, "added_regexes": 0, "prod_files": 0}
+        return {"added_prod_lines": 0, "added_regexes": 0, "prod_files": 0, "touched_prod_files": []}
     locked = card.get("lock") or []
     added_lines = 0
     added_regexes = 0
@@ -1334,7 +1544,192 @@ def audit_diff_generalization(card):
             added_lines += 1
             prod_files.add(cur_file)
             added_regexes += len(_ADDED_REGEX_RE.findall(body))
-    return {"added_prod_lines": added_lines, "added_regexes": added_regexes, "prod_files": len(prod_files)}
+    return {
+        "added_prod_lines": added_lines,
+        "added_regexes": added_regexes,
+        "prod_files": len(prod_files),
+        "touched_prod_files": sorted(prod_files),
+    }
+
+
+def audit_codebase_heuristic_density(touched_prod_files):
+    """Scan full contents of touched production files to expose pre-existing LOC/regex monolith accretion."""
+    root = repo()
+    total_lines = 0
+    total_regexes = 0
+    per_file = []
+    for rel in touched_prod_files or []:
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            if path.stat().st_size > 2_500_000:
+                continue
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        lines = len(text.splitlines())
+        regexes = len(_ADDED_REGEX_RE.findall(text))
+        total_lines += lines
+        total_regexes += regexes
+        per_file.append({"file": rel, "lines": lines, "regexes": regexes})
+    per_file.sort(key=lambda item: (-item["regexes"], -item["lines"], item["file"]))
+    return {
+        "touched_prod_total_lines": total_lines,
+        "touched_prod_total_regexes": total_regexes,
+        "heavy_files": per_file[:3],
+    }
+
+
+def holdout_trajectory_introspection(card, holdouts):
+    """Analyze checkpoint-by-checkpoint transfer, post-peak Dev saturation, and widening Dev-Holdout gaps."""
+    direction = card["direction"]
+    baseline = card["baseline"]
+    best = card["best"]["score"]
+    if len(holdouts) < 2:
+        return {
+            "checkpoints": [],
+            "plateau_warning": None,
+            "gap_widening_warning": None,
+            "start_gap": None,
+            "current_gap": None,
+            "gap_delta": None,
+            "post_plateau_transfer": None,
+        }
+    norm = (lambda new, old: new - old) if direction == "max" else (lambda new, old: old - new)
+    pts = []
+    for idx, row in enumerate(holdouts):
+        h_val = row.get("score")
+        if not isinstance(h_val, (int, float)):
+            continue
+        v_val = row.get("visible")
+        if not isinstance(v_val, (int, float)):
+            v_val = baseline if idx == 0 else best
+        pts.append({"idx": idx, "visible": float(v_val), "holdout": float(h_val), "why": row.get("why") or "holdout"})
+    if len(pts) < 2:
+        return {
+            "checkpoints": [],
+            "plateau_warning": None,
+            "gap_widening_warning": None,
+            "start_gap": None,
+            "current_gap": None,
+            "gap_delta": None,
+            "post_plateau_transfer": None,
+        }
+
+    h0 = pts[0]["holdout"]
+    v0 = pts[0]["visible"]
+    checkpoints = []
+    for idx, pt in enumerate(pts):
+        seg_dev = norm(pt["visible"], pts[idx - 1]["visible"]) if idx > 0 else 0.0
+        seg_h = norm(pt["holdout"], pts[idx - 1]["holdout"]) if idx > 0 else 0.0
+        cum_dev = norm(pt["visible"], v0)
+        cum_h = norm(pt["holdout"], h0)
+        seg_tr = round(seg_h / seg_dev, 3) if idx > 0 and seg_dev > 1e-9 else None
+        cum_tr = round(cum_h / cum_dev, 3) if idx > 0 and cum_dev > 1e-9 else None
+        gap = (pt["visible"] - pt["holdout"]) if direction == "max" else (pt["holdout"] - pt["visible"])
+        checkpoints.append({
+            "index": idx,
+            "why": pt["why"],
+            "visible": pt["visible"],
+            "holdout": pt["holdout"],
+            "seg_dev_gain": round(seg_dev, 6),
+            "seg_holdout_gain": round(seg_h, 6),
+            "seg_transfer": seg_tr,
+            "cum_transfer": cum_tr,
+            "gap": round(gap, 6),
+        })
+
+    # 1. Detect Holdout Plateau / Dev Saturation after an earlier checkpoint
+    min_g = threshold(card.get("min_gain", 0), baseline)
+    target = card.get("target")
+    target_span = abs(target - baseline) if isinstance(target, (int, float)) else 0.0
+    sat_floor = max(min_g * 2.0, target_span * 0.18, 0.01) if (min_g > 0 or target_span > 0) else max(0.015, abs(baseline) * 0.02)
+    last_pt = pts[-1]
+    plateau_warning = None
+    post_plateau_transfer = None
+    best_cand = None
+    if len(pts) >= 3:
+        for i in range(1, len(pts) - 1):
+            early_dev = norm(pts[i]["visible"], v0)
+            early_h = norm(pts[i]["holdout"], h0)
+            after_dev = norm(last_pt["visible"], pts[i]["visible"])
+            after_h = norm(last_pt["holdout"], pts[i]["holdout"])
+            if early_h > 1e-9 and after_dev >= sat_floor:
+                inc_tr = after_h / after_dev
+                if inc_tr < 0.15:
+                    if best_cand is None or after_dev > best_cand["after_dev"]:
+                        best_cand = {
+                            "i": i,
+                            "pt": pts[i],
+                            "early_dev": early_dev,
+                            "early_h": early_h,
+                            "after_dev": after_dev,
+                            "after_h": after_h,
+                            "inc_tr": inc_tr,
+                        }
+    if best_cand is not None:
+        post_plateau_transfer = round(best_cand["inc_tr"], 3)
+        pct = round(best_cand["inc_tr"] * 100)
+        ep = best_cand["pt"]
+        plateau_warning = (
+            f"HOLDOUT PLATEAU / DEV SATURATION WARNING: after checkpoint #{best_cand['i']} "
+            f"(visible {number(ep['visible'])}, holdout {number(ep['holdout'])}), visible climbed "
+            f"{_signed_delta(last_pt['visible'] - ep['visible'])} -> {number(last_pt['visible'])} "
+            f"while blind holdout moved {_signed_delta(last_pt['holdout'] - ep['holdout'])} -> {number(last_pt['holdout'])} "
+            f"({pct}% incremental transfer). Dev cases appear saturated or boosted by Dev-only heuristics."
+        )
+
+    # 2. Detect large and widening absolute Dev-vs-Holdout gap
+    start_gap = checkpoints[0]["gap"]
+    current_gap = checkpoints[-1]["gap"]
+    gap_delta = round(current_gap - start_gap, 6)
+    gap_widening_warning = None
+    scale_ref = max(abs(last_pt["visible"]), abs(baseline), 1e-6)
+    if current_gap >= max(0.08, scale_ref * 0.10) and gap_delta >= max(0.01, scale_ref * 0.015):
+        gap_widening_warning = (
+            f"DEV-HOLDOUT GAP WIDENING WARNING: visible-vs-holdout gap widened from {number(start_gap)} -> {number(current_gap)} "
+            f"({_signed_delta(gap_delta)} wider; visible {number(last_pt['visible'])} vs holdout {number(last_pt['holdout'])}). "
+            "Stop squeezing the same Dev split — diagnose baseline Dev privilege or architectural asymmetry."
+        )
+
+    return {
+        "checkpoints": checkpoints,
+        "plateau_warning": plateau_warning,
+        "gap_widening_warning": gap_widening_warning,
+        "start_gap": start_gap,
+        "current_gap": current_gap,
+        "gap_delta": gap_delta,
+        "post_plateau_transfer": post_plateau_transfer,
+    }
+
+
+def move37_introspection_actions(card, trajectory, density, *, has_divergence):
+    """Produce concrete Move-37 architectural diagnostic moves when Dev-Holdout divergence is detected."""
+    if not has_divergence:
+        return []
+    actions = [
+        (
+            f"Ablate legacy Dev privilege: run `climb.py race start ablation --name {card['name']}` disabling "
+            "legacy domain-specific shortcuts/heuristics to measure how much of Dev's score is inherited Dev-split privilege vs real general capability."
+        ),
+        (
+            "Invert static rules into runtime compilation: if Dev cases hit hardcoded domain paths, queries, or synonym tables that unseen Holdout cases miss, "
+            "replace build-time regex rules with a cached runtime strategy compiler driven by each task's own brief/spec/seed inputs."
+        ),
+        (
+            "Expand or rotate Dev coverage: when incremental Holdout transfer stalls (<15%) while Dev keeps climbing, "
+            "stop tuning the saturated Dev split and add fresh unseen Dev cases (or optimize worst-case/min-case score)."
+        ),
+    ]
+    if density.get("heavy_files"):
+        top = density["heavy_files"][0]
+        if top["lines"] >= 5000 or top["regexes"] >= 150:
+            actions[0] = (
+                f"Ablate legacy Dev privilege in {top['file']} ({top['lines']} LOC / {top['regexes']} regexes): "
+                f"run `climb.py race start ablation --name {card['name']}` disabling legacy domain-specific paths to quantify Dev-split privilege."
+            )
+    return actions
 
 
 def low_transfer_warning(card, holdouts, min_ratio=LOW_TRANSFER_RATIO):
@@ -1380,7 +1775,8 @@ def probe_warning(card, log):
     """Nudge the agent to set a fast --probe when full checks average >= SLOW_CHECK_PROBE_SECONDS."""
     if card.get("probe"):
         return None
-    if card.get("target") is not None and reached(card, card["best"]["score"]):
+    holdouts = [row for row in log if row.get("kind") == "holdout"]
+    if bar_fully_reached(card, card["best"]["score"], holdouts):
         return None
     timed = [
         row["seconds"]
@@ -1451,10 +1847,9 @@ _STARTER_NOTES_MARKERS = (
 )
 
 
-def diff_stats(roots):
+def diff_stats(roots, base_root=None):
     """Return (relative_files[:10], total_changed_lines) for uncommitted edits across roots."""
-    root = repo()
-    files = changed_files(roots)
+    files = changed_files(roots, base_root=base_root)
     total = 0
     for path in roots:
         numstat = git("diff", "--numstat", "HEAD", cwd=path, check=False)
@@ -1631,7 +2026,8 @@ def notes_staleness(folder, steps):
 def stall_and_notes_warnings(folder, card, steps):
     """Return actionable thrash, stall, and stale-notes warnings."""
     out = []
-    if not reached(card, card["best"]["score"]):
+    holdouts = [row for row in rows(folder) if row.get("kind") == "holdout"]
+    if not bar_fully_reached(card, card["best"]["score"], holdouts):
         since = len(steps) - card["best"]["step"]
         thrash = detect_thrash(steps, card["best"]["step"])
         if thrash:
@@ -1664,9 +2060,19 @@ def cmd_status(args):
     timed = [row["seconds"] for row in log if "seconds" in row]
     print(f"Climb {card['name']} on {card['branch']}: {card['goal']}")
     print(f"Score {number(card['baseline'])} -> {number(card['best']['score'])} ({card['direction']})  {spark(trail, card['direction'])}")
+    if card.get("val"):
+        dev_b = card.get("dev_baseline")
+        val_b = card.get("val_baseline")
+        dev_cur = card["best"].get("dev_score")
+        val_cur = card["best"].get("val_score")
+        dev_part = f"dev {number(dev_b)} -> {number(dev_cur)}" if isinstance(dev_b, (int, float)) and isinstance(dev_cur, (int, float)) else ""
+        val_part = f"val {number(val_b)} -> {number(val_cur)}" if isinstance(val_b, (int, float)) and isinstance(val_cur, (int, float)) else ""
+        parts = ", ".join(p for p in (dev_part, val_part) if p)
+        print(f"Splits: select_on={select_mode(card)}" + (f" | {parts}" if parts else ""))
     goal = "none" if card["target"] is None else f"{number(card['target'])}, then {card['after']}"
+    ht_part = f" | Holdout bar {number(card['holdout_target'])}" if card.get("holdout_target") is not None else ""
     budget = f" of {card['max_steps']}" if card["max_steps"] else ""
-    print(f"Bar {goal}. Steps {len(steps)}{budget}, kept {len(kept)}, {since} since the last gain.")
+    print(f"Bar {goal}{ht_part}. Steps {len(steps)}{budget}, kept {len(kept)}, {since} since the last gain.")
     limit = f" of {number(card['max_hours'])}" if card.get("max_hours") else ""
     pace = f", about {60 * hours(card) / len(steps):.1f} min a step" if steps else ""
     print(f"Time {hours(card):.1f}{limit} hours{pace}.")
@@ -1687,6 +2093,11 @@ def cmd_status(args):
         warn = holdout_transfer_warning(card, holdouts) or low_transfer_warning(card, holdouts)
         if warn:
             print(warn)
+        traj = holdout_trajectory_introspection(card, holdouts)
+        if traj["plateau_warning"]:
+            print(traj["plateau_warning"])
+        if traj["gap_widening_warning"]:
+            print(traj["gap_widening_warning"])
         cp_warn = holdout_checkpoint_warning(card, log)
         if cp_warn:
             print(cp_warn)
@@ -1708,15 +2119,33 @@ def cmd_status(args):
     p_warn = probe_warning(card, log)
     if p_warn:
         print(p_warn)
+    lanes = _list_lanes(folder)
+    if lanes:
+        parts = []
+        for meta in lanes:
+            st = _effective_lane_status(meta)
+            sc = f" {number(meta['score'])}" if isinstance(meta.get("score"), (int, float)) else ""
+            parts.append(f"{meta['lane']}={st}{sc}")
+        print(f"Race lanes ({len(lanes)}): " + ", ".join(parts) + f"  (details: climb.py race status {card['name']})")
     size = folder_size(climbs_dir())
     if size > STATE_WARN:
         print(f"STORAGE: .hill-climb holds {size // 1_000_000} MB. Shrink or delete .hill-climb/{card['name']}/data/.")
-    if card["target"] is not None and reached(card, card["best"]["score"]):
-        print(f"BAR REACHED. {'Check the holdout, then ' if card['holdout'] else 'Then '}{card['after']}.")
-    elif stuck:
-        print("STUCK: two blocker reviews with no gain between them. Stop and report.")
-    elif since >= PLATEAU and (last_review is None or len(steps) - last_review >= PLATEAU):
-        print(f"PLATEAU: {since} steps with no gain. Do a blocker review, then log it with: climb.py review")
+    if bar_fully_reached(card, card["best"]["score"], holdouts):
+        if card.get("holdout_target") is not None:
+            print(f"BAR REACHED (selection + holdout bar {number(card['holdout_target'])} met). Then {card['after']}.")
+        else:
+            print(f"BAR REACHED. {'Check the holdout, then ' if card['holdout'] else 'Then '}{card['after']}.")
+    else:
+        if card["target"] is not None and reached(card, card["best"]["score"]) and card.get("holdout_target") is not None and not holdout_reached(card, holdouts):
+            h_cur = number(holdouts[-1]["score"]) if holdouts else "not yet run"
+            print(
+                f"SELECTION BAR REACHED ({number(card['best']['score'])} meets {number(card['target'])}), "
+                f"BUT HOLDOUT TARGET NOT MET ({h_cur} vs {number(card['holdout_target'])}). Keep generalizing."
+            )
+        if stuck:
+            print("STUCK: two blocker reviews with no gain between them. Stop and report.")
+        elif since >= PLATEAU and (last_review is None or len(steps) - last_review >= PLATEAU):
+            print(f"PLATEAU: {since} steps with no gain. Do a blocker review, then log it with: climb.py review")
 
 
 def cmd_holdout(args):
@@ -1743,12 +2172,25 @@ def cmd_holdout(args):
             print(warn)
     else:
         print(f"Holdout {number(score)}, visible best {number(card['best']['score'])}.")
+    if card.get("holdout_target") is not None:
+        ht = card["holdout_target"]
+        if bar_fully_reached(card, card["best"]["score"], holdouts):
+            print(f"BAR REACHED: holdout {number(score)} meets holdout bar {number(ht)}. The card says: {card['after']}.")
+        elif holdout_reached(card, holdouts):
+            print(
+                f"Holdout bar met ({number(score)} vs {number(ht)}), "
+                f"selection bar still pending ({number(card['best']['score'])} vs {number(card['target'])})."
+            )
+        else:
+            gap = (ht - score) if card["direction"] == "max" else (score - ht)
+            print(f"Holdout bar NOT YET MET: {number(score)} vs {number(ht)} ({number(gap)} remaining).")
 
 
 def cmd_raise(args):
     folder = resolve(args.name)
     card = load(folder)
-    if not reached(card, card["best"]["score"]):
+    holdouts = [row for row in rows(folder) if row["kind"] == "holdout"]
+    if not bar_fully_reached(card, card["best"]["score"], holdouts):
         raise Fail("Reach the current bar before you raise it.")
     old = card["target"]
     card["target"] = bar(args.target, card["best"]["score"], card["direction"])
@@ -1774,28 +2216,40 @@ def cmd_relock(args):
     guard_env = _cache_env(folder, uuid.uuid4().hex)
     measure_env = _cache_env(folder, uuid.uuid4().hex)
     _set_running(folder, "relock", phase="guards", idea=args.why)
+    val_score = None
     try:
         failed = failing_guards(card["guards"], card["timeout"], env=guard_env)
         if failed:
             raise Fail(f"A guard fails with the changed check: {failed[0]}\n{failed[1]}")
         commit(roots, f"climb({card['name']}): fix the check\n\n{args.why}")
         _set_running(folder, "relock", phase="check", idea=args.why)
-        score, _, _ = measure(card["check"], card["runs"], card["timeout"], folder / "best.txt", card["score"], score_mode(card), env=measure_env)
+        dev_score, _, _ = measure(card["check"], card["runs"], card["timeout"], folder / "best.txt", card["score"], score_mode(card), env=measure_env)
+        if card.get("val"):
+            _set_running(folder, "relock", phase="val", idea=args.why)
+            val_score, _ = measure_val(card)
+        score = select_score(card, dev_score, val_score)
     finally:
         cache_path.unlink(missing_ok=True)
         _clear_running(folder)
     new_head = git("rev-parse", "HEAD")
     card["fingerprint"] = fingerprint(card["lock"])
-    card["best"] = {"score": score, "commit": new_head, "step": len([r for r in rows(folder) if r["kind"] == "step"])}
+    best_obj = {"score": score, "commit": new_head, "step": len([r for r in rows(folder) if r["kind"] == "step"])}
+    if val_score is not None:
+        best_obj["dev_score"] = dev_score
+        best_obj["val_score"] = val_score
+    card["best"] = best_obj
     save(folder, card)
     entry = {"kind": "relock", "why": args.why, "score": score, "prev_score": prev_score, "commit": new_head}
+    if val_score is not None:
+        entry["dev_score"] = dev_score
+        entry["val_score"] = val_score
     if relocked_files:
         entry["files"] = relocked_files
     if relock_lines > 0:
         entry["diff_lines"] = relock_lines
     append(folder, entry)
     print(
-        f"Check relocked. New best {number(score)} (was {number(prev_score)}) measured with the changed check "
+        f"Check relocked. New best {number(score)} (was {number(prev_score)}){_split_tag(card, dev_score, val_score)} measured with the changed check "
         f"({len(relocked_files)} locked file(s), {relock_lines} changed line(s))."
     )
     print(
@@ -1887,6 +2341,8 @@ def cmd_audit(args):
     bundled_kept = sum(1 for d in kept_diffs if d >= MEGA_DIFF_LINES)
     median_kept_diff = int(statistics.median(kept_diffs)) if kept_diffs else None
     gen_stats = audit_diff_generalization(card)
+    density = audit_codebase_heuristic_density(gen_stats.get("touched_prod_files"))
+    trajectory = holdout_trajectory_introspection(card, holdouts)
     start_commit = card.get("start_commit")
     diff_stat = git("diff", "--stat", f"{start_commit}..HEAD", check=False) if start_commit else ""
 
@@ -1914,15 +2370,58 @@ def cmd_audit(args):
             "rules and generalize the underlying mechanism."
         )
 
+    plateau_warn = trajectory["plateau_warning"]
+    gap_warn = trajectory["gap_widening_warning"]
+    has_divergence = bool(
+        overfit_warn
+        or low_tr_warn
+        or bloat_warn
+        or plateau_warn
+        or gap_warn
+        or (transfer_ratio is not None and transfer_ratio < 0.50 and len(holdouts) >= 2)
+    )
+    accretion_warn = None
+    if (
+        has_divergence
+        and (density["touched_prod_total_lines"] >= 5000 or density["touched_prod_total_regexes"] >= 150)
+    ):
+        heavy_desc = ", ".join(
+            f"{item['file']} ({item['lines']} LOC / {item['regexes']} regexes)"
+            for item in density["heavy_files"]
+        )
+        accretion_warn = (
+            f"LEGACY HEURISTIC ACCRETION WARNING: touched production files already total "
+            f"{density['touched_prod_total_lines']} LOC and {density['touched_prod_total_regexes']} regexes "
+            f"(heaviest: {heavy_desc}). Diff-only checks hide pre-existing Dev-split privilege — ablate legacy "
+            "heuristics or invert static rules into runtime compilation."
+        )
+    introspection_actions = move37_introspection_actions(card, trajectory, density, has_divergence=has_divergence)
+
+    ht_unmet_warn = None
+    if card.get("holdout_target") is not None and not holdout_reached(card, holdouts):
+        h_cur = number(holdouts[-1]["score"]) if holdouts else "not yet run"
+        ht_unmet_warn = (
+            f"HOLDOUT TARGET NOT MET: blind holdout is {h_cur} vs --holdout-target {number(card['holdout_target'])} — "
+            "cannot claim victory until blind holdout meets its target."
+        )
+
     findings = []
     if leaks:
         findings.append(f"CASE-ID LEAK WARNING: {len(leaks)} benchmark identifier(s) found in added production string literals.")
+    if ht_unmet_warn:
+        findings.append(ht_unmet_warn)
     if overfit_warn:
         findings.append(overfit_warn)
     elif low_tr_warn:
         findings.append(low_tr_warn)
     if bloat_warn:
         findings.append(bloat_warn)
+    if plateau_warn:
+        findings.append(plateau_warn)
+    if gap_warn:
+        findings.append(gap_warn)
+    if accretion_warn:
+        findings.append(accretion_warn)
     if cp_warn:
         findings.append(cp_warn)
     if card.get("holdout") and not holdouts and not card.get("holdout_once"):
@@ -1953,6 +2452,10 @@ def cmd_audit(args):
         "baseline": card["baseline"],
         "best": card["best"]["score"],
         "target": card.get("target"),
+        "holdout_target": card.get("holdout_target"),
+        "holdout_target_met": holdout_reached(card, holdouts) if card.get("holdout_target") is not None else None,
+        "select_on": select_mode(card),
+        "has_val": bool(card.get("val")),
         "direction": card["direction"],
         "steps": len(steps),
         "kept": len(kept),
@@ -1973,8 +2476,20 @@ def cmd_audit(args):
         "transfer_ratio": transfer_ratio,
         "low_transfer_warning": low_tr_warn,
         "heuristic_bloat_warning": bloat_warn,
+        "holdout_plateau_warning": plateau_warn,
+        "gap_widening_warning": gap_warn,
+        "legacy_accretion_warning": accretion_warn,
+        "holdout_target_warning": ht_unmet_warn,
         "added_prod_lines": gen_stats["added_prod_lines"],
         "added_regexes": gen_stats["added_regexes"],
+        "codebase_density": density,
+        "holdout_trajectory": trajectory["checkpoints"],
+        "gap": {
+            "start": trajectory["start_gap"],
+            "current": trajectory["current_gap"],
+            "delta": trajectory["gap_delta"],
+        },
+        "introspection_actions": introspection_actions,
         "probe_warning": p_warn,
         "case_id_leaks": leaks,
         "cancel_out_steps": cancel_outs,
@@ -1990,18 +2505,37 @@ def cmd_audit(args):
         print(json.dumps(report, indent=2))
     else:
         print(f"Audit {card['name']} on {card.get('branch')} ({number(card['baseline'])} -> {number(card['best']['score'])}, {len(kept)}/{len(steps)} kept)")
+        if card.get("val"):
+            print(f"Selection split: select_on={select_mode(card)} (blind --val enabled)")
         if holdouts:
             tr_text = f", transfer_ratio={transfer_ratio:.2f}" if transfer_ratio is not None else ""
+            ht_text = f", holdout_target={number(card['holdout_target'])} ({'MET' if holdout_reached(card, holdouts) else 'UNMET'})" if card.get("holdout_target") is not None else ""
             h_text = ", ".join(f"{number(h['score'])} ({h['why']})" for h in holdouts)
-            print(f"Holdout: {h_text} | kept_since_holdout={since_h}{tr_text}")
+            print(f"Holdout: {h_text} | kept_since_holdout={since_h}{tr_text}{ht_text}")
         elif card.get("holdout"):
-            print(f"Holdout: configured, 0 runs recorded | kept_since_holdout={since_h}")
+            ht_text = f" | holdout_target={number(card['holdout_target'])} (UNMET)" if card.get("holdout_target") is not None else ""
+            print(f"Holdout: configured, 0 runs recorded | kept_since_holdout={since_h}{ht_text}")
         else:
             print("Holdout: none configured (visible-only)")
         print(
             f"Relocks: {len(relocks)} | Case-ID leak hits: {len(leaks)} | Added prod: +{gen_stats['added_prod_lines']} LOC / {gen_stats['added_regexes']} regexes | "
+            f"Touched prod total: {density['touched_prod_total_lines']} LOC / {density['touched_prod_total_regexes']} regexes | "
             f"Cancel-outs: {cancel_outs} | Behind base: {behind}"
         )
+        if len(trajectory["checkpoints"]) >= 2:
+            print("Holdout transfer trajectory:")
+            for cp in trajectory["checkpoints"]:
+                if cp["index"] == 0:
+                    seg_str = "baseline"
+                elif cp["seg_transfer"] is not None:
+                    seg_str = f"seg {round(cp['seg_transfer'] * 100)}%"
+                else:
+                    seg_str = "seg n/a"
+                cum_str = f"cum {round(cp['cum_transfer'] * 100)}%" if cp["cum_transfer"] is not None else "-"
+                print(
+                    f"  #{cp['index']} visible={number(cp['visible'])} holdout={number(cp['holdout'])} "
+                    f"gap={number(cp['gap'])} ({seg_str}, {cum_str})  {cp['why'][:72]}"
+                )
         for r in relocks:
             files_s = ", ".join(r.get("files") or []) or "(files not recorded)"
             print(f"  relock: {r.get('why')} [{files_s}]")
@@ -2016,11 +2550,15 @@ def cmd_audit(args):
                 print(f"  - {f}")
         else:
             print("AUDIT CLEAN: no automated integrity, leak, overfit, or hygiene warnings.")
+        if introspection_actions:
+            print("MOVE-37 GENERALIZATION INTROSPECTION (recommended diagnostics before more Dev tuning):")
+            for idx, act in enumerate(introspection_actions, 1):
+                print(f"  {idx}. {act}")
         print("Next: run a fresh-context Adversarial Win Audit (read-only research subagent) verifying cross-category generalization against every outcome criterion before confirming or merging.")
     allow_low = getattr(args, "allow_low_transfer", False)
-    if args.strict and (leaks or overfit_warn or (not allow_low and (low_tr_warn or bloat_warn))):
+    if args.strict and (leaks or ht_unmet_warn or overfit_warn or (not allow_low and (low_tr_warn or bloat_warn or plateau_warn))):
         raise Fail(
-            "Strict audit failed: resolve case-ID leaks, overfit, low-transfer, or narrow-heuristic bloat warnings before shipping "
+            "Strict audit failed: resolve case-ID leaks, unmet holdout target, overfit, low-transfer, holdout-plateau, or narrow-heuristic bloat warnings before shipping "
             "(or pass --allow-low-transfer only after explicit human sign-off)."
         )
 
@@ -2044,6 +2582,37 @@ def cmd_budget(args):
             raise Fail("--holdout-every must be >= 0 (0 disables automatic checkpoints)")
         card["holdout_every"] = args.holdout_every if args.holdout_every >= 1 else None
         changes.append(f"holdout_every={card['holdout_every'] or 'manual'}")
+    if getattr(args, "holdout_target", None) is not None:
+        raw_ht = args.holdout_target.strip()
+        if not raw_ht or raw_ht.lower() == "none":
+            card["holdout_target"] = None
+            card["holdout_target_text"] = None
+            changes.append("holdout_target=none")
+        else:
+            if not card.get("holdout"):
+                raise Fail("--holdout-target requires --holdout on this climb")
+            if raw_ht.endswith("x"):
+                holdouts = [row for row in rows(folder) if row["kind"] == "holdout"]
+                if not holdouts:
+                    raise Fail("A relative --holdout-target like 2x requires an existing holdout baseline; pass an absolute number.")
+                ht_val = bar(raw_ht, holdouts[0]["score"], card["direction"])
+            else:
+                ht_val = bar(raw_ht, 1.0, card["direction"])
+            card["holdout_target"] = ht_val
+            card["holdout_target_text"] = raw_ht
+            changes.append(f"holdout_target={number(ht_val)}")
+    if getattr(args, "race_clone", None) is not None:
+        cleaned = [p.strip().rstrip("/") for p in args.race_clone if p.strip()]
+        card["race_clone"] = cleaned or None
+        changes.append(f"race_clone={','.join(cleaned) if cleaned else 'none'}")
+    if getattr(args, "race_link", None) is not None:
+        cleaned = [p.strip().rstrip("/") for p in args.race_link if p.strip()]
+        card["race_link"] = cleaned or None
+        changes.append(f"race_link={','.join(cleaned) if cleaned else 'none'}")
+    if getattr(args, "race_exclude", None) is not None:
+        cleaned = [p.strip() for p in args.race_exclude if p.strip()]
+        card["race_exclude"] = cleaned or None
+        changes.append(f"race_exclude={','.join(cleaned) if cleaned else 'none'}")
     save(folder, card)
     limits = [f"{number(card['max_hours'])} hours" if card.get("max_hours") else "",
               f"{card['max_steps']} steps" if card["max_steps"] else ""]
@@ -2089,10 +2658,12 @@ def cmd_review(args):
         entry["skeptic"] = skeptic
     append(folder, entry)
     print(f"Review logged after step {len(steps)}. Climb at least {PLATEAU} more steps before the next one.")
-    if card["target"] is not None and not reached(card, card["best"]["score"]):
+    holdouts = [row for row in log if row["kind"] == "holdout"]
+    if (card["target"] is not None or card.get("holdout_target") is not None) and not bar_fully_reached(card, card["best"]["score"], holdouts):
+        target_desc = f"{number(card['best']['score'])} vs {number(card['target'])}" if card["target"] is not None else f"holdout vs {number(card['holdout_target'])}"
         print(
-            f"Bar not reached ({number(card['best']['score'])} vs {number(card['target'])}). "
-            "Humans own abandoning --target: do NOT merge, deploy, or close below the bar without posting an "
+            f"Bar not reached ({target_desc}). "
+            "Humans own abandoning --target / --holdout-target: do NOT merge, deploy, or close below the bar without posting an "
             "inline hillclimb_comment(options=[...]) decision card and waiting for human approval."
         )
 
@@ -2178,6 +2749,808 @@ def cmd_list(args):
         print(f"{card['name']:<20} {card['branch']:<28} {number(card['baseline'])} -> {number(card['best']['score'])}  {card['goal']}")
 
 
+# ---------------------------------------------------------------------------
+# Parallel race lanes (isolated worktrees + concurrent check + serial promote)
+# ---------------------------------------------------------------------------
+
+def _validate_lane_name(name):
+    if not name or not RACE_LANE_RE.fullmatch(name):
+        raise Fail(f"Invalid lane name {name!r}. Use 1-48 letters, digits, '.', '_', or '-' starting with a letter or digit.")
+    return name
+
+
+def _lanes_meta_dir(folder):
+    return folder / "lanes"
+
+
+def _lanes_worktrees_root(card):
+    return climbs_dir() / ".lanes" / card["name"]
+
+
+def _lane_lock(lane_dir):
+    lane_dir.mkdir(parents=True, exist_ok=True)
+    handle = open(lane_dir / "lane.lock", "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise Fail(f"Lane {lane_dir.name!r} is already running a check. Wait for it to finish.")
+    return handle
+
+
+def _read_lane_meta(lane_dir):
+    path = lane_dir / "lane.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_lane_meta(lane_dir, meta):
+    lane_dir.mkdir(parents=True, exist_ok=True)
+    tmp = lane_dir / f".lane.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(meta, indent=2) + "\n")
+    os.replace(tmp, lane_dir / "lane.json")
+
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _effective_lane_status(meta):
+    status = meta.get("status") or "created"
+    if status == "running" and not _pid_alive(meta.get("pid")):
+        return "interrupted"
+    return status
+
+
+def _list_lanes(folder):
+    base = _lanes_meta_dir(folder)
+    if not base.is_dir():
+        return []
+    out = []
+    for entry in sorted(base.iterdir()):
+        if not entry.is_dir():
+            continue
+        meta = _read_lane_meta(entry)
+        if meta:
+            out.append(meta)
+    return out
+
+
+def _normalize_rel_path(raw, flag_name):
+    cleaned = (raw or "").strip().rstrip("/")
+    if not cleaned or cleaned.startswith("/") or ".." in Path(cleaned).parts:
+        raise Fail(f"{flag_name} must be a relative path inside the repository, got: {raw!r}")
+    return cleaned
+
+
+def _is_gitignored(rel_path, root):
+    res = subprocess.run(["git", "check-ignore", "-q", rel_path], cwd=root, capture_output=True)
+    return res.returncode == 0
+
+
+def _clone_tree(src, dst):
+    """Clone a directory or file using APFS CoW (macOS) or reflink (Linux) when available."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst)
+        else:
+            dst.unlink()
+    if sys.platform == "darwin":
+        res = subprocess.run(["cp", "-cR", str(src), str(dst)], capture_output=True, text=True)
+        if res.returncode == 0:
+            return "apfs-cow"
+    else:
+        res = subprocess.run(["cp", "-a", "--reflink=auto", str(src), str(dst)], capture_output=True, text=True)
+        if res.returncode == 0:
+            return "reflink"
+    if src.is_dir():
+        shutil.copytree(src, dst, symlinks=True)
+    else:
+        shutil.copy2(src, dst)
+    return "copy"
+
+
+def _prune_excluded(target, globs):
+    if not globs or not target.exists():
+        return 0
+    removed = 0
+    if target.is_file() or target.is_symlink():
+        if any(fnmatch.fnmatch(target.name.lower(), g.lower()) for g in globs):
+            target.unlink(missing_ok=True)
+            return 1
+        return 0
+    for dirpath, _dirnames, filenames in os.walk(target):
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            rel = fpath.relative_to(target).as_posix()
+            if any(fnmatch.fnmatch(fname.lower(), g.lower()) or fnmatch.fnmatch(rel.lower(), g.lower()) for g in globs):
+                try:
+                    fpath.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+    return removed
+
+
+_LANE_SKIP_STATE_FILES = {
+    "card.json", "log.jsonl", "notes.md", "last.txt", "best.txt",
+    "pending-tree", "running.json", "candidate-cache.json", "home",
+}
+_LANE_SKIP_STATE_DIRS = {".lanes", "lanes", "data", "__pycache__", "bridge"}
+
+
+def _copy_state_subpath(src, dst):
+    if src.is_file():
+        if src.name in _LANE_SKIP_STATE_FILES:
+            return
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        return
+    if src.is_dir():
+        for dirpath, dirnames, filenames in os.walk(src):
+            dirnames[:] = [d for d in dirnames if d not in _LANE_SKIP_STATE_DIRS]
+            rel_dir = Path(dirpath).relative_to(src)
+            for fname in filenames:
+                if fname in _LANE_SKIP_STATE_FILES:
+                    continue
+                sfile = Path(dirpath) / fname
+                dfile = dst / rel_dir / fname
+                dfile.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sfile, dfile)
+
+
+def _paths_overlap(a, b):
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _ensure_excluded(rel_path, repo_root):
+    """Ensure a gitignored path (including symlinks that trailing-slash .gitignore rules miss) is excluded locally."""
+    exclude = Path(git("rev-parse", "--git-path", "info/exclude", cwd=repo_root))
+    if not exclude.is_absolute():
+        exclude = Path(repo_root) / exclude
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    text = exclude.read_text() if exclude.exists() else ""
+    rule = "/" + rel_path.strip().strip("/")
+    if rule not in text.splitlines():
+        exclude.write_text(text + ("" if text.endswith("\n") or not text else "\n") + rule + "\n")
+
+
+def _hydrate_lane_worktree(main_root, card, worktree, clone_paths, link_paths, exclude_globs):
+    """Copy locked .hill-climb scripts (never symlink so __file__.resolve() stays inside worktree),
+    symlink read-only toolchains, and CoW-clone writable state directories."""
+    main_hc = main_root / ".hill-climb"
+    wt_hc = worktree / ".hill-climb"
+    wt_hc.mkdir(parents=True, exist_ok=True)
+
+    # 1. Copy engine and top-level scripts/configs inside .hill-climb/
+    if main_hc.is_dir():
+        for entry in sorted(main_hc.iterdir()):
+            if entry.name in _LANE_SKIP_STATE_DIRS or entry.name in _LANE_SKIP_STATE_FILES:
+                continue
+            if entry.name == card["name"]:
+                continue
+            if entry.is_file():
+                shutil.copy2(entry, wt_hc / entry.name)
+            elif entry.is_dir() and entry.name == "engine":
+                _copy_state_subpath(entry, wt_hc / entry.name)
+
+    # 2. Copy any locked .hill-climb subpaths (including inside .hill-climb/<climb>/ if locked)
+    for lock_rel in card.get("lock") or []:
+        norm = lock_rel.rstrip("/")
+        if norm.startswith(".hill-climb/") or norm == ".hill-climb":
+            src = main_root / norm
+            if src.exists():
+                _copy_state_subpath(src, worktree / norm)
+
+    # 3. Point climb.py invoked inside the worktree back to the main checkout
+    (wt_hc / "home").write_text(str(main_root) + "\n")
+
+    # 4. CoW-clone writable gitignored state directories (e.g. .data)
+    norm_clones = [_normalize_rel_path(raw, "--clone") for raw in clone_paths]
+    cloned_info = []
+    for rel in norm_clones:
+        src = main_root / rel
+        if not src.exists():
+            raise Fail(f"--clone path does not exist in main repo: {rel}")
+        if not _is_gitignored(rel, main_root):
+            raise Fail(f"--clone path {rel!r} is not gitignored. Only gitignored local state/caches should be cloned.")
+        mode = _clone_tree(src, worktree / rel)
+        pruned = _prune_excluded(worktree / rel, exclude_globs)
+        cloned_info.append(f"{rel} ({mode}{f', pruned {pruned} excluded' if pruned else ''})")
+
+    # 5. Symlink read-only gitignored toolchains/env files (skipping anything overlapping --clone)
+    explicit_links = [_normalize_rel_path(p, "--link") for p in link_paths]
+    candidate_links = list(dict.fromkeys(explicit_links + list(AUTO_LINK_PATHS)))
+    linked_info = []
+    for rel in candidate_links:
+        if any(_paths_overlap(rel, c) for c in norm_clones):
+            continue
+        src = main_root / rel
+        if not src.exists():
+            if rel in explicit_links:
+                raise Fail(f"--link path does not exist in main repo: {rel}")
+            continue
+        if not _is_gitignored(rel, main_root):
+            if rel in explicit_links:
+                raise Fail(f"--link path {rel!r} is not gitignored. Only gitignored environments/files should be linked.")
+            continue
+        dst = worktree / rel
+        if not dst.exists() and not dst.is_symlink():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(src, dst)
+            if not _is_gitignored(rel, worktree):
+                _ensure_excluded(rel, main_root)
+            linked_info.append(rel)
+
+    # 6. Verify locked files match main fingerprint inside the worktree
+    if card.get("lock"):
+        if fingerprint(card["lock"], root=worktree) != card["fingerprint"]:
+            raise Fail(
+                f"Hydrated lane worktree {worktree} does not match locked file fingerprint. "
+                "Ensure all locked files under .hill-climb/ are present and unmodified."
+            )
+
+    if dirty([worktree]):
+        raise Fail(
+            f"Lane worktree {worktree} is unexpectedly dirty after hydration. "
+            "Check that cloned/linked paths are covered by .gitignore or .git/info/exclude."
+        )
+    return cloned_info, linked_info
+
+
+def _export_worktree_patch(worktree, patch_path):
+    """Export all tracked + untracked changes in worktree vs HEAD without mutating its git index."""
+    patch_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_idx = tempfile.mkstemp(prefix=".hc-idx-", dir=str(patch_path.parent))
+    os.close(fd)
+    Path(tmp_idx).unlink(missing_ok=True)
+    env = os.environ.copy()
+    env["GIT_INDEX_FILE"] = tmp_idx
+    try:
+        for cmd in (["git", "read-tree", "HEAD"], ["git", "add", "-A"]):
+            res = subprocess.run(cmd, cwd=worktree, env=env, capture_output=True, text=True)
+            if res.returncode:
+                raise Fail(f"{' '.join(cmd)} failed in lane worktree: {res.stderr.strip()}")
+        diff_res = subprocess.run(
+            [
+                "git", "diff", "--cached", "--binary", "HEAD", "--", ".",
+                ":(exclude)__pycache__", ":(exclude)**/__pycache__/**",
+                ":(exclude)*.pyc", ":(exclude)*.pyo",
+                ":(exclude).pytest_cache", ":(exclude)**/.pytest_cache/**",
+            ],
+            cwd=worktree, env=env, capture_output=True,
+        )
+        if diff_res.returncode:
+            raise Fail(f"git diff failed in lane worktree: {_decode_pipe(diff_res.stderr).strip()}")
+        patch_path.write_bytes(diff_res.stdout)
+        return len(diff_res.stdout)
+    finally:
+        Path(tmp_idx).unlink(missing_ok=True)
+
+
+def _remove_lane_worktree(main_root, worktree):
+    wt = Path(worktree)
+    if wt.exists():
+        res = subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=main_root, capture_output=True, text=True)
+        if res.returncode and wt.exists():
+            shutil.rmtree(wt, ignore_errors=True)
+    subprocess.run(["git", "worktree", "prune"], cwd=main_root, capture_output=True, text=True)
+
+
+def cmd_race_start(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    if card.get("repos"):
+        raise Fail("climb.py race currently supports single-repo climbs only.")
+    main_root = repo()
+    if git("branch", "--show-current", cwd=main_root) != card["branch"]:
+        raise Fail(f"Switch {main_root} to {card['branch']} first.")
+    if card["lock"] and fingerprint(card["lock"]) != card["fingerprint"]:
+        raise Fail("Locked files changed in main checkout. Revert or run relock first.")
+
+    lanes_req = [_validate_lane_name(name) for name in args.lanes]
+    if len(set(lanes_req)) != len(lanes_req):
+        raise Fail("Duplicate lane names in race start.")
+
+    existing = _list_lanes(folder)
+    active_existing = [m for m in existing if _effective_lane_status(m) not in ("promoted", "discarded")]
+    total_active = len(active_existing) + len([n for n in lanes_req if not any(m["lane"] == n for m in active_existing)])
+    if total_active > MAX_RACE_LANES and not args.force:
+        raise Fail(
+            f"Refusing to run {total_active} active lanes at once (cap {MAX_RACE_LANES}). "
+            "Cap parallel races to 2-4 genuinely orthogonal hypotheses to avoid overfitting to evaluation noise "
+            "(clean old lanes with `climb.py race clean --all` or pass --force intentionally)."
+        )
+
+    base_ref = args.from_ref or "HEAD"
+    base_commit = git("rev-parse", base_ref, cwd=main_root)
+    clone_paths = list(dict.fromkeys((card.get("race_clone") or []) + (args.clone or [])))
+    link_paths = list(dict.fromkeys((card.get("race_link") or []) + (args.link or [])))
+    exclude_globs = list(dict.fromkeys((card.get("race_exclude") or []) + (args.exclude or [])))
+
+    seed_patch = None
+    if args.seed_patch:
+        sp = Path(args.seed_patch).expanduser().resolve()
+        if not sp.is_file():
+            raise Fail(f"--seed-patch file not found: {args.seed_patch}")
+        seed_patch = sp
+
+    idea_map = {}
+    for item in args.idea or []:
+        if ":" in item:
+            k, v = item.split(":", 1)
+            idea_map[k.strip()] = v.strip()
+
+    wt_root = _lanes_worktrees_root(card)
+    wt_root.mkdir(parents=True, exist_ok=True)
+    created = []
+    for lane in lanes_req:
+        lane_dir = _lanes_meta_dir(folder) / lane
+        worktree = wt_root / lane
+        if worktree.exists():
+            if not args.replace:
+                raise Fail(f"Lane {lane!r} already exists at {worktree}. Pass --replace or run `climb.py race clean {lane}`.")
+            _remove_lane_worktree(main_root, worktree)
+        git("worktree", "add", "--detach", str(worktree), base_commit, cwd=main_root)
+        try:
+            cloned_info, linked_info = _hydrate_lane_worktree(main_root, card, worktree, clone_paths, link_paths, exclude_globs)
+            if seed_patch is not None:
+                res = subprocess.run(["git", "apply", "--3way", "--whitespace=nowarn", str(seed_patch)], cwd=worktree, capture_output=True, text=True)
+                if res.returncode:
+                    res2 = subprocess.run(["git", "apply", "--whitespace=nowarn", str(seed_patch)], cwd=worktree, capture_output=True, text=True)
+                    if res2.returncode:
+                        raise Fail(f"Failed to apply --seed-patch in lane {lane!r}: {(res.stderr or res2.stderr).strip()}")
+                git("reset", "-q", cwd=worktree)
+        except BaseException:
+            _remove_lane_worktree(main_root, worktree)
+            raise
+        meta = {
+            "lane": lane,
+            "climb": card["name"],
+            "idea": idea_map.get(lane) or None,
+            "base_commit": base_commit,
+            "base_score": card["best"]["score"],
+            "worktree": str(worktree),
+            "status": "created",
+            "score": None,
+            "delta": None,
+            "beats_best": None,
+            "held": None,
+            "guards_ok": None,
+            "seconds": None,
+            "diff_lines": None,
+            "files": [],
+            "why": None,
+            "delta_summary": None,
+            "seed_patch": str(seed_patch) if seed_patch else None,
+            "created_at": time.time(),
+            "started_at": None,
+            "finished_at": None,
+            "pid": None,
+        }
+        _write_lane_meta(lane_dir, meta)
+        created.append((lane, worktree, cloned_info, linked_info))
+
+    print(f"Started {len(created)} parallel race lane(s) for {card['name']} from {base_commit[:8]} (current best {number(card['best']['score'])}):")
+    for lane, worktree, cloned_info, linked_info in created:
+        notes = []
+        if cloned_info:
+            notes.append("cloned: " + ", ".join(cloned_info))
+        if linked_info:
+            notes.append("linked: " + ", ".join(linked_info))
+        if seed_patch:
+            notes.append(f"seeded: {seed_patch.name}")
+        extra = f"  [{'; '.join(notes)}]" if notes else ""
+        print(f"  {lane:<20} {worktree}{extra}")
+    print("Each worker edits ONLY inside its lane worktree, then runs in parallel:")
+    print(f"  python3 {os.path.abspath(__file__)} race check <lane> \"<idea>\" --name {card['name']}")
+
+
+def cmd_race_check(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    lane = _validate_lane_name(args.lane)
+    lane_dir = _lanes_meta_dir(folder) / lane
+    meta = _read_lane_meta(lane_dir)
+    if meta is None:
+        raise Fail(f"No race lane named {lane!r} for climb {card['name']}. Run: climb.py race start {lane}")
+    worktree = Path(meta["worktree"])
+    if not worktree.is_dir():
+        raise Fail(f"Lane worktree missing at {worktree}. Recreate with: climb.py race start {lane} --replace")
+
+    lane_lock = _lane_lock(lane_dir)
+    cache_path = lane_dir / "candidate-cache.json"
+    try:
+        if card["lock"] and fingerprint(card["lock"], root=worktree) != card["fingerprint"]:
+            raise Fail(f"Locked files changed inside lane {lane!r}. Undo locked-file edits before checking.")
+        if not dirty([worktree]):
+            raise Fail(f"No change to test in lane {lane!r} ({worktree}). Edit code inside that worktree first.")
+        files_changed, diff_lines = diff_stats([worktree], base_root=worktree)
+        big = too_big(changed_files([worktree], base_root=worktree), base_root=worktree)
+        if big:
+            raise Fail(f"Lane {lane!r} contains a file over {COMMIT_LIMIT // 1_000_000} MB: {big[0]}")
+
+        best = card["best"]["score"]
+        log_before = rows(folder)
+        timed_prior = [r["seconds"] for r in log_before if isinstance(r.get("seconds"), (int, float))]
+        avg_check_sec = (sum(timed_prior) / len(timed_prior)) if timed_prior else 0.0
+        run_guards_first = bool(card["guards"]) and not getattr(args, "no_guards_first", False) and (
+            getattr(args, "guards_first", False) or avg_check_sec >= 60.0
+        )
+        probe_cmd = getattr(args, "probe", None) or (None if getattr(args, "no_probe", False) else card.get("probe"))
+        lane_env = {
+            "HILLCLIMB_CACHE_FILE": str(cache_path),
+            "HILLCLIMB_CACHE_TOKEN": uuid.uuid4().hex,
+            "HILLCLIMB_LANE": lane,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        started_at = time.time()
+        meta.update({
+            "idea": args.idea,
+            "status": "running",
+            "phase": "guards" if run_guards_first else ("probe" if probe_cmd else "check"),
+            "started_at": started_at,
+            "finished_at": None,
+            "pid": os.getpid(),
+            "files": files_changed,
+            "diff_lines": diff_lines,
+            "why": None,
+        })
+        _write_lane_meta(lane_dir, meta)
+
+        guards_passed_pre = False
+        if run_guards_first:
+            failed = failing_guards(card["guards"], card["timeout"], env=lane_env, cwd=worktree)
+            if failed:
+                meta.update({
+                    "status": "failed",
+                    "phase": "done",
+                    "guards_ok": False,
+                    "why": f"guard failed (pre-check): {failed[0]}",
+                    "seconds": round(time.time() - started_at, 2),
+                    "finished_at": time.time(),
+                    "pid": None,
+                })
+                _write_lane_meta(lane_dir, meta)
+                print(f"lane {lane} failed  (pre-check guard failed: {failed[0]})\n{failed[1]}")
+                return
+            guards_passed_pre = True
+
+        if probe_cmd:
+            meta["phase"] = "probe"
+            _write_lane_meta(lane_dir, meta)
+            probe_res, probe_out, probe_err = _run(probe_cmd, card["timeout"], env=lane_env, cwd=worktree)
+            if probe_res is None or probe_res.returncode:
+                detail = (
+                    f"timed out after {card['timeout']}s\n{tail(probe_out + probe_err)}"
+                    if probe_res is None
+                    else failure_excerpt(probe_res)
+                )
+                meta.update({
+                    "status": "failed",
+                    "phase": "done",
+                    "guards_ok": guards_passed_pre if run_guards_first else None,
+                    "why": f"probe failed (pre-check): {probe_cmd}",
+                    "seconds": round(time.time() - started_at, 2),
+                    "finished_at": time.time(),
+                    "pid": None,
+                })
+                _write_lane_meta(lane_dir, meta)
+                print(f"lane {lane} failed  (pre-check probe failed: {probe_cmd})\n{detail}")
+                return
+
+        meta["phase"] = "check"
+        _write_lane_meta(lane_dir, meta)
+        last_out = lane_dir / "last.txt"
+        val_score = None
+        try:
+            dev_score, _, dev_seconds = measure(
+                card["check"], card["runs"], card["timeout"], last_out,
+                card["score"], score_mode(card), env=lane_env, cwd=worktree,
+            )
+            val_seconds = 0.0
+            if card.get("val"):
+                meta["phase"] = "val"
+                _write_lane_meta(lane_dir, meta)
+                val_score, val_seconds = measure_val(card, cwd=worktree)
+            score = select_score(card, dev_score, val_score)
+            seconds = dev_seconds + val_seconds
+        except Fail as error:
+            lines = [ln.strip() for ln in str(error).splitlines() if ln.strip()]
+            why = lines[0][:180] if lines else "check failed"
+            meta.update({
+                "status": "broke",
+                "phase": "done",
+                "why": why,
+                "seconds": round(time.time() - started_at, 2),
+                "finished_at": time.time(),
+                "pid": None,
+            })
+            _write_lane_meta(lane_dir, meta)
+            print(f"lane {lane} broke   {args.idea}\n{error}\nOutput: {last_out}")
+            return
+
+        if not guards_passed_pre and card["guards"]:
+            meta["phase"] = "guards"
+            _write_lane_meta(lane_dir, meta)
+            failed = failing_guards(card["guards"], card["timeout"], env=lane_env, cwd=worktree)
+            if failed:
+                meta.update({
+                    "status": "failed",
+                    "phase": "done",
+                    "score": score,
+                    "dev_score": dev_score if val_score is not None else None,
+                    "val_score": val_score,
+                    "delta": round(score - best, 6),
+                    "beats_best": False,
+                    "guards_ok": False,
+                    "why": f"guard failed: {failed[0]}",
+                    "seconds": round(seconds, 2),
+                    "finished_at": time.time(),
+                    "pid": None,
+                })
+                _write_lane_meta(lane_dir, meta)
+                print(f"lane {lane} failed  {number(score)} but guard failed: {failed[0]}\n{failed[1]}")
+                return
+
+        if card["lock"] and fingerprint(card["lock"], root=worktree) != card["fingerprint"]:
+            meta.update({
+                "status": "broke",
+                "phase": "done",
+                "why": "the check or a guard changed a locked file",
+                "seconds": round(seconds, 2),
+                "finished_at": time.time(),
+                "pid": None,
+            })
+            _write_lane_meta(lane_dir, meta)
+            print(f"lane {lane} broke   the check or a guard changed a locked file.")
+            return
+
+        _export_worktree_patch(worktree, lane_dir / "patch.diff")
+        delta_block, delta_summary = diff_check_outputs(folder / "best.txt", last_out, card["direction"])
+        is_winner = better(card, score, best)
+        held = score >= best if card["direction"] == "max" else score <= best
+        meta.update({
+            "status": "winner" if is_winner else "checked",
+            "phase": "done",
+            "score": score,
+            "dev_score": dev_score if val_score is not None else None,
+            "val_score": val_score,
+            "delta": round(score - best, 6),
+            "beats_best": is_winner,
+            "held": held,
+            "guards_ok": True,
+            "seconds": round(seconds, 2),
+            "files": files_changed,
+            "diff_lines": diff_lines,
+            "delta_summary": delta_summary,
+            "why": None if is_winner else ("held best" if held else "no gain"),
+            "finished_at": time.time(),
+            "pid": None,
+        })
+        _write_lane_meta(lane_dir, meta)
+        tag = "WINNER" if is_winner else ("HELD" if held else "NO GAIN")
+        split_info = _split_tag(card, dev_score, val_score)
+        print(
+            f"lane {lane} {tag:<7} {number(score)} ({_signed_delta(score - best)} vs best {number(best)}, "
+            f"{seconds:.1f}s, {diff_lines} lines){split_info}  {args.idea}"
+        )
+        print(f"Output: {last_out}  |  Patch: {lane_dir / 'patch.diff'}")
+        if delta_block:
+            print(delta_block)
+        if is_winner:
+            print(f"Promote with: python3 {os.path.abspath(__file__)} race promote {lane} --name {card['name']}")
+    finally:
+        cache_path.unlink(missing_ok=True)
+        lane_lock.close()
+
+
+def cmd_race_status(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    best = card["best"]["score"]
+    direction = card["direction"]
+    lanes = _list_lanes(folder)
+    enriched = []
+    for meta in lanes:
+        eff = _effective_lane_status(meta)
+        elapsed = None
+        if eff == "running" and isinstance(meta.get("started_at"), (int, float)):
+            elapsed = round(max(0.0, time.time() - meta["started_at"]), 1)
+        score = meta.get("score")
+        delta = (score - best) if isinstance(score, (int, float)) else None
+        beats = better(card, score, best) if isinstance(score, (int, float)) and meta.get("guards_ok") is not False else False
+        enriched.append({**meta, "effective_status": eff, "elapsed": elapsed, "delta_vs_current_best": delta, "beats_current_best": beats})
+
+    def sort_key(m):
+        status_rank = {"winner": 0, "checked": 1, "running": 2, "created": 3, "promoted": 4, "failed": 5, "broke": 6, "interrupted": 7}
+        sc = m.get("score")
+        if isinstance(sc, (int, float)):
+            score_order = -sc if direction == "max" else sc
+        else:
+            score_order = float("inf")
+        return (0 if m["beats_current_best"] else 1, status_rank.get(m["effective_status"], 9), score_order, m["lane"])
+
+    enriched.sort(key=sort_key)
+
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "climb": card["name"],
+            "best": best,
+            "direction": direction,
+            "select_on": select_mode(card),
+            "target": card.get("target"),
+            "holdout_target": card.get("holdout_target"),
+            "lanes": enriched,
+        }, indent=2))
+        return
+
+    if not enriched:
+        print(f"No race lanes for {card['name']} (current best {number(best)}). Start one with: climb.py race start lane-a lane-b")
+        return
+
+    sel_lbl = f", select_on={select_mode(card)}" if card.get("val") else ""
+    print(f"Race leaderboard for {card['name']} (current best {number(best)}, {direction}{sel_lbl}):")
+    for m in enriched:
+        st = m["effective_status"].upper()
+        if m["effective_status"] == "running" and m["elapsed"] is not None:
+            st = f"RUN({m['elapsed']:.0f}s)"
+        elif m["beats_current_best"] and m["effective_status"] not in ("promoted",):
+            st = "WINNER"
+        sc_str = number(m["score"]) if isinstance(m.get("score"), (int, float)) else "-"
+        dl_str = _signed_delta(m["delta_vs_current_best"]) if isinstance(m.get("delta_vs_current_best"), (int, float)) else "-"
+        lines_str = f"{m['diff_lines']}L" if isinstance(m.get("diff_lines"), int) else "-"
+        sec_str = f"{m['seconds']:.0f}s" if isinstance(m.get("seconds"), (int, float)) else "-"
+        split_s = ""
+        if isinstance(m.get("dev_score"), (int, float)) and isinstance(m.get("val_score"), (int, float)):
+            split_s = f" [dev={number(m['dev_score'])}, val={number(m['val_score'])}]"
+        idea = (m.get("idea") or "(no idea yet)")[:72]
+        print(f"  {m['lane']:<20} {st:<11} {sc_str:>8} ({dl_str:>8})  {lines_str:>5} {sec_str:>5}{split_s}  {idea}")
+        if m.get("why") and m["effective_status"] in ("failed", "broke", "interrupted"):
+            print(f"      why: {m['why']}")
+        elif m.get("delta_summary"):
+            print(f"      diff: {m['delta_summary']}")
+    winners = [m for m in enriched if m["beats_current_best"] and m["effective_status"] not in ("promoted", "running")]
+    if winners:
+        top = winners[0]
+        print(f"\nTop winner: {top['lane']} ({number(top['score'])}, {_signed_delta(top['delta_vs_current_best'])})")
+        print(f"Next: python3 {os.path.abspath(__file__)} race promote {top['lane']} --name {card['name']}")
+
+
+def cmd_race_promote(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    if card.get("repos"):
+        raise Fail("climb.py race currently supports single-repo climbs only.")
+    main_root = repo()
+    if git("branch", "--show-current", cwd=main_root) != card["branch"]:
+        raise Fail(f"Switch {main_root} to {card['branch']} first.")
+    if dirty([main_root]):
+        raise Fail("Main checkout has uncommitted edits. Commit or undo them before promoting a race lane.")
+    if card["lock"] and fingerprint(card["lock"]) != card["fingerprint"]:
+        raise Fail("Locked files changed in main checkout.")
+
+    lane = _validate_lane_name(args.lane)
+    lane_dir = _lanes_meta_dir(folder) / lane
+    meta = _read_lane_meta(lane_dir)
+    if meta is None:
+        raise Fail(f"No race lane named {lane!r} for climb {card['name']}.")
+    if _effective_lane_status(meta) == "running":
+        raise Fail(f"Lane {lane!r} is still running a check. Wait for it to finish before promoting.")
+
+    worktree = Path(meta["worktree"])
+    patch_path = lane_dir / "patch.diff"
+    if worktree.is_dir() and dirty([worktree]):
+        if card["lock"] and fingerprint(card["lock"], root=worktree) != card["fingerprint"]:
+            raise Fail(f"Locked files changed inside lane {lane!r}; refusing to promote.")
+        _export_worktree_patch(worktree, patch_path)
+    if not patch_path.is_file() or patch_path.stat().st_size == 0:
+        raise Fail(f"Lane {lane!r} has an empty patch — nothing to promote.")
+
+    applied = subprocess.run(
+        ["git", "apply", "--3way", "--whitespace=nowarn", str(patch_path)],
+        cwd=main_root, capture_output=True, text=True,
+    )
+    if applied.returncode:
+        git("reset", "--hard", "-q", "HEAD", cwd=main_root)
+        git("clean", "-fdq", cwd=main_root)
+        applied2 = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", str(patch_path)],
+            cwd=main_root, capture_output=True, text=True,
+        )
+        if applied2.returncode:
+            git("reset", "--hard", "-q", "HEAD", cwd=main_root)
+            git("clean", "-fdq", cwd=main_root)
+            raise Fail(
+                f"Patch from lane {lane!r} did not apply cleanly onto current HEAD ({card['best']['commit'][:8]}): "
+                f"{(applied.stderr or applied2.stderr).strip()}\n"
+                "If another lane was promoted first, start a fresh lane from HEAD and rebase your second idea."
+            )
+    git("reset", "-q", cwd=main_root)
+
+    prev_commit = card["best"]["commit"]
+    idea = args.idea or meta.get("idea") or f"promote lane {lane}"
+    try_args = argparse.Namespace(
+        name=card["name"],
+        idea=idea,
+        fix=bool(getattr(args, "fix", False)),
+        accept_drop=bool(getattr(args, "accept_drop", False)),
+        guards_first=bool(getattr(args, "guards_first", False)),
+        no_guards_first=bool(getattr(args, "no_guards_first", False)),
+        probe=getattr(args, "probe", None),
+        no_probe=bool(getattr(args, "no_probe", False)),
+    )
+    print(f"Promoting race lane {lane!r} onto {card['branch']} via canonical `climb.py try`...")
+    cmd_try(try_args)
+    updated = load(folder)
+    if updated["best"]["commit"] != prev_commit:
+        meta["status"] = "promoted"
+        meta["promoted_commit"] = updated["best"]["commit"]
+        meta["promoted_step"] = updated["best"]["step"]
+        meta["promoted_at"] = time.time()
+        _write_lane_meta(lane_dir, meta)
+        if not getattr(args, "keep_lane", False):
+            _remove_lane_worktree(main_root, worktree)
+            print(f"Promoted lane {lane!r} as step {updated['best']['step']} ({updated['best']['commit'][:8]}) and removed its worktree.")
+        else:
+            print(f"Promoted lane {lane!r} as step {updated['best']['step']} ({updated['best']['commit'][:8]}) (worktree kept).")
+    else:
+        print(f"Promotion of lane {lane!r} did not beat main HEAD; main checkout was restored cleanly and lane {lane!r} was preserved.")
+
+
+def cmd_race_clean(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    main_root = repo()
+    lanes = _list_lanes(folder)
+    targets = [_validate_lane_name(n) for n in (args.lanes or [])]
+    if not targets and not args.all:
+        targets = [m["lane"] for m in lanes if _effective_lane_status(m) != "running"]
+    elif args.all:
+        targets = [m["lane"] for m in lanes]
+    removed = []
+    for lane in targets:
+        lane_dir = _lanes_meta_dir(folder) / lane
+        meta = _read_lane_meta(lane_dir)
+        wt = Path(meta["worktree"]) if meta and meta.get("worktree") else (_lanes_worktrees_root(card) / lane)
+        if meta and _effective_lane_status(meta) == "running" and not args.force:
+            raise Fail(f"Lane {lane!r} is still running (pid {meta.get('pid')}). Wait or pass --force.")
+        _remove_lane_worktree(main_root, wt)
+        if not getattr(args, "worktrees_only", False) and lane_dir.exists():
+            shutil.rmtree(lane_dir, ignore_errors=True)
+        removed.append(lane)
+    wt_root = _lanes_worktrees_root(card)
+    if wt_root.is_dir() and not any(wt_root.iterdir()):
+        wt_root.rmdir()
+    print(f"Cleaned {len(removed)} race lane(s)" + (f": {', '.join(removed)}" if removed else "."))
+
+
+def cmd_race(args):
+    dispatch = {
+        "start": cmd_race_start,
+        "check": cmd_race_check,
+        "status": cmd_race_status,
+        "promote": cmd_race_promote,
+        "clean": cmd_race_clean,
+    }
+    dispatch[args.race_action](args)
+
+
 def parse(argv):
     parser = argparse.ArgumentParser(prog="climb.py", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2188,6 +3561,9 @@ def parse(argv):
     init.add_argument("--check", action="append", required=True,
                       help="command that prints the score (repeatable: they run at once and their scores add)")
     init.add_argument("--probe", help="optional fast (<15s) pre-check command on missed cases that runs before slow full checks on every try")
+    init.add_argument("--val", help="optional blind aggregate-only steering validation command (3-split setup: last line must be the score; never written to last.txt)")
+    init.add_argument("--select-on", choices=list(SELECT_MODES), default="dev",
+                      help="which split selects Keep/Discard on every try/race: dev (default), val (blind validation — discards dev-only hacks), or min (worst of dev and val — crushes dev-val gap)")
     init.add_argument("--score", action="append",
                       help="regex for the score in the check output, like '(\\d+) failed'; one for all checks or one per check; the matches on the last matching line add up; a missing match fails the run under numeric and reads as 0 under failure-count")
     init.add_argument("--score-mode", choices=list(SCORE_MODES), default=None,
@@ -2198,6 +3574,7 @@ def parse(argv):
     init.add_argument("--direction", choices=["max", "min"], required=True)
     init.add_argument("--guard", action="append", help="command that must exit 0 (repeatable)")
     init.add_argument("--target", help="the bar that means done, a number or a factor like 2x")
+    init.add_argument("--holdout-target", help="required blind holdout bar (BAR REACHED will NOT fire on dev/selection alone until blind holdout meets this target)")
     init.add_argument("--after", choices=["stop", "raise"], default="stop", help="what to do at the bar")
     init.add_argument("--runs", type=int, default=1, help="runs per score, median wins, plus one warm-up run")
     init.add_argument("--min-gain", default="0", help="smallest change that counts, a number or a percent like 2%%")
@@ -2218,6 +3595,7 @@ def parse(argv):
     attempt = sub.add_parser("try", help="score the current edit, keep it or undo it")
     attempt.add_argument("idea")
     attempt.add_argument("--fix", action="store_true", help="keep a fix that holds the score, for a break the guards missed")
+    attempt.add_argument("--accept-drop", action="store_true", help="with --fix, allow a human-approved anti-exploit/correctness fix to lower best score honestly")
     attempt.add_argument("--name")
     attempt.add_argument("--guards-first", action="store_true", help="run guards before check so broken edits fail fast (automatic when avg check >= 60s)")
     attempt.add_argument("--no-guards-first", action="store_true", help="always run check before guards even on slow checks")
@@ -2242,11 +3620,15 @@ def parse(argv):
     relock.add_argument("--why", required=True)
     relock.add_argument("--name")
 
-    budget = sub.add_parser("budget", help="adjust hours/steps, fast --probe, or --holdout-every mid-climb")
+    budget = sub.add_parser("budget", help="adjust hours/steps, fast --probe, --holdout-every, --holdout-target, or race hydration defaults mid-climb")
     budget.add_argument("--hours", type=float, help="hours from now")
     budget.add_argument("--steps", type=int, help="steps from now")
     budget.add_argument("--probe", help="set or update fast (<15s) pre-check probe command (pass '' to clear)")
     budget.add_argument("--holdout-every", type=int, help="set automatic blind holdout cadence in kept steps (0 to disable)")
+    budget.add_argument("--holdout-target", help="set or update required blind holdout bar (pass '' or 'none' to clear)")
+    budget.add_argument("--race-clone", action="append", help="default gitignored dir/file to CoW-clone into parallel race lanes (repeatable; pass '' to clear)")
+    budget.add_argument("--race-link", action="append", help="default gitignored dir/file to symlink into parallel race lanes (repeatable; pass '' to clear)")
+    budget.add_argument("--race-exclude", action="append", help="default glob to prune inside cloned race dirs, e.g. '*holdout*' (repeatable; pass '' to clear)")
     budget.add_argument("name", nargs="?", default=argparse.SUPPRESS)
     budget.add_argument("--off", action="store_true", help="remove both limits")
     budget.add_argument("--name")
@@ -2281,6 +3663,54 @@ def parse(argv):
     audit.add_argument("--strict", action="store_true", help="exit non-zero on case-ID leaks, overfit, low transfer, or narrow-heuristic bloat")
     audit.add_argument("--min-transfer", type=float, default=LOW_TRANSFER_RATIO, help="minimum blind holdout transfer ratio before LOW TRANSFER WARNING fires (default 0.30)")
     audit.add_argument("--allow-low-transfer", action="store_true", help="allow --strict to pass low-transfer/bloat warnings (only after explicit human approval)")
+
+    race = sub.add_parser("race", help="parallel candidate fan-out: spin up isolated worktree lanes, score in parallel, promote winner via canonical try")
+    race_sub = race.add_subparsers(dest="race_action", required=True)
+
+    r_start = race_sub.add_parser("start", help="create 1-4 isolated git worktree lanes hydrated from current HEAD")
+    r_start.add_argument("lanes", nargs="+", help="lane names (e.g. lane-a lane-b lane-c)")
+    r_start.add_argument("--name", help="climb name")
+    r_start.add_argument("--from", dest="from_ref", help="git ref to branch lanes from (default HEAD)")
+    r_start.add_argument("--clone", action="append", help="gitignored dir/file to APFS/reflink CoW-clone into each lane (e.g. .data)")
+    r_start.add_argument("--link", action="append", help="gitignored read-only dir/file to symlink into each lane (e.g. .venv)")
+    r_start.add_argument("--exclude", action="append", help="glob to remove from cloned state dirs in lanes (e.g. '*holdout*')")
+    r_start.add_argument("--seed-patch", help="optional patch file applied to every lane after creation (kept uncommitted on top of HEAD)")
+    r_start.add_argument("--idea", action="append", help="optional lane idea annotation as 'lane:description' (repeatable)")
+    r_start.add_argument("--replace", action="store_true", help="recreate an existing lane worktree")
+    r_start.add_argument("--force", action="store_true", help=f"allow more than {MAX_RACE_LANES} active lanes")
+
+    r_check = race_sub.add_parser("check", help="score a lane concurrently (per-lane lock only; never mutates main branch)")
+    r_check.add_argument("lane", help="lane name")
+    r_check.add_argument("idea", help="hypothesis description for this lane")
+    r_check.add_argument("--name", help="climb name")
+    r_check.add_argument("--guards-first", action="store_true", help="run guards before check")
+    r_check.add_argument("--no-guards-first", action="store_true", help="run check before guards")
+    r_check.add_argument("--probe", help="override fast pre-check probe command for this lane")
+    r_check.add_argument("--no-probe", action="store_true", help="skip card-level probe for this lane")
+
+    r_status = race_sub.add_parser("status", help="show parallel race leaderboard sorted by score")
+    r_status.add_argument("name", nargs="?", default=argparse.SUPPRESS)
+    r_status.add_argument("--name", help="climb name")
+    r_status.add_argument("--json", action="store_true", help="print structured JSON leaderboard")
+
+    r_promote = race_sub.add_parser("promote", help="apply winning lane patch onto main climb branch and run canonical `climb.py try`")
+    r_promote.add_argument("lane", help="winning lane name to promote")
+    r_promote.add_argument("--name", help="climb name")
+    r_promote.add_argument("--idea", help="override step idea text")
+    r_promote.add_argument("--fix", action="store_true", help="forward --fix to canonical `climb.py try`")
+    r_promote.add_argument("--accept-drop", action="store_true", help="with --fix, forward --accept-drop for human-authorized experiments/anti-exploit fixes")
+    r_promote.add_argument("--guards-first", action="store_true", help="forward --guards-first")
+    r_promote.add_argument("--no-guards-first", action="store_true", help="forward --no-guards-first")
+    r_promote.add_argument("--probe", help="forward --probe")
+    r_promote.add_argument("--no-probe", action="store_true", help="forward --no-probe")
+    r_promote.add_argument("--keep-lane", action="store_true", help="keep the promoted lane's worktree on disk")
+
+    r_clean = race_sub.add_parser("clean", help="remove race lane worktrees and metadata")
+    r_clean.add_argument("lanes", nargs="*", help="specific lane names to remove (default: all non-running)")
+    r_clean.add_argument("--name", help="climb name")
+    r_clean.add_argument("--all", action="store_true", help="clean all lanes")
+    r_clean.add_argument("--worktrees-only", action="store_true", help="remove worktrees but retain lanes/<lane>/ metadata and patches")
+    r_clean.add_argument("--force", action="store_true", help="also clean lanes marked running")
     return parser.parse_args(argv)
 
 
@@ -2303,14 +3733,17 @@ def main(argv=None):
             home = Path(".hill-climb/home")
             if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
                 os.chdir(home.read_text().strip())
-            held = None if args.command in ("status", "list", "kits", "audit") else hold_lock()
+            needs_global_lock = args.command not in ("status", "list", "kits", "audit") and not (
+                args.command == "race" and getattr(args, "race_action", None) in ("check", "status")
+            )
+            held = hold_lock() if needs_global_lock else None
         except Fail as error:
             print(error, file=sys.stderr)
             return 1
         handlers = {
             "init": cmd_init, "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
             "raise": cmd_raise, "relock": cmd_relock, "review": cmd_review, "budget": cmd_budget, "drop": cmd_drop, "list": cmd_list,
-            "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse, "check-noise": cmd_check_noise, "audit": cmd_audit,
+            "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse, "check-noise": cmd_check_noise, "audit": cmd_audit, "race": cmd_race,
         }
         try:
             handlers[args.command](args)

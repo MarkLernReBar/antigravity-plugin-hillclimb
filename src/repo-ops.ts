@@ -39,8 +39,8 @@ import {
 export { redactSecrets } from "./state.js";
 
 export const ENGINE_COMMANDS = [
-  'init <name> --goal "..." --check "<command>" [--probe "<fast-cmd>"] [--holdout-every N] --lock <check files>',
-  'try "<idea>"  [--fix] [--probe "<fast-cmd>"] [--guards-first]',
+  'init <name> --goal "..." --check "<command>" [--val "<blind-val-cmd>" --select-on dev|val|min] [--holdout-target <bar>] [--probe "<fast-cmd>"] [--holdout-every N] --lock <check files>',
+  'try "<idea>"  [--fix] [--accept-drop] [--probe "<fast-cmd>"] [--guards-first]',
   "status [name]",
   'relock [name] --why "..."',
   'holdout --why "..."',
@@ -48,7 +48,12 @@ export const ENGINE_COMMANDS = [
   "audit [name] [--strict] [--json]",
   'raise <bar> --why "..."',
   'review "<what you found>"',
-  'budget [name] [--hours N] [--steps N] [--probe "..."] [--holdout-every N] [--off]',
+  'budget [name] [--hours N] [--steps N] [--probe "..."] [--holdout-every N] [--holdout-target <bar>] [--race-clone ...] [--off]',
+  'race start <lane...> [--clone ...] [--exclude "*holdout*"] [--seed-patch ...]',
+  'race check <lane> "<idea>"',
+  'race status [name] [--json]',
+  'race promote <lane>',
+  'race clean [lane...] [--all]',
   "drop [name]",
   "list",
   "save [name]",
@@ -399,6 +404,8 @@ export function getClimbCard(repoPath: string, name?: string) {
   if (summary.notes) extras.push(`Notes:\n${summary.notes}`);
   if (summary.holdoutWarning) extras.push(summary.holdoutWarning);
   else if (summary.lowTransferWarning) extras.push(summary.lowTransferWarning);
+  if (summary.holdoutPlateauWarning) extras.push(summary.holdoutPlateauWarning);
+  if (summary.gapWideningWarning) extras.push(summary.gapWideningWarning);
   if (summary.holdoutCheckpointWarning) extras.push(summary.holdoutCheckpointWarning);
   if (summary.thrashWarning) extras.push(summary.thrashWarning);
   else if (summary.stallWarning) extras.push(summary.stallWarning);
@@ -420,6 +427,10 @@ export function getClimbCard(repoPath: string, name?: string) {
       direction: card.direction,
       target: card.target,
       targetText: card.target_text ?? null,
+      holdoutTarget: summary.holdoutTarget,
+      holdoutTargetMet: summary.holdoutTargetMet,
+      selectOn: summary.selectOn,
+      val: card.val ? redactSecrets(card.val) : null,
       after: card.after ?? "stop",
       runs: card.runs ?? 1,
       paired: card.paired ?? false,
@@ -432,6 +443,8 @@ export function getClimbCard(repoPath: string, name?: string) {
       keptSinceHoldout: summary.keptSinceHoldout,
       holdoutWarning: summary.holdoutWarning,
       lowTransferWarning: summary.lowTransferWarning,
+      holdoutPlateauWarning: summary.holdoutPlateauWarning,
+      gapWideningWarning: summary.gapWideningWarning,
       holdoutCheckpointWarning: summary.holdoutCheckpointWarning,
       probeWarning: summary.probeWarning,
       relockCount: summary.relockCount,
@@ -512,6 +525,8 @@ export interface ScannedClimbRow {
   step: number | null;
   result: string | null;
   score: number | null;
+  devScore?: number | null;
+  valScore?: number | null;
   idea: string | null;
   why: string | null;
   time: string | null;
@@ -537,6 +552,8 @@ export interface ScannedClimbRunning {
 export interface ScannedClimbHealth {
   overfitWarning: string | null;
   lowTransferWarning: string | null;
+  holdoutPlateauWarning?: string | null;
+  gapWideningWarning?: string | null;
   holdoutCheckpointWarning: string | null;
   thrashWarning: string | null;
   stallWarning: string | null;
@@ -562,8 +579,15 @@ export interface ScannedClimb {
   direction: "min" | "max" | null;
   baseline: number | null;
   best: number | null;
+  devBest?: number | null;
+  valBest?: number | null;
   target: number | null;
   targetText: string | null;
+  holdoutTarget?: number | null;
+  holdoutTargetMet?: boolean | null;
+  devTargetReached?: boolean;
+  selectOn?: "dev" | "val" | "min";
+  val?: string | null;
   steps: number;
   kept: number;
   undone: number;
@@ -706,6 +730,7 @@ function linkedWorktreesOf(repoPath: string, warnings: string[]): string[] {
   const add = (candidate: string) => {
     const abs = resolve(candidate);
     if (abs === normalizedMain || seen.has(abs)) return;
+    if (abs.replaceAll("\\", "/").includes("/.hill-climb/.lanes/")) return;
     if (existsSync(abs)) seen.add(abs);
   };
 
@@ -1133,6 +1158,8 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
               step: typeof r.step === "number" && Number.isFinite(r.step) ? r.step : null,
               result: r.result ?? null,
               score: typeof r.score === "number" ? r.score : null,
+              devScore: typeof r.dev_score === "number" && Number.isFinite(r.dev_score) ? r.dev_score : null,
+              valScore: typeof r.val_score === "number" && Number.isFinite(r.val_score) ? r.val_score : null,
               idea: typeof r.idea === "string" ? redactSecrets(r.idea) : null,
               why: typeof r.why === "string" ? redactSecrets(r.why) : null,
               time: r.time ?? null,
@@ -1182,8 +1209,15 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         direction: card.direction,
         baseline: summary.baseline,
         best: summary.best,
+        devBest: summary.devBest,
+        valBest: summary.valBest,
         target: summary.target,
         targetText: targetTextMatches ? rawTargetText : null,
+        holdoutTarget: summary.holdoutTarget,
+        holdoutTargetMet: summary.holdoutTargetMet,
+        devTargetReached: summary.devTargetReached,
+        selectOn: summary.selectOn,
+        val: card.val ? redactSecrets(card.val) : null,
         steps: summary.steps,
         kept: summary.kept,
         undone: Math.max(0, summary.steps - summary.kept),
@@ -1214,6 +1248,8 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         health: {
           overfitWarning: summary.holdoutWarning,
           lowTransferWarning: summary.lowTransferWarning,
+          holdoutPlateauWarning: summary.holdoutPlateauWarning,
+          gapWideningWarning: summary.gapWideningWarning,
           holdoutCheckpointWarning: summary.holdoutCheckpointWarning,
           thrashWarning: summary.thrashWarning,
           stallWarning: summary.stallWarning,

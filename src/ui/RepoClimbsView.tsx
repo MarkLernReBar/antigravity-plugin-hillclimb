@@ -5,6 +5,8 @@ export interface ScannedClimbRow {
   step?: number | null;
   result: string | null;
   score: number | null;
+  devScore?: number | null;
+  valScore?: number | null;
   idea: string | null;
   why: string | null;
   time: string | null;
@@ -30,6 +32,8 @@ export interface ScannedClimbRunning {
 export interface ScannedClimbHealth {
   overfitWarning: string | null;
   lowTransferWarning?: string | null;
+  holdoutPlateauWarning?: string | null;
+  gapWideningWarning?: string | null;
   holdoutCheckpointWarning: string | null;
   thrashWarning: string | null;
   stallWarning: string | null;
@@ -68,8 +72,15 @@ export interface ScannedClimb {
   direction: "min" | "max" | null;
   baseline: number | null;
   best: number | null;
+  devBest?: number | null;
+  valBest?: number | null;
   target: number | null;
   targetText: string | null;
+  holdoutTarget?: number | null;
+  holdoutTargetMet?: boolean | null;
+  devTargetReached?: boolean;
+  selectOn?: "dev" | "val" | "min";
+  val?: string | null;
   steps: number;
   kept: number;
   undone: number;
@@ -160,6 +171,14 @@ function statusOf(verdict: string, climb?: ScannedClimb): StatusDisplay {
   if (climb?.health?.overfitWarning && verdict !== "stuck") {
     return { label: "Overfit risk", tone: "bad" };
   }
+  if (
+    verdict !== "bar-reached" &&
+    climb?.devTargetReached &&
+    typeof climb.holdoutTarget === "number" &&
+    climb.holdoutTargetMet === false
+  ) {
+    return { label: "Dev hit · Holdout < target", tone: "warn" };
+  }
   if (verdict === "bar-reached" && climb?.health?.lowTransferWarning) {
     return { label: "Dev target · Low transfer", tone: "warn" };
   }
@@ -240,6 +259,7 @@ function plainSummary(climb: ScannedClimb): string {
 
 function phaseLabel(running: ScannedClimbRunning): string {
   if (running.kind === "holdout" || running.phase === "holdout") return "Running blind holdout check";
+  if (running.phase === "val") return running.step ? `Step ${running.step} · scoring blind validation split` : "Scoring blind validation split";
   if (running.kind === "relock") return running.phase === "guards" ? "Relocking · running guards" : "Relocking · re-measuring check";
   if (running.phase === "guards") return `Step ${running.step ?? "?"} · running pre-check guards`;
   if (running.phase === "probe") return `Step ${running.step ?? "?"} · running fast slice probe`;
@@ -344,6 +364,19 @@ function HealthStrip({ climb }: { climb: ScannedClimb }) {
   const items = [momentum, generalization, integrity, hygiene];
 
   const alerts: Array<{ tone: "bad" | "warn"; tag: string; text: string }> = [];
+  if (
+    climb.verdict !== "bar-reached" &&
+    climb.devTargetReached &&
+    typeof climb.holdoutTarget === "number" &&
+    climb.holdoutTargetMet === false
+  ) {
+    const latestH = holdouts.length > 0 ? fmtNum(holdouts[holdouts.length - 1]!.score) : "not yet run";
+    alerts.push({
+      tone: "warn",
+      tag: "Holdout bar",
+      text: `Selection bar met (${fmtNum(climb.best)}), but blind holdout (${latestH}) is still below holdout target ${fmtNum(climb.holdoutTarget)} — keep generalizing before claiming victory.`,
+    });
+  }
   if (h?.overfitWarning) alerts.push({ tone: "bad", tag: "Overfit", text: h.overfitWarning });
   else if (h?.lowTransferWarning) alerts.push({ tone: "warn", tag: "Transfer", text: h.lowTransferWarning });
   else if (
@@ -361,6 +394,8 @@ function HealthStrip({ climb }: { climb: ScannedClimb }) {
       } — review relock and holdout steps before treating the visible score as real gain.`,
     });
   }
+  if (h?.holdoutPlateauWarning) alerts.push({ tone: "warn", tag: "Holdout plateau", text: h.holdoutPlateauWarning });
+  if (h?.gapWideningWarning) alerts.push({ tone: "warn", tag: "Gap widening", text: h.gapWideningWarning });
   if (h?.thrashWarning) alerts.push({ tone: "bad", tag: "Thrash", text: h.thrashWarning });
   else if (h?.stallWarning) alerts.push({ tone: "warn", tag: "Stall", text: h.stallWarning });
   if (h?.holdoutCheckpointWarning) alerts.push({ tone: "warn", tag: "Holdout", text: h.holdoutCheckpointWarning });
@@ -1000,6 +1035,8 @@ function buildClimbContextMarkdown(climb: ScannedClimb): string {
   const warnings = [
     h?.overfitWarning,
     h?.lowTransferWarning,
+    h?.holdoutPlateauWarning,
+    h?.gapWideningWarning,
     h?.thrashWarning,
     h?.stallWarning,
     h?.holdoutCheckpointWarning,
@@ -1369,10 +1406,21 @@ export function RepoClimbsView({
                         <strong className="cl-stat-val">{fmtNum(chosen.baseline)}</strong>
                       </div>
                       <div className="cl-stat">
-                        <span className="cl-stat-label">Best so far</span>
+                        <span className="cl-stat-label">
+                          {chosen.selectOn && chosen.selectOn !== "dev" ? `Best (${chosen.selectOn})` : "Best so far"}
+                        </span>
                         <strong className="cl-stat-val cl-stat-ok">{fmtNum(chosen.best)}</strong>
                         {chosen.baseline !== null && chosen.best !== null && chosen.best !== chosen.baseline ? (
-                          <span className="cl-stat-sub">{fmtSigned(chosen.best - chosen.baseline)}</span>
+                          <span className="cl-stat-sub">
+                            {fmtSigned(chosen.best - chosen.baseline)}
+                            {typeof chosen.devBest === "number" && typeof chosen.valBest === "number"
+                              ? ` · dev ${fmtNum(chosen.devBest)} / val ${fmtNum(chosen.valBest)}`
+                              : ""}
+                          </span>
+                        ) : typeof chosen.devBest === "number" && typeof chosen.valBest === "number" ? (
+                          <span className="cl-stat-sub">
+                            dev {fmtNum(chosen.devBest)} / val {fmtNum(chosen.valBest)}
+                          </span>
                         ) : null}
                       </div>
                       <div className="cl-stat">
@@ -1397,12 +1445,15 @@ export function RepoClimbsView({
                         const first = holdouts[0]!.score!;
                         return (
                           <div className="cl-stat">
-                            <span className="cl-stat-label">Holdout</span>
+                            <span className="cl-stat-label">
+                              Holdout{typeof chosen.holdoutTarget === "number" ? ` (bar ${fmtNum(chosen.holdoutTarget)})` : ""}
+                            </span>
                             <strong
                               className={`cl-stat-val${
                                 chosen.health?.overfitWarning
                                   ? " cl-stat-bad"
-                                  : chosen.health?.lowTransferWarning ||
+                                  : chosen.holdoutTargetMet === false ||
+                                      chosen.health?.lowTransferWarning ||
                                       (typeof chosen.transferRatio === "number" && chosen.transferRatio < 0.5)
                                     ? " cl-stat-warn"
                                     : typeof chosen.holdoutGain === "number" && chosen.holdoutGain > 1e-9
@@ -1475,6 +1526,15 @@ export function RepoClimbsView({
                       <dl className="cl-kv">
                         <dt>Scoring check</dt>
                         <dd><code>{chosen.check.join(" ; ") || "—"}</code></dd>
+                        {chosen.val ? (
+                          <>
+                            <dt>Validation split</dt>
+                            <dd>
+                              <code>{chosen.val}</code>
+                              <span className="cl-muted"> (select_on: {chosen.selectOn ?? "dev"})</span>
+                            </dd>
+                          </>
+                        ) : null}
                         {chosen.probe ? (
                           <>
                             <dt>Fast probe</dt>
@@ -1488,6 +1548,9 @@ export function RepoClimbsView({
                         <dt>Holdout check</dt>
                         <dd>
                           <code>{chosen.holdout ?? "none"}</code>
+                          {typeof chosen.holdoutTarget === "number" ? (
+                            <span className="cl-muted"> (bar {fmtNum(chosen.holdoutTarget)})</span>
+                          ) : null}
                           {chosen.holdoutEvery ? (
                             <span className="cl-muted"> (auto every {chosen.holdoutEvery} kept steps)</span>
                           ) : null}

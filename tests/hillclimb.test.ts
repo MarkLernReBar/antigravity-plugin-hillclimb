@@ -3701,4 +3701,405 @@ print(json.dumps({
       rmSync(binDir, { recursive: true, force: true });
     }
   });
+
+  it("climb.py race parallel fan-out: isolated worktrees, APFS/reflink CoW clone + holdout exclusion, true concurrent scoring, serial 3-way promotion, and hidden from scanProjectClimbs", async () => {
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const { mkdirSync, lstatSync } = await import("node:fs");
+    const execFileAsync = promisify(execFile);
+
+    const repoDir = tempDir("hc-race-");
+    try {
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+
+      writeFileSync(join(repoDir, ".gitignore"), ".venv/\n.data/\n", "utf8");
+      writeFileSync(join(repoDir, "alpha.py"), "VALUE = 1\n", "utf8");
+      writeFileSync(join(repoDir, "beta.py"), "BONUS = 0\n", "utf8");
+      execFileSync("git", ["add", "-A"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir });
+
+      // Gitignored local toolchain + writable data dir containing a secret holdout file
+      mkdirSync(join(repoDir, ".venv", "bin"), { recursive: true });
+      writeFileSync(join(repoDir, ".venv", "bin", "marker"), "venv-ok", "utf8");
+      mkdirSync(join(repoDir, ".data"), { recursive: true });
+      writeFileSync(join(repoDir, ".data", "cache.txt"), "base-cache", "utf8");
+      writeFileSync(join(repoDir, ".data", "secret_holdout.json"), "{\"blind\":true}", "utf8");
+
+      installEngine(repoDir);
+      const climbPy = join(repoDir, ".hill-climb", "engine", "climb.py");
+
+      // Check script uses Path(__file__).resolve().parents[1] (just like Verse!) so symlink bugs would read main instead of worktree
+      writeFileSync(
+        join(repoDir, ".hill-climb", "score_race.py"),
+        `#!/usr/bin/env python3
+import pathlib, sys, time
+root = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
+import alpha, beta
+# Verify .data is writable & isolated per lane
+(root / ".data" / "lane_write.txt").write_text(str(alpha.VALUE + beta.BONUS))
+if "--slow" in sys.argv:
+    time.sleep(0.5)
+extra = 2 if (root / "extra.py").is_file() else 0
+print(f"alpha={alpha.VALUE} beta={beta.BONUS} extra={extra}")
+print(alpha.VALUE + beta.BONUS + extra)
+`,
+        "utf8",
+      );
+
+      execFileSync(
+        "python3",
+        [
+          climbPy, "init", "speed",
+          "--goal", "Raise combined alpha+beta score",
+          "--check", "python3 .hill-climb/score_race.py --slow",
+          "--direction", "max",
+          "--target", "10",
+          "--lock", ".hill-climb/score_race.py",
+          "--here",
+        ],
+        { cwd: repoDir, encoding: "utf8" },
+      );
+
+      // Save default race hydration via budget
+      const budgetOut = execFileSync(
+        "python3",
+        [climbPy, "budget", "speed", "--race-clone", ".data", "--race-exclude", "*holdout*"],
+        { cwd: repoDir, encoding: "utf8" },
+      );
+      assert.match(budgetOut, /race_clone=\.data/);
+      assert.match(budgetOut, /race_exclude=\*holdout\*/);
+
+      // Start 3 parallel lanes
+      const startOut = execFileSync(
+        "python3",
+        [climbPy, "race", "start", "lane-a", "lane-b", "lane-c", "--name", "speed"],
+        { cwd: repoDir, encoding: "utf8" },
+      );
+      assert.match(startOut, /Started 3 parallel race lane\(s\)/);
+
+      const wtA = join(repoDir, ".hill-climb", ".lanes", "speed", "lane-a");
+      const wtB = join(repoDir, ".hill-climb", ".lanes", "speed", "lane-b");
+      const wtC = join(repoDir, ".hill-climb", ".lanes", "speed", "lane-c");
+      assert.ok(existsSync(wtA) && existsSync(wtB) && existsSync(wtC));
+
+      // Verify .hill-climb/score_race.py is COPIED (not symlinked!), .venv is symlinked, .data cloned, holdout pruned
+      assert.equal(lstatSync(join(wtA, ".hill-climb", "score_race.py")).isSymbolicLink(), false);
+      assert.equal(lstatSync(join(wtA, ".venv")).isSymbolicLink(), true);
+      assert.equal(lstatSync(join(wtA, ".data")).isSymbolicLink(), false);
+      assert.ok(existsSync(join(wtA, ".data", "cache.txt")));
+      assert.equal(existsSync(join(wtA, ".data", "secret_holdout.json")), false, "holdout file must be pruned from lane clone");
+      assert.ok(existsSync(join(repoDir, ".data", "secret_holdout.json")), "main checkout holdout file must remain intact");
+
+      // Verify scanProjectClimbs hides internal .hill-climb/.lanes/* worktrees
+      clearScanCache(repoDir);
+      const scanned = scanProjectClimbs(repoDir, { force: true });
+      assert.equal(scanned.climbs.length, 1, "race lanes must not appear as duplicate climbs");
+
+      // Edit all 3 lanes independently (lane-a loses, lane-b wins with a NEW untracked file, lane-c is an orthogonal 2nd win!)
+      writeFileSync(join(wtA, "alpha.py"), "VALUE = 0\n", "utf8");
+      writeFileSync(join(wtB, "alpha.py"), "VALUE = 5\n", "utf8");
+      writeFileSync(join(wtB, "extra.py"), "EXTRA = 2\n", "utf8");
+      writeFileSync(join(wtC, "beta.py"), "BONUS = 3\n", "utf8");
+
+      // Run all 3 lane checks TRULY IN PARALLEL (must not block on global lock!)
+      const [resA, resB, resC] = await Promise.all([
+        execFileAsync("python3", [climbPy, "race", "check", "lane-a", "bad alpha drop", "--name", "speed"], { cwd: wtA, encoding: "utf8" }),
+        execFileAsync("python3", [climbPy, "race", "check", "lane-b", "raise alpha + add extra.py", "--name", "speed"], { cwd: wtB, encoding: "utf8" }),
+        execFileAsync("python3", [climbPy, "race", "check", "lane-c", "raise beta orthogonally", "--name", "speed"], { cwd: wtC, encoding: "utf8" }),
+      ]);
+      assert.match(resA.stdout, /lane lane-a NO GAIN/);
+      assert.match(resB.stdout, /lane lane-b WINNER\s+7/);
+      assert.match(resC.stdout, /lane lane-c WINNER\s+4/);
+
+      // Main repo must still be completely untouched at baseline=1
+      assert.equal(readFileSync(join(repoDir, "alpha.py"), "utf8"), "VALUE = 1\n");
+      assert.equal(existsSync(join(repoDir, "extra.py")), false);
+
+      // Leaderboard ranks lane-b (7) #1, lane-c (4) #2, lane-a (0) #3
+      const statusJson = JSON.parse(
+        execFileSync("python3", [climbPy, "race", "status", "speed", "--json"], { cwd: repoDir, encoding: "utf8" }),
+      ) as { best: number; lanes: Array<{ lane: string; score: number; effective_status: string; beats_current_best: boolean }> };
+      assert.equal(statusJson.best, 1);
+      assert.equal(statusJson.lanes[0]?.lane, "lane-b");
+      assert.equal(statusJson.lanes[0]?.score, 7);
+      assert.equal(statusJson.lanes[0]?.beats_current_best, true);
+
+      // Promote lane-b serially via canonical try -> commits score 7 (including new extra.py) and cleans lane-b worktree
+      const promB = execFileSync("python3", [climbPy, "race", "promote", "lane-b", "--name", "speed"], { cwd: repoDir, encoding: "utf8" });
+      assert.match(promB, /step 1 kept\s+7/);
+      assert.ok(existsSync(join(repoDir, "extra.py")), "newly added file from lane-b must be promoted");
+      assert.equal(existsSync(wtB), false, "promoted lane-b worktree should be cleaned up");
+
+      // Stack orthogonal lane-c on top via 3-way apply -> commits combined score 10 (BAR REACHED!)
+      const promC = execFileSync("python3", [climbPy, "race", "promote", "lane-c", "--name", "speed"], { cwd: repoDir, encoding: "utf8" });
+      assert.match(promC, /step 2 kept\s+10/);
+      assert.match(promC, /BAR REACHED/);
+
+      // Clean remaining lanes
+      const cleanOut = execFileSync("python3", [climbPy, "race", "clean", "--all", "--name", "speed"], { cwd: repoDir, encoding: "utf8" });
+      assert.match(cleanOut, /Cleaned 3 race lane/);
+      assert.equal(existsSync(wtA), false);
+      assert.equal(existsSync(wtC), false);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Move-37 generalization introspection: holdout plateau / Dev saturation, widening Dev-Holdout gap, legacy monolith LOC/regex accretion, and --fix --accept-drop", () => {
+    const repoDir = tempDir("hc-introspect-");
+    try {
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+
+      // Pre-existing heavy monolith file (5,100 LOC + 160 regexes BEFORE the climb starts!)
+      const regexLines = Array.from({ length: 160 }, (_, i) => `PAT_${i} = re.compile(r"legacy_${i}")`).join("\n");
+      const fillerLines = Array.from({ length: 5000 }, (_, i) => `X_${i} = ${i}`).join("\n");
+      writeFileSync(
+        join(repoDir, "engine.py"),
+        `import re\nDEV_SCORE = 0.75\nHO_SCORE = 0.66\n${regexLines}\n${fillerLines}\n`,
+        "utf8",
+      );
+      execFileSync("git", ["add", "-A"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "initial monolith"], { cwd: repoDir });
+
+      installEngine(repoDir);
+      const climbPy = join(repoDir, ".hill-climb", "engine", "climb.py");
+      writeFileSync(
+        join(repoDir, ".hill-climb", "check_split.py"),
+        `#!/usr/bin/env python3
+import pathlib, sys
+root = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
+import engine
+print(engine.HO_SCORE if "--holdout" in sys.argv else engine.DEV_SCORE)
+`,
+        "utf8",
+      );
+
+      execFileSync(
+        "python3",
+        [
+          climbPy, "init", "gen",
+          "--goal", "Generalize across unseen domains",
+          "--check", "python3 .hill-climb/check_split.py",
+          "--holdout", "python3 .hill-climb/check_split.py --holdout",
+          "--direction", "max",
+          "--target", "0.85",
+          "--min-gain", "0.005",
+          "--lock", ".hill-climb/check_split.py",
+          "--here",
+        ],
+        { cwd: repoDir, encoding: "utf8" },
+      );
+
+      const updateScores = (dev: number, ho: number) => {
+        const cur = readFileSync(join(repoDir, "engine.py"), "utf8");
+        writeFileSync(
+          join(repoDir, "engine.py"),
+          cur.replace(/DEV_SCORE = [0-9.]+/, `DEV_SCORE = ${dev}`).replace(/HO_SCORE = [0-9.]+/, `HO_SCORE = ${ho}`),
+          "utf8",
+        );
+      };
+
+      // Step 1: Early genuine win (Dev 0.75->0.77 [+0.02], Holdout 0.66->0.678 [+0.018] = 90% transfer!)
+      updateScores(0.77, 0.678);
+      execFileSync("python3", [climbPy, "try", "step 1 genuine cross-domain fix"], { cwd: repoDir, encoding: "utf8" });
+      execFileSync("python3", [climbPy, "holdout", "--why", "cp1 early win"], { cwd: repoDir, encoding: "utf8" });
+
+      // Step 2: Dev climbs +0.04 more (0.77->0.81), Holdout stalls (+0.001 -> 0.679 = 2.5% incremental transfer, gap widens 0.09 -> 0.131!)
+      updateScores(0.81, 0.679);
+      execFileSync("python3", [climbPy, "try", "step 2 dev-only tweak"], { cwd: repoDir, encoding: "utf8" });
+      execFileSync("python3", [climbPy, "holdout", "--why", "cp2 post-plateau"], { cwd: repoDir, encoding: "utf8" });
+
+      // Audit JSON must flag Holdout Plateau, Gap Widening, Legacy Heuristic Accretion, and emit Move-37 diagnostics
+      const auditJson = JSON.parse(
+        execFileSync("python3", [climbPy, "audit", "gen", "--json"], { cwd: repoDir, encoding: "utf8" }),
+      ) as {
+        holdout_plateau_warning: string | null;
+        gap_widening_warning: string | null;
+        legacy_accretion_warning: string | null;
+        codebase_density: { touched_prod_total_lines: number; touched_prod_total_regexes: number };
+        introspection_actions: string[];
+        holdout_trajectory: Array<{ index: number; gap: number }>;
+      };
+      assert.match(auditJson.holdout_plateau_warning ?? "", /HOLDOUT PLATEAU \/ DEV SATURATION WARNING/);
+      assert.match(auditJson.gap_widening_warning ?? "", /DEV-HOLDOUT GAP WIDENING WARNING/);
+      assert.match(auditJson.legacy_accretion_warning ?? "", /LEGACY HEURISTIC ACCRETION WARNING/);
+      assert.ok(auditJson.codebase_density.touched_prod_total_lines >= 5000);
+      assert.ok(auditJson.codebase_density.touched_prod_total_regexes >= 160);
+      assert.equal(auditJson.introspection_actions.length, 3);
+      assert.match(auditJson.introspection_actions[0] ?? "", /Ablate legacy Dev privilege in engine\.py/);
+      assert.equal(auditJson.holdout_trajectory.length, 3);
+
+      // Strict audit blocks on holdout plateau unless human signs off with --allow-low-transfer
+      let strictBlocked = false;
+      try {
+        execFileSync("python3", [climbPy, "audit", "gen", "--strict"], { cwd: repoDir, encoding: "utf8" });
+      } catch {
+        strictBlocked = true;
+      }
+      assert.equal(strictBlocked, true, "audit --strict must block on HOLDOUT PLATEAU / DEV SATURATION");
+
+      // TS parity: getClimbStatus & scanProjectClimbs surface both new warnings
+      const tsStatus = getClimbStatus(repoDir, "gen");
+      assert.match(tsStatus.text, /HOLDOUT PLATEAU \/ DEV SATURATION WARNING/);
+      assert.match(tsStatus.text, /DEV-HOLDOUT GAP WIDENING WARNING/);
+      clearScanCache(repoDir);
+      const scanned = scanProjectClimbs(repoDir, { force: true });
+      assert.match(scanned.climbs[0]?.health?.holdoutPlateauWarning ?? "", /HOLDOUT PLATEAU/);
+      assert.match(scanned.climbs[0]?.health?.gapWideningWarning ?? "", /DEV-HOLDOUT GAP WIDENING/);
+
+      // Human-approved anti-exploit --fix --accept-drop commits honestly with accepted_drop logged
+      updateScores(0.805, 0.679);
+      const dropOut = execFileSync(
+        "python3",
+        [climbPy, "try", "--fix", "--accept-drop", "human-approved anti-exploit removal"],
+        { cwd: repoDir, encoding: "utf8" },
+      );
+      assert.match(dropOut, /step 3 kept\s+0\.805.*human-approved anti-exploit drop/);
+      const logLines = readFileSync(join(repoDir, ".hill-climb", "gen", "log.jsonl"), "utf8").trim().split("\n");
+      const lastEntry = JSON.parse(logLines[logLines.length - 1]!) as { accepted_drop?: boolean; score?: number };
+      assert.equal(lastEntry.accepted_drop, true);
+      assert.equal(lastEntry.score, 0.805);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("3-split anti-overfit (--val + --select-on val|min) and --holdout-target gate across try, race, audit, and TS state", () => {
+    const repoDir = tempDir("hc-3split-");
+    try {
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+
+      writeFileSync(
+        join(repoDir, "model.py"),
+        "DEV_SCORE = 0.80\nVAL_SCORE = 0.68\nHO_SCORE = 0.68\n",
+        "utf8",
+      );
+      execFileSync("git", ["add", "-A"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "init 3-split model"], { cwd: repoDir });
+
+      installEngine(repoDir);
+      const climbPy = join(repoDir, ".hill-climb", "engine", "climb.py");
+      writeFileSync(
+        join(repoDir, ".hill-climb", "score3.py"),
+        `#!/usr/bin/env python3
+import pathlib, sys
+root = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
+import model
+if "--holdout" in sys.argv:
+    print(model.HO_SCORE)
+elif "--val" in sys.argv:
+    print(model.VAL_SCORE)
+else:
+    print(f"dev_case_1={model.DEV_SCORE}")
+    print(model.DEV_SCORE)
+`,
+        "utf8",
+      );
+
+      // 1. Init 3-split climb selecting on --select-on min with --holdout-target 0.78 and --holdout-once
+      const initOut = execFileSync(
+        "python3",
+        [
+          climbPy, "init", "gen3",
+          "--goal", "Close dev-holdout gap using 3-split min(dev, val) selection",
+          "--check", "python3 -B .hill-climb/score3.py",
+          "--val", "python3 -B .hill-climb/score3.py --val",
+          "--select-on", "min",
+          "--holdout", "python3 -B .hill-climb/score3.py --holdout",
+          "--holdout-once",
+          "--holdout-target", "0.78",
+          "--direction", "max",
+          "--target", "0.76",
+          "--lock", ".hill-climb/score3.py",
+          "--here",
+        ],
+        { cwd: repoDir, encoding: "utf8" },
+      );
+      assert.match(initOut, /Baseline 0\.68 \(max\) \[select=min \| dev=0\.8, val=0\.68\]/);
+
+      const setScores = (targetDir: string, dev: number, val: number, ho: number) => {
+        writeFileSync(
+          join(targetDir, "model.py"),
+          `DEV_SCORE = ${dev}\nVAL_SCORE = ${val}\nHO_SCORE = ${ho}\n`,
+          "utf8",
+        );
+      };
+
+      // 2. Dev-only hack (+0.08 Dev, +0.00 Val) MUST be auto-discarded under --select-on min!
+      setScores(repoDir, 0.88, 0.68, 0.68);
+      const hackOut = execFileSync("python3", [climbPy, "try", "dev-only overfit hack"], { cwd: repoDir, encoding: "utf8" });
+      assert.match(hackOut, /step 1 undone\s+0\.68 \(best 0\.68\) \[select=min \| dev=0\.88, val=0\.68\]/);
+      // Verify blind val output never leaked into last.txt (last.txt holds only dev check output)
+      const lastTxt = readFileSync(join(repoDir, ".hill-climb", "gen3", "last.txt"), "utf8");
+      assert.match(lastTxt, /dev_case_1=0\.88/);
+      assert.doesNotMatch(lastTxt, /--val/);
+
+      // 3. Unseen-domain win (Dev dips slightly 0.80 -> 0.79, Val jumps 0.68 -> 0.77 -> min=0.77 >= 0.76 target!)
+      //    MUST be KEPT, AND must NOT claim BAR REACHED yet because --holdout-target 0.78 is not yet met!
+      setScores(repoDir, 0.79, 0.77, 0.79);
+      const genWinOut = execFileSync("python3", [climbPy, "try", "generalized compiler win"], { cwd: repoDir, encoding: "utf8" });
+      assert.match(genWinOut, /step 2 kept\s+0\.77 \(was 0\.68, start 0\.68\) \[select=min \| dev=0\.79, val=0\.77\]/);
+      assert.match(genWinOut, /SELECTION BAR REACHED \(0\.77 meets 0\.76\), BUT HOLDOUT TARGET NOT MET \(not yet run vs 0\.78\)/);
+      assert.doesNotMatch(genWinOut, /^BAR REACHED/m);
+
+      // 4. TS state + scanProjectClimbs + strict audit MUST NOT mark verdict as bar-reached while holdout target is unmet!
+      const tsBeforeHo = getClimbStatus(repoDir, "gen3");
+      assert.equal(tsBeforeHo.summary.verdict, "climbing");
+      assert.equal(tsBeforeHo.summary.devTargetReached, true);
+      assert.equal(tsBeforeHo.summary.holdoutTarget, 0.78);
+      assert.equal(tsBeforeHo.summary.holdoutTargetMet, false);
+      assert.equal(tsBeforeHo.summary.selectOn, "min");
+      assert.match(tsBeforeHo.text, /Splits: select_on=min \| dev 0\.8 -> 0\.79, val 0\.68 -> 0\.77/);
+      assert.match(tsBeforeHo.text, /BUT HOLDOUT TARGET NOT MET/);
+      clearScanCache(repoDir);
+      const scannedBefore = scanProjectClimbs(repoDir, { force: true });
+      assert.equal(scannedBefore.climbs[0]?.verdict, "climbing");
+      assert.equal(scannedBefore.climbs[0]?.holdoutTarget, 0.78);
+      assert.equal(scannedBefore.climbs[0]?.holdoutTargetMet, false);
+      let strictFailed = false;
+      try {
+        execFileSync("python3", [climbPy, "audit", "gen3", "--strict"], { cwd: repoDir, encoding: "utf8" });
+      } catch {
+        strictFailed = true;
+      }
+      assert.equal(strictFailed, true, "audit --strict must block when --holdout-target is unmet");
+
+      // 5. Race lane under 3-split: dev-only lane loses, val-lifting lane wins on min(dev, val)!
+      execFileSync("python3", [climbPy, "race", "start", "lane-hack", "lane-gen", "--name", "gen3"], { cwd: repoDir, encoding: "utf8" });
+      const wtHack = join(repoDir, ".hill-climb", ".lanes", "gen3", "lane-hack");
+      const wtGen = join(repoDir, ".hill-climb", ".lanes", "gen3", "lane-gen");
+      setScores(wtHack, 0.95, 0.77, 0.77);
+      setScores(wtGen, 0.785, 0.785, 0.79);
+      const rHack = execFileSync("python3", [climbPy, "race", "check", "lane-hack", "dev-only hack in race", "--name", "gen3"], { cwd: wtHack, encoding: "utf8" });
+      const rGen = execFileSync("python3", [climbPy, "race", "check", "lane-gen", "cross-domain win in race", "--name", "gen3"], { cwd: wtGen, encoding: "utf8" });
+      assert.match(rHack, /lane lane-hack HELD\s+0\.77.*\[select=min \| dev=0\.95, val=0\.77\]/);
+      assert.match(rGen, /lane lane-gen WINNER\s+0\.785.*\[select=min \| dev=0\.785, val=0\.785\]/);
+      execFileSync("python3", [climbPy, "race", "clean", "--all", "--name", "gen3"], { cwd: repoDir, encoding: "utf8" });
+
+      // 6. Run one-shot blind holdout (0.79 >= 0.78): NOW BAR REACHED fires in both Python and TS!
+      const hoOut = execFileSync("python3", [climbPy, "holdout", "gen3", "--why", "final"], { cwd: repoDir, encoding: "utf8" });
+      assert.match(hoOut, /BAR REACHED: holdout 0\.79 meets holdout bar 0\.78/);
+      const tsAfterHo = getClimbStatus(repoDir, "gen3");
+      assert.equal(tsAfterHo.summary.verdict, "bar-reached");
+      assert.equal(tsAfterHo.summary.holdoutTargetMet, true);
+
+      // 7. Mid-climb budget --holdout-target update raises bar -> immediately drops verdict back to climbing!
+      const raiseHtOut = execFileSync("python3", [climbPy, "budget", "gen3", "--holdout-target", "0.85"], { cwd: repoDir, encoding: "utf8" });
+      assert.match(raiseHtOut, /holdout_target=0\.85/);
+      const tsAfterRaise = getClimbStatus(repoDir, "gen3");
+      assert.equal(tsAfterRaise.summary.verdict, "climbing");
+      assert.equal(tsAfterRaise.summary.holdoutTargetMet, false);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });
