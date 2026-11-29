@@ -3885,8 +3885,8 @@ print(engine.HO_SCORE if "--holdout" in sys.argv else engine.DEV_SCORE)
         [
           climbPy, "init", "gen",
           "--goal", "Generalize across unseen domains",
-          "--check", "python3 .hill-climb/check_split.py",
-          "--holdout", "python3 .hill-climb/check_split.py --holdout",
+          "--check", "python3 -B .hill-climb/check_split.py",
+          "--holdout", "python3 -B .hill-climb/check_split.py --holdout",
           "--direction", "max",
           "--target", "0.85",
           "--min-gain", "0.005",
@@ -4098,6 +4098,140 @@ else:
       const tsAfterRaise = getClimbStatus(repoDir, "gen3");
       assert.equal(tsAfterRaise.summary.verdict, "climbing");
       assert.equal(tsAfterRaise.summary.holdoutTargetMet, false);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("v0.12.1 Live Climb Activity & Parallel Race Track: running.log streaming, blind-split privacy guard, raceLanes scanner, and UI bundle", () => {
+    const repoDir = tempDir("hc-live-race-");
+    try {
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+
+      writeFileSync(
+        join(repoDir, "pipeline.py"),
+        "DEV_SCORE = 0.72\nVAL_SCORE = 0.66\nHO_SCORE = 0.66\n",
+        "utf8",
+      );
+      execFileSync("git", ["add", "-A"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "initial pipeline"], { cwd: repoDir });
+
+      installEngine(repoDir);
+      const climbPy = join(repoDir, ".hill-climb", "engine", "climb.py");
+      writeFileSync(
+        join(repoDir, ".hill-climb", "eval_live.py"),
+        `#!/usr/bin/env python3
+import pathlib, sys
+root = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
+import pipeline
+if "--holdout" in sys.argv:
+    print("SECRET_HOLDOUT_CASE_OMEGA=0.99")
+    print(pipeline.HO_SCORE)
+elif "--val" in sys.argv:
+    print("SECRET_VAL_CASE_ALPHA=0.99")
+    print(pipeline.VAL_SCORE)
+else:
+    print(f"dev_live_marker={pipeline.DEV_SCORE}")
+    print(pipeline.DEV_SCORE)
+`,
+        "utf8",
+      );
+
+      execFileSync(
+        "python3",
+        [
+          climbPy, "init", "live3",
+          "--goal", "Live streaming and parallel race track verification",
+          "--check", "python3 -B .hill-climb/eval_live.py",
+          "--val", "python3 -B .hill-climb/eval_live.py --val",
+          "--select-on", "min",
+          "--holdout", "python3 -B .hill-climb/eval_live.py --holdout",
+          "--holdout-once",
+          "--holdout-target", "0.78",
+          "--direction", "max",
+          "--target", "0.76",
+          "--lock", ".hill-climb/eval_live.py",
+          "--here",
+        ],
+        { cwd: repoDir, encoding: "utf8" },
+      );
+
+      const writeScores = (dir: string, dev: number, val: number, ho: number) => {
+        writeFileSync(
+          join(dir, "pipeline.py"),
+          `DEV_SCORE = ${dev}\nVAL_SCORE = ${val}\nHO_SCORE = ${ho}\n`,
+          "utf8",
+        );
+      };
+
+      // 1. Main climb try streams Dev output to running.log, NEVER leaks blind val stdout
+      writeScores(repoDir, 0.78, 0.72, 0.74);
+      execFileSync("python3", [climbPy, "try", "stream live dev output"], { cwd: repoDir, encoding: "utf8" });
+      const mainLogPath = join(repoDir, ".hill-climb", "live3", "running.log");
+      assert.ok(existsSync(mainLogPath), "climb.py try must write running.log");
+      const mainLog = readFileSync(mainLogPath, "utf8");
+      assert.match(mainLog, /dev_live_marker=0\.78/, "running.log must capture live Dev output");
+      assert.match(mainLog, /blind val split/i, "running.log must record blind val phase marker");
+      assert.doesNotMatch(mainLog, /SECRET_VAL_CASE_ALPHA/, "running.log must NEVER leak blind val stdout");
+
+      // 2. Blind holdout records phase marker ONLY and NEVER leaks holdout stdout
+      execFileSync("python3", [climbPy, "holdout", "live3", "--why", "privacy check"], { cwd: repoDir, encoding: "utf8" });
+      const hoLog = readFileSync(mainLogPath, "utf8");
+      assert.match(hoLog, /blind holdout/i, "holdout must log phase marker");
+      assert.doesNotMatch(hoLog, /SECRET_HOLDOUT_CASE_OMEGA/, "running.log must NEVER leak blind holdout stdout");
+
+      // 3. Parallel race lanes stream per-lane running.log with blind val guard + sorted winner-first in scanProjectClimbs
+      execFileSync("python3", [climbPy, "race", "start", "lane-hack", "lane-win", "--name", "live3"], { cwd: repoDir, encoding: "utf8" });
+      const wtHack = join(repoDir, ".hill-climb", ".lanes", "live3", "lane-hack");
+      const wtWin = join(repoDir, ".hill-climb", ".lanes", "live3", "lane-win");
+      writeScores(wtHack, 0.91, 0.72, 0.72);
+      writeScores(wtWin, 0.80, 0.77, 0.79);
+      execFileSync("python3", [climbPy, "race", "check", "lane-hack", "dev-only overfit attempt", "--name", "live3"], { cwd: wtHack, encoding: "utf8" });
+      execFileSync("python3", [climbPy, "race", "check", "lane-win", "generalized compiler win", "--name", "live3"], { cwd: wtWin, encoding: "utf8" });
+
+      clearScanCache(repoDir);
+      const scanned = scanProjectClimbs(repoDir, { force: true });
+      const climb = scanned.climbs[0];
+      assert.ok(climb, "scanProjectClimbs must return live3 climb");
+      assert.equal(climb.devBaseline, 0.72);
+      assert.equal(climb.valBaseline, 0.66);
+      assert.ok((climb.runningLogTail?.length ?? 0) > 0, "scanProjectClimbs must expose runningLogTail");
+      assert.ok(
+        !(climb.runningLogTail ?? []).some((ln) => ln.includes("SECRET_HOLDOUT_CASE_OMEGA") || ln.includes("SECRET_VAL_CASE_ALPHA")),
+        "runningLogTail must never contain blind split output",
+      );
+
+      const lanes = climb.raceLanes ?? [];
+      assert.equal(lanes.length, 2, "scanProjectClimbs must surface both race lanes");
+      assert.equal(lanes[0]?.lane, "lane-win", "winning lane must sort first");
+      assert.equal(lanes[0]?.status, "winner");
+      assert.equal(lanes[0]?.beatsBest, true);
+      assert.equal(lanes[0]?.devScore, 0.8);
+      assert.equal(lanes[0]?.valScore, 0.77);
+      assert.ok(
+        lanes[0]?.runningLogTail.some((ln) => ln.includes("dev_live_marker=0.8")),
+        "lane runningLogTail must stream Dev lines",
+      );
+      assert.ok(
+        !lanes[0]?.runningLogTail.some((ln) => ln.includes("SECRET_VAL_CASE_ALPHA")),
+        "lane runningLogTail must NEVER leak blind val lines",
+      );
+      assert.equal(lanes[1]?.lane, "lane-hack");
+      assert.equal(lanes[1]?.beatsBest, false);
+      assert.equal(lanes[1]?.devScore, 0.91);
+      assert.equal(lanes[1]?.valScore, 0.72);
+
+      execFileSync("python3", [climbPy, "race", "clean", "--all", "--name", "live3"], { cwd: repoDir, encoding: "utf8" });
+
+      // 4. Built UI bundle ships the accepted Live Climb Activity & Parallel Race Track UI
+      const appHtml = readFileSync(join(PLUGIN_ROOT, "dist", "app.html"), "utf8");
+      assert.ok(appHtml.includes("Parallel Race Track"), "dist/app.html must include Parallel Race Track UI");
+      assert.ok(appHtml.includes("Live Activity Tail"), "dist/app.html must include Live Activity Tail UI");
+      assert.ok(appHtml.includes("Blind-split guard"), "dist/app.html must include Blind-split guard badge");
+      assert.ok(appHtml.includes("updates every 2s"), "dist/app.html must include 2s adaptive live indicator");
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
     }

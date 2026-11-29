@@ -57,6 +57,49 @@ MORE = "Stop and report. If the user gives more, run: climb.py budget --hours N,
 
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_PGS = set()
+_RUN_LOG_LOCK = threading.Lock()
+_RUN_LOG_MAX_BYTES = 128_000
+
+
+def _reset_run_log(log_path, header=None):
+    if log_path is None:
+        return
+    try:
+        log_path = Path(log_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%H:%M:%S")
+        initial = f"[{stamp}] {header}\n" if header else ""
+        with _RUN_LOG_LOCK:
+            log_path.write_text(initial, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _append_run_log(log_path, text, prefix=""):
+    if log_path is None or not text:
+        return
+    try:
+        clean = ANSI.sub("", str(text)).replace("\r\n", "\n")
+        lines = []
+        stamp = time.strftime("%H:%M:%S")
+        for raw in clean.split("\n"):
+            part = raw.rstrip("\r").split("\r")[-1].strip()
+            if not part:
+                continue
+            lines.append(f"[{stamp}] {prefix}{part[:240]}\n")
+        if not lines:
+            return
+        p = Path(log_path)
+        with _RUN_LOG_LOCK:
+            if p.exists() and p.stat().st_size > _RUN_LOG_MAX_BYTES:
+                tail_text = "\n".join(p.read_text(errors="replace").splitlines()[-80:]) + "\n"
+                p.write_text(tail_text + "".join(lines), encoding="utf-8")
+            else:
+                with p.open("a", encoding="utf-8") as handle:
+                    handle.writelines(lines)
+                    handle.flush()
+    except OSError:
+        pass
 
 
 class Fail(Exception):
@@ -260,7 +303,7 @@ def _decode_pipe(data):
     return text.replace("\r\n", "\n")
 
 
-def _run(command, timeout, env=None, cwd=None):
+def _run(command, timeout, env=None, cwd=None, log_path=None, log_prefix=""):
     run_env = None
     if env is not None:
         run_env = os.environ.copy()
@@ -276,21 +319,60 @@ def _run(command, timeout, env=None, cwd=None):
     with _ACTIVE_LOCK:
         _ACTIVE_PGS.add(process.pid)
     try:
+        if log_path is None:
+            try:
+                raw_out, raw_err = process.communicate(timeout=timeout)
+                stdout, stderr = _decode_pipe(raw_out), _decode_pipe(raw_err)
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr), stdout, stderr
+            except subprocess.TimeoutExpired:
+                _kill_pg(process.pid)
+                try:
+                    raw_out, raw_err = process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    raw_out, raw_err = b"", b""
+                return None, _decode_pipe(raw_out), _decode_pipe(raw_err)
+
+        out_chunks, err_chunks = [], []
+
+        def _drain(pipe, chunks):
+            if pipe is None:
+                return
+            try:
+                for raw_line in iter(pipe.readline, b""):
+                    decoded = _decode_pipe(raw_line)
+                    chunks.append(decoded)
+                    _append_run_log(log_path, decoded, prefix=log_prefix)
+            except OSError:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(process.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(process.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
         try:
-            raw_out, raw_err = process.communicate(timeout=timeout)
-            stdout, stderr = _decode_pipe(raw_out), _decode_pipe(raw_err)
+            process.wait(timeout=timeout)
+            t_out.join(timeout=5)
+            t_err.join(timeout=5)
+            stdout, stderr = "".join(out_chunks), "".join(err_chunks)
             return subprocess.CompletedProcess(command, process.returncode, stdout, stderr), stdout, stderr
         except subprocess.TimeoutExpired:
             _kill_pg(process.pid)
             try:
-                raw_out, raw_err = process.communicate(timeout=5)
+                process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                raw_out, raw_err = b"", b""
-            return None, _decode_pipe(raw_out), _decode_pipe(raw_err)
+                pass
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            return None, "".join(out_chunks), "".join(err_chunks)
     except BaseException:
         _kill_pg(process.pid)
         try:
-            process.communicate(timeout=2)
+            process.wait(timeout=2)
         except (subprocess.TimeoutExpired, OSError):
             pass
         raise
@@ -303,10 +385,10 @@ def run(command, timeout, env=None, cwd=None):
     return _run(command, timeout, env=env, cwd=cwd)[0]
 
 
-def _together(commands, timeout, env=None, cwd=None):
+def _together(commands, timeout, env=None, cwd=None, log_path=None, log_prefix=""):
     with ThreadPoolExecutor() as pool:
         try:
-            return list(pool.map(lambda command: _run(command, timeout, env=env, cwd=cwd), commands))
+            return list(pool.map(lambda command: _run(command, timeout, env=env, cwd=cwd, log_path=log_path, log_prefix=log_prefix), commands))
         except BaseException:
             kill_active_pgs()
             raise
@@ -372,7 +454,7 @@ def read_score(result, pattern, mode=LEGACY_SCORE_MODE):
     return score
 
 
-def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE_MODE, env=None, cwd=None):
+def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE_MODE, env=None, cwd=None, log_path=None, log_prefix=""):
     patterns = patterns or [None]
     if len(patterns) not in (1, len(checks)):
         raise Fail(f"Give one --score for all checks, or one per check: {len(patterns)} for {len(checks)} checks.")
@@ -380,7 +462,7 @@ def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE
     scores, seconds = [], []
     for attempt in range(runs + (runs > 1)):
         start = time.monotonic()
-        outcomes = _together(checks, timeout, env=env, cwd=cwd)
+        outcomes = _together(checks, timeout, env=env, cwd=cwd, log_path=log_path, log_prefix=log_prefix)
         seconds.append(time.monotonic() - start)
         results = [result for result, _, _ in outcomes]
         if output:
@@ -464,9 +546,9 @@ def paired(folder, card, cache_env=None):
     return card["best"]["score"] * new / base, [base, new], sum(seconds) / len(seconds)
 
 
-def failing_guards(guards, timeout, env=None, cwd=None):
+def failing_guards(guards, timeout, env=None, cwd=None, log_path=None):
     for command in guards:
-        result, out, err = _run(command, timeout, env=env, cwd=cwd)
+        result, out, err = _run(command, timeout, env=env, cwd=cwd, log_path=log_path, log_prefix="guard  ")
         if result is None:
             snippet = tail(out + err)
             return command, f"timed out after {timeout}s" + (f"\n{snippet}" if snippet else "")
@@ -713,7 +795,7 @@ def save_kit(folder, card):
     inside = [lock for lock in card["lock"] if not lock.startswith("..")]
     names = git("ls-files", "--", *inside).splitlines() if inside else []
     names += [str(path.relative_to(root)) for path in sorted(folder.rglob("*"))
-              if path.name not in ("card.json", "log.jsonl", "last.txt", "best.txt", "pending-tree", "running.json")
+              if path.name not in ("card.json", "log.jsonl", "last.txt", "best.txt", "pending-tree", "running.json", "running.log")
               and "data" not in path.relative_to(folder).parts[:1]
               and "lanes" not in path.relative_to(folder).parts[:1]]
     files = [name for name in dict.fromkeys(names) if (root / name).is_file() and (root / name).stat().st_size <= FILE_LIMIT]
@@ -1115,11 +1197,15 @@ def cmd_try(args):
     )
     probe_cmd = getattr(args, "probe", None) or (None if getattr(args, "no_probe", False) else card.get("probe"))
     guards_passed_pre = False
+    run_log = folder / "running.log"
+    _reset_run_log(run_log, f"▸ step {step} started: {(args.idea or '')[:140]}")
     started_at = _set_running(folder, "try", phase="guards" if run_guards_first else ("probe" if probe_cmd else "check"), step=step, idea=args.idea)
     try:
         if run_guards_first:
-            failed = failing_guards(card["guards"], card["timeout"], env=cache_env)
+            _append_run_log(run_log, "● running pre-check guards...")
+            failed = failing_guards(card["guards"], card["timeout"], env=cache_env, log_path=run_log)
             if failed:
+                _append_run_log(run_log, f"✗ pre-check guard failed: {failed[0]}")
                 undo(card)
                 logged = append(folder, {**row, "result": "undone", "why": f"guard failed (pre-check): {failed[0]}"})
                 print(
@@ -1129,11 +1215,14 @@ def cmd_try(args):
                 for warning in stall_and_notes_warnings(folder, card, steps + [logged]):
                     print(warning)
                 return
+            _append_run_log(run_log, "✓ pre-check guards passed")
             guards_passed_pre = True
         if probe_cmd:
             _set_running(folder, "try", phase="probe", step=step, idea=args.idea, started_at=started_at)
-            probe_res, probe_out, probe_err = _run(probe_cmd, card["timeout"], env=cache_env)
+            _append_run_log(run_log, f"● running fast slice probe: {probe_cmd[:120]}")
+            probe_res, probe_out, probe_err = _run(probe_cmd, card["timeout"], env=cache_env, log_path=run_log, log_prefix="probe  ")
             if probe_res is None or probe_res.returncode:
+                _append_run_log(run_log, "✗ pre-check probe failed")
                 undo(card)
                 detail = (
                     f"timed out after {card['timeout']}s\n{tail(probe_out + probe_err)}"
@@ -1148,17 +1237,25 @@ def cmd_try(args):
                 for warning in stall_and_notes_warnings(folder, card, steps + [logged]):
                     print(warning)
                 return
+            _append_run_log(run_log, "✓ fast slice probe passed")
         _set_running(folder, "try", phase="check", step=step, idea=args.idea, started_at=started_at)
+        _append_run_log(run_log, "● dev check running...")
         val_score = None
         try:
             if card.get("paired"):
                 dev_score, row["pair"], dev_seconds = paired(folder, card, cache_env=cache_env)
             else:
-                dev_score, _, dev_seconds = measure(card["check"], card["runs"], card["timeout"], folder / "last.txt", card["score"], score_mode(card), env=cache_env)
+                dev_score, _, dev_seconds = measure(
+                    card["check"], card["runs"], card["timeout"], folder / "last.txt",
+                    card["score"], score_mode(card), env=cache_env, log_path=run_log, log_prefix="dev    ",
+                )
+            _append_run_log(run_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
             val_seconds = 0.0
             if card.get("val"):
                 _set_running(folder, "try", phase="val", step=step, idea=args.idea, started_at=started_at)
+                _append_run_log(run_log, "● blind val split running (aggregate-only — per-case output suppressed)")
                 val_score, val_seconds = measure_val(card)
+                _append_run_log(run_log, f"✓ blind val split finished ({val_seconds:.1f}s)")
             score = select_score(card, dev_score, val_score)
             seconds = dev_seconds + val_seconds
         except Fail as error:
@@ -1222,12 +1319,15 @@ def cmd_try(args):
             return
         if not guards_passed_pre:
             _set_running(folder, "try", phase="guards", step=step, idea=args.idea, started_at=started_at)
-            failed = failing_guards(card["guards"], card["timeout"], env=cache_env)
+            _append_run_log(run_log, "● running post-check guards...")
+            failed = failing_guards(card["guards"], card["timeout"], env=cache_env, log_path=run_log)
             if failed:
+                _append_run_log(run_log, f"✗ guard failed: {failed[0]}")
                 undo(card)
                 append(folder, {**row, "result": "undone", "why": f"guard failed: {failed[0]}"})
                 print(f"step {step} undone  {number(score)} but guard failed: {failed[0]}\n{failed[1]}")
                 return
+            _append_run_log(run_log, "✓ post-check guards passed")
     finally:
         cache_path.unlink(missing_ok=True)
         _clear_running(folder)
@@ -2155,9 +2255,11 @@ def cmd_holdout(args):
         raise Fail("This climb has no holdout check.")
     if card.get("holdout_once") and any(row.get("kind") == "holdout" for row in rows(folder)):
         raise Fail("Holdout was already read once for this --holdout-once climb.")
+    _reset_run_log(folder / "running.log", f"● blind holdout running: {args.why} (aggregate-only — per-case output suppressed)")
     _set_running(folder, "holdout", phase="holdout", idea=args.why)
     try:
         score = run_holdout(folder, card, args.why)
+        _append_run_log(folder / "running.log", f"✓ blind holdout finished: {number(score)}")
     finally:
         _clear_running(folder)
     holdouts = [row for row in rows(folder) if row["kind"] == "holdout"]
@@ -2889,7 +2991,7 @@ def _prune_excluded(target, globs):
 
 _LANE_SKIP_STATE_FILES = {
     "card.json", "log.jsonl", "notes.md", "last.txt", "best.txt",
-    "pending-tree", "running.json", "candidate-cache.json", "home",
+    "pending-tree", "running.json", "running.log", "candidate-cache.json", "home",
 }
 _LANE_SKIP_STATE_DIRS = {".lanes", "lanes", "data", "__pycache__", "bridge"}
 
@@ -3200,6 +3302,8 @@ def cmd_race_check(args):
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         started_at = time.time()
+        lane_log = lane_dir / "running.log"
+        _reset_run_log(lane_log, f"▸ lane {lane} started: {(args.idea or '')[:140]}")
         meta.update({
             "idea": args.idea,
             "status": "running",
@@ -3209,14 +3313,18 @@ def cmd_race_check(args):
             "pid": os.getpid(),
             "files": files_changed,
             "diff_lines": diff_lines,
+            "dev_score": None,
+            "val_score": None,
             "why": None,
         })
         _write_lane_meta(lane_dir, meta)
 
         guards_passed_pre = False
         if run_guards_first:
-            failed = failing_guards(card["guards"], card["timeout"], env=lane_env, cwd=worktree)
+            _append_run_log(lane_log, "● running pre-check guards...")
+            failed = failing_guards(card["guards"], card["timeout"], env=lane_env, cwd=worktree, log_path=lane_log)
             if failed:
+                _append_run_log(lane_log, f"✗ pre-check guard failed: {failed[0]}")
                 meta.update({
                     "status": "failed",
                     "phase": "done",
@@ -3229,13 +3337,16 @@ def cmd_race_check(args):
                 _write_lane_meta(lane_dir, meta)
                 print(f"lane {lane} failed  (pre-check guard failed: {failed[0]})\n{failed[1]}")
                 return
+            _append_run_log(lane_log, "✓ pre-check guards passed")
             guards_passed_pre = True
 
         if probe_cmd:
             meta["phase"] = "probe"
             _write_lane_meta(lane_dir, meta)
-            probe_res, probe_out, probe_err = _run(probe_cmd, card["timeout"], env=lane_env, cwd=worktree)
+            _append_run_log(lane_log, f"● running fast slice probe: {probe_cmd[:120]}")
+            probe_res, probe_out, probe_err = _run(probe_cmd, card["timeout"], env=lane_env, cwd=worktree, log_path=lane_log, log_prefix="probe  ")
             if probe_res is None or probe_res.returncode:
+                _append_run_log(lane_log, "✗ pre-check probe failed")
                 detail = (
                     f"timed out after {card['timeout']}s\n{tail(probe_out + probe_err)}"
                     if probe_res is None
@@ -3253,26 +3364,34 @@ def cmd_race_check(args):
                 _write_lane_meta(lane_dir, meta)
                 print(f"lane {lane} failed  (pre-check probe failed: {probe_cmd})\n{detail}")
                 return
+            _append_run_log(lane_log, "✓ fast slice probe passed")
 
         meta["phase"] = "check"
         _write_lane_meta(lane_dir, meta)
+        _append_run_log(lane_log, "● dev check running...")
         last_out = lane_dir / "last.txt"
         val_score = None
         try:
             dev_score, _, dev_seconds = measure(
                 card["check"], card["runs"], card["timeout"], last_out,
                 card["score"], score_mode(card), env=lane_env, cwd=worktree,
+                log_path=lane_log, log_prefix="dev    ",
             )
+            _append_run_log(lane_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
             val_seconds = 0.0
             if card.get("val"):
+                meta["dev_score"] = dev_score
                 meta["phase"] = "val"
                 _write_lane_meta(lane_dir, meta)
+                _append_run_log(lane_log, "● blind val split running (aggregate-only — per-case output suppressed)")
                 val_score, val_seconds = measure_val(card, cwd=worktree)
+                _append_run_log(lane_log, f"✓ blind val split finished ({val_seconds:.1f}s)")
             score = select_score(card, dev_score, val_score)
             seconds = dev_seconds + val_seconds
         except Fail as error:
             lines = [ln.strip() for ln in str(error).splitlines() if ln.strip()]
             why = lines[0][:180] if lines else "check failed"
+            _append_run_log(lane_log, f"✗ check broke: {why}")
             meta.update({
                 "status": "broke",
                 "phase": "done",
@@ -3288,8 +3407,10 @@ def cmd_race_check(args):
         if not guards_passed_pre and card["guards"]:
             meta["phase"] = "guards"
             _write_lane_meta(lane_dir, meta)
-            failed = failing_guards(card["guards"], card["timeout"], env=lane_env, cwd=worktree)
+            _append_run_log(lane_log, "● running post-check guards...")
+            failed = failing_guards(card["guards"], card["timeout"], env=lane_env, cwd=worktree, log_path=lane_log)
             if failed:
+                _append_run_log(lane_log, f"✗ guard failed: {failed[0]}")
                 meta.update({
                     "status": "failed",
                     "phase": "done",
@@ -3307,6 +3428,7 @@ def cmd_race_check(args):
                 _write_lane_meta(lane_dir, meta)
                 print(f"lane {lane} failed  {number(score)} but guard failed: {failed[0]}\n{failed[1]}")
                 return
+            _append_run_log(lane_log, "✓ post-check guards passed")
 
         if card["lock"] and fingerprint(card["lock"], root=worktree) != card["fingerprint"]:
             meta.update({

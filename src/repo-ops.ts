@@ -549,6 +549,30 @@ export interface ScannedClimbRunning {
   pid: number;
 }
 
+export interface ScannedRaceLane {
+  lane: string;
+  idea: string | null;
+  status: string;
+  phase: string | null;
+  score: number | null;
+  devScore: number | null;
+  valScore: number | null;
+  delta: number | null;
+  beatsBest: boolean;
+  held: boolean | null;
+  guardsOk: boolean | null;
+  seconds: number | null;
+  elapsed: number | null;
+  diffLines: number | null;
+  files: string[];
+  why: string | null;
+  deltaSummary: string | null;
+  pid: number | null;
+  startedAt: number | null;
+  finishedAt: number | null;
+  runningLogTail: string[];
+}
+
 export interface ScannedClimbHealth {
   overfitWarning: string | null;
   lowTransferWarning: string | null;
@@ -578,6 +602,8 @@ export interface ScannedClimb {
   goal: string | null;
   direction: "min" | "max" | null;
   baseline: number | null;
+  devBaseline?: number | null;
+  valBaseline?: number | null;
   best: number | null;
   devBest?: number | null;
   valBest?: number | null;
@@ -608,6 +634,8 @@ export interface ScannedClimb {
   preparedSampleFiles: string[];
   updatedAt: string | null;
   running?: ScannedClimbRunning | null;
+  runningLogTail?: string[];
+  raceLanes?: ScannedRaceLane[];
   avgCheckSeconds?: number | null;
   keptSinceHoldout?: number;
   relockCount?: number;
@@ -849,6 +877,119 @@ function readRunningHeartbeat(climbDir: string, nowMs: number): ScannedClimbRunn
   }
 }
 
+function readRunningLogTail(dir: string, maxLines = 24): string[] {
+  const file = readLocalFile(joinPath(dir, "running.log"));
+  if (file.text === null) return [];
+  const raw = file.text.length > 24_000 ? file.text.slice(-24_000) : file.text;
+  const lines = raw
+    .split("\n")
+    .map((ln) => ln.replace(/\r$/, "").trimEnd())
+    .filter((ln) => ln.trim() !== "");
+  return lines.slice(-maxLines).map((ln) => redactSecrets(ln));
+}
+
+function parseMinGainVal(raw: number | string | undefined, baseVal: number): number {
+  if (raw === undefined || raw === null) return 0;
+  if (typeof raw === "number") return Number.isFinite(raw) ? Math.max(0, raw) : 0;
+  const s = raw.trim();
+  if (!s) return 0;
+  if (s.endsWith("%")) {
+    const pct = Number(s.slice(0, -1));
+    return Number.isFinite(pct) ? Math.max(0, Math.abs(baseVal) * (pct / 100)) : 0;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? Math.max(0, n) : 0;
+}
+
+function readRaceLanes(climbDir: string, card: ClimbCard, nowMs: number): ScannedRaceLane[] {
+  const lanesRoot = joinPath(climbDir, "lanes");
+  if (!existsSync(lanesRoot)) return [];
+  let entries;
+  try {
+    entries = readdirSync(lanesRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const best = card.best.score;
+  const gain = parseMinGainVal(card.min_gain, best);
+  const out: ScannedRaceLane[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const laneDir = joinPath(lanesRoot, entry.name);
+    const metaFile = readLocalFile(joinPath(laneDir, "lane.json"));
+    if (metaFile.text === null) continue;
+    try {
+      const raw = JSON.parse(metaFile.text) as Record<string, unknown>;
+      const laneName = typeof raw.lane === "string" && raw.lane.trim() ? raw.lane.trim() : entry.name;
+      const pid = typeof raw.pid === "number" && Number.isInteger(raw.pid) ? raw.pid : null;
+      const rawStatus = typeof raw.status === "string" ? raw.status : "created";
+      const status = rawStatus === "running" && (pid === null || !isPidAlive(pid)) ? "interrupted" : rawStatus;
+      const startedAt = typeof raw.started_at === "number" && Number.isFinite(raw.started_at) ? raw.started_at : null;
+      const finishedAt = typeof raw.finished_at === "number" && Number.isFinite(raw.finished_at) ? raw.finished_at : null;
+      const elapsed =
+        status === "running" && startedAt !== null ? Math.max(0, Math.round((nowMs / 1000 - startedAt) * 10) / 10) : null;
+      const score = typeof raw.score === "number" && Number.isFinite(raw.score) ? raw.score : null;
+      const devScore = typeof raw.dev_score === "number" && Number.isFinite(raw.dev_score) ? raw.dev_score : null;
+      const valScore = typeof raw.val_score === "number" && Number.isFinite(raw.val_score) ? raw.val_score : null;
+      const delta = score !== null ? Math.round((score - best) * 1e6) / 1e6 : null;
+      const guardsOk = typeof raw.guards_ok === "boolean" ? raw.guards_ok : null;
+      const beatsBest =
+        score !== null &&
+        guardsOk !== false &&
+        (card.direction === "max" ? score > best + gain : score < best - gain);
+      const effectiveStatus = beatsBest && status !== "promoted" && status !== "running" ? "winner" : status;
+      out.push({
+        lane: laneName,
+        idea: typeof raw.idea === "string" && raw.idea.trim() ? redactSecrets(raw.idea) : null,
+        status: effectiveStatus,
+        phase: typeof raw.phase === "string" ? raw.phase : null,
+        score,
+        devScore,
+        valScore,
+        delta,
+        beatsBest,
+        held: typeof raw.held === "boolean" ? raw.held : null,
+        guardsOk,
+        seconds: typeof raw.seconds === "number" && Number.isFinite(raw.seconds) ? raw.seconds : null,
+        elapsed,
+        diffLines: typeof raw.diff_lines === "number" && Number.isFinite(raw.diff_lines) ? raw.diff_lines : null,
+        files: Array.isArray(raw.files) ? raw.files.filter((f): f is string => typeof f === "string") : [],
+        why: typeof raw.why === "string" && raw.why.trim() ? redactSecrets(raw.why) : null,
+        deltaSummary: typeof raw.delta_summary === "string" && raw.delta_summary.trim() ? redactSecrets(raw.delta_summary) : null,
+        pid,
+        startedAt,
+        finishedAt,
+        runningLogTail: readRunningLogTail(laneDir, 24),
+      });
+    } catch {
+      continue;
+    }
+  }
+  const rank: Record<string, number> = {
+    winner: 0,
+    running: 1,
+    checked: 2,
+    created: 3,
+    promoted: 4,
+    failed: 5,
+    broke: 6,
+    interrupted: 7,
+  };
+  out.sort((a, b) => {
+    const ba = a.beatsBest ? 0 : 1;
+    const bb = b.beatsBest ? 0 : 1;
+    if (ba !== bb) return ba - bb;
+    const ra = rank[a.status] ?? 9;
+    const rb = rank[b.status] ?? 9;
+    if (ra !== rb) return ra - rb;
+    if (a.score !== null && b.score !== null && a.score !== b.score) {
+      return card.direction === "max" ? b.score - a.score : a.score - b.score;
+    }
+    return a.lane.localeCompare(b.lane);
+  });
+  return out;
+}
+
 function safeRealpath(path: string): string | null {
   try {
     return realpathSync(path);
@@ -968,7 +1109,11 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
 
   if (!bypassCache) {
     const cached = scanCache.get(cacheKey);
-    if (cached && nowMs - cached.at < SCAN_CACHE_TTL_MS) {
+    const cachedHasLiveRun = Boolean(
+      cached?.value.climbs.some((c) => c.running || c.raceLanes?.some((l) => l.status === "running")),
+    );
+    const effectiveTtl = cachedHasLiveRun ? 1_000 : SCAN_CACHE_TTL_MS;
+    if (cached && nowMs - cached.at < effectiveTtl) {
       return cached.value;
     }
   }
@@ -1002,6 +1147,8 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
       hasBestOutput: boolean;
       hasLastOutput: boolean;
       running: ScannedClimbRunning | null;
+      runningLogTail: string[];
+      raceLanes: ScannedRaceLane[];
       latestMtimeMs: number;
     }> = [];
 
@@ -1022,11 +1169,14 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         const logMtimeMs = logSig?.mtimeMs ?? 0;
         const logSize = logSig?.size ?? 0;
         const running = readRunningHeartbeat(climbDir, nowMs);
+        const runningLogTail = readRunningLogTail(climbDir, 24);
+        const runningLogMtimeMs = statMtimeMs(joinPath(climbDir, "running.log"));
         const latestMtimeMs = Math.max(
           cardSig.mtimeMs,
           logMtimeMs,
           lastMtimeMs,
           bestMtimeMs,
+          runningLogMtimeMs,
           running ? running.startedAt * 1000 : 0,
         );
 
@@ -1040,6 +1190,7 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
           memo.notesMtimeMs === notesMtimeMs &&
           memo.bestMtimeMs === bestMtimeMs
         ) {
+          const raceLanes = readRaceLanes(climbDir, memo.card, nowMs);
           parsedEntries.push({
             dirName,
             climbDir,
@@ -1051,6 +1202,8 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
             hasBestOutput: bestMtimeMs > 0,
             hasLastOutput: lastMtimeMs > 0,
             running,
+            runningLogTail,
+            raceLanes,
             latestMtimeMs,
           });
           continue;
@@ -1069,6 +1222,7 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         );
         const checks = Array.isArray(card.check) ? card.check : card.check === undefined ? [] : [card.check];
         const breakdown = bestMtimeMs > 0 ? parseBestBreakdown(readLocalFile(bestPath).text) : null;
+        const raceLanes = readRaceLanes(climbDir, card, nowMs);
 
         if (climbStatMemo.size >= CLIMB_STAT_MEMO_MAX) {
           climbStatMemo.clear();
@@ -1097,6 +1251,8 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
           hasBestOutput: bestMtimeMs > 0,
           hasLastOutput: lastMtimeMs > 0,
           running,
+          runningLogTail,
+          raceLanes,
           latestMtimeMs,
         });
       } catch (error) {
@@ -1139,6 +1295,8 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
       hasBestOutput,
       hasLastOutput,
       running,
+      runningLogTail,
+      raceLanes,
       latestMtimeMs,
     } of parsedEntries) {
       const cardName = card.name?.trim() || name;
@@ -1177,8 +1335,10 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         rawTargetText !== null &&
         (summary.target === null ||
           (Number.isFinite(Number(rawTargetText)) && Math.abs(Number(rawTargetText) - summary.target) < 1e-9));
+      const hasRunningLane = raceLanes.some((l) => l.status === "running");
       const isLive =
         Boolean(running) ||
+        hasRunningLane ||
         ((summary.verdict === "climbing" || summary.verdict === "plateau") &&
           latestMtimeMs > 0 &&
           nowMs - latestMtimeMs <= LIVE_RECENCY_MS);
@@ -1208,6 +1368,8 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         goal: typeof card.goal === "string" ? redactSecrets(card.goal) : null,
         direction: card.direction,
         baseline: summary.baseline,
+        devBaseline: summary.devBaseline,
+        valBaseline: summary.valBaseline,
         best: summary.best,
         devBest: summary.devBest,
         valBest: summary.valBest,
@@ -1238,6 +1400,8 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         preparedSampleFiles: [],
         updatedAt,
         running,
+        runningLogTail,
+        raceLanes,
         avgCheckSeconds: summary.checkSeconds,
         keptSinceHoldout: summary.keptSinceHoldout,
         relockCount: summary.relockCount,

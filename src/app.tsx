@@ -581,7 +581,7 @@ function HillClimbApp() {
 
   // Connect once using the MCP Apps SDK
   useEffect(() => {
-    const app = new App({ name: "Hill Climb", version: "0.12.0" }, {});
+    const app = new App({ name: "Hill Climb", version: "0.12.1" }, {});
     appRef.current = app;
 
     const applyThemeFromContext = (ctx: ReturnType<App["getHostContext"]>) => {
@@ -706,7 +706,11 @@ function HillClimbApp() {
       void loadTree(project, track);
     }
     if (page === "climbs") {
-      const timer = setInterval(() => void pollRepoClimbs(project, false), 10_000);
+      const hasActiveRun = Boolean(
+        repoClimbs?.climbs.some((c) => c.running || c.raceLanes?.some((l) => l.status === "running")),
+      );
+      const intervalMs = hasActiveRun ? 2_000 : 10_000;
+      const timer = setInterval(() => void pollRepoClimbs(project, hasActiveRun), intervalMs);
       return () => {
         clearInterval(timer);
         window.removeEventListener("focus", refreshOnFocus);
@@ -719,7 +723,7 @@ function HillClimbApp() {
       window.removeEventListener("focus", refreshOnFocus);
       document.removeEventListener("visibilitychange", refreshOnFocus);
     };
-  }, [connected, project, track, page, inlineDecision, expectInline, loadTree, pollRepoClimbs]);
+  }, [connected, project, track, page, inlineDecision, expectInline, loadTree, pollRepoClimbs, repoClimbs]);
 
   // Global Cmd+K / Ctrl+K shortcut
   useEffect(() => {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 export interface ScannedClimbRow {
   kind: string;
@@ -27,6 +27,30 @@ export interface ScannedClimbRunning {
   idea: string | null;
   startedAt: number;
   pid: number;
+}
+
+export interface ScannedRaceLane {
+  lane: string;
+  idea: string | null;
+  status: string;
+  phase: string | null;
+  score: number | null;
+  devScore: number | null;
+  valScore: number | null;
+  delta: number | null;
+  beatsBest: boolean;
+  held: boolean | null;
+  guardsOk: boolean | null;
+  seconds: number | null;
+  elapsed: number | null;
+  diffLines: number | null;
+  files: string[];
+  why: string | null;
+  deltaSummary: string | null;
+  pid: number | null;
+  startedAt: number | null;
+  finishedAt: number | null;
+  runningLogTail: string[];
 }
 
 export interface ScannedClimbHealth {
@@ -71,6 +95,8 @@ export interface ScannedClimb {
   goal: string | null;
   direction: "min" | "max" | null;
   baseline: number | null;
+  devBaseline?: number | null;
+  valBaseline?: number | null;
   best: number | null;
   devBest?: number | null;
   valBest?: number | null;
@@ -101,6 +127,8 @@ export interface ScannedClimb {
   updatedAt: string | null;
   outcomeKey?: string | null;
   running?: ScannedClimbRunning | null;
+  runningLogTail?: string[];
+  raceLanes?: ScannedRaceLane[];
   avgCheckSeconds?: number | null;
   keptSinceHoldout?: number;
   relockCount?: number;
@@ -165,6 +193,13 @@ interface StatusDisplay {
 }
 
 function statusOf(verdict: string, climb?: ScannedClimb): StatusDisplay {
+  const runningLanes = climb?.raceLanes?.filter((l) => l.status === "running").length ?? 0;
+  if (climb?.running && runningLanes > 0) {
+    return { label: `Running · ${runningLanes} lane${runningLanes === 1 ? "" : "s"}`, tone: "live" };
+  }
+  if (runningLanes > 0) {
+    return { label: `Racing · ${runningLanes} lane${runningLanes === 1 ? "" : "s"}`, tone: "live" };
+  }
   if (climb?.running) {
     return { label: "Running", tone: "live" };
   }
@@ -287,6 +322,450 @@ function RunningBanner({ running, avgSeconds }: { running: ScannedClimbRunning; 
       </div>
       {running.idea ? <p className="cl-running-idea">{running.idea}</p> : null}
     </div>
+  );
+}
+
+function SplitTelemetryStrip({ climb }: { climb: ScannedClimb }) {
+  const hasVal = Boolean(climb.val);
+  const hasHoldoutGate = typeof climb.holdoutTarget === "number";
+  if (!hasVal && !hasHoldoutGate) return null;
+
+  const isMin = climb.direction === "min";
+  const selectOn = climb.selectOn ?? (hasVal ? "val" : "dev");
+  const devCurrent = typeof climb.devBest === "number" ? climb.devBest : climb.best;
+  const devStart = typeof climb.devBaseline === "number" ? climb.devBaseline : climb.baseline;
+  const devDelta = devCurrent !== null && devStart !== null ? devCurrent - devStart : null;
+  const devImproved = devDelta !== null && (isMin ? devDelta < -1e-9 : devDelta > 1e-9);
+
+  const valCurrent = typeof climb.valBest === "number" ? climb.valBest : hasVal ? climb.best : null;
+  const valStart = typeof climb.valBaseline === "number" ? climb.valBaseline : hasVal ? climb.baseline : null;
+  const valDelta = valCurrent !== null && valStart !== null ? valCurrent - valStart : null;
+  const valImproved = valDelta !== null && (isMin ? valDelta < -1e-9 : valDelta > 1e-9);
+
+  const holdouts = climb.rows.filter(
+    (r) => r.kind === "holdout" && typeof r.score === "number" && Number.isFinite(r.score),
+  );
+  const latestHoldout = holdouts.length > 0 ? holdouts[holdouts.length - 1]!.score! : null;
+  const firstHoldout = holdouts.length > 0 ? holdouts[0]!.score! : null;
+  const holdoutDelta =
+    latestHoldout !== null && firstHoldout !== null && holdouts.length > 1 ? latestHoldout - firstHoldout : null;
+  const holdoutImproved = holdoutDelta !== null && (isMin ? holdoutDelta < -1e-9 : holdoutDelta > 1e-9);
+
+  return (
+    <div className="cl-split-grid" aria-label="Three-split telemetry">
+      <div className={`cl-split-box${selectOn === "dev" ? " is-primary" : ""}`}>
+        <div className="cl-split-top">
+          <span>Debug Dev</span>
+          <span className={`cl-pill ${selectOn === "dev" ? "cl-pill-info" : "cl-pill-muted"}`}>
+            {selectOn === "dev" ? "Selects Keep/Discard" : "Diagnostics only"}
+          </span>
+        </div>
+        <div className="cl-split-val">
+          <span>{fmtNum(devCurrent)}</span>
+          {devDelta !== null && Math.abs(devDelta) > 1e-9 ? (
+            <span className={devImproved ? "cl-split-delta-ok" : "cl-split-delta-warn"}>{fmtSigned(devDelta)}</span>
+          ) : null}
+        </div>
+        <span className="cl-split-foot">
+          {devStart !== null ? `Baseline ${fmtNum(devStart)} · ` : ""}Per-case breakdown &amp; fast probe
+        </span>
+      </div>
+
+      {hasVal ? (
+        <div className={`cl-split-box${selectOn !== "dev" ? " is-primary" : ""}`}>
+          <div className="cl-split-top">
+            <span>Blind Steering Val</span>
+            <span className="cl-pill cl-pill-ok">
+              {selectOn === "min" ? "min(dev, val) gate" : selectOn === "val" ? "Selects Keep/Discard" : "Telemetry"}
+            </span>
+          </div>
+          <div className="cl-split-val">
+            <span>{fmtNum(valCurrent)}</span>
+            {valDelta !== null && Math.abs(valDelta) > 1e-9 ? (
+              <span className={valImproved ? "cl-split-delta-ok" : "cl-split-delta-warn"}>{fmtSigned(valDelta)}</span>
+            ) : null}
+          </div>
+          <span className="cl-split-foot">
+            {valStart !== null ? `Baseline ${fmtNum(valStart)} · ` : ""}Aggregate-only · unseen vertical steering
+          </span>
+        </div>
+      ) : null}
+
+      {climb.holdout || hasHoldoutGate ? (
+        <div className="cl-split-box">
+          <div className="cl-split-top">
+            <span>Sealed Final Holdout</span>
+            <span
+              className={`cl-pill ${
+                climb.holdoutTargetMet === true
+                  ? "cl-pill-ok"
+                  : climb.holdoutTargetMet === false
+                    ? "cl-pill-warn"
+                    : "cl-pill-muted"
+              }`}
+            >
+              {hasHoldoutGate ? `Bar ${fmtNum(climb.holdoutTarget)}` : "Sealed"}
+            </span>
+          </div>
+          <div className="cl-split-val">
+            <span>{latestHoldout !== null ? fmtNum(latestHoldout) : "Sealed"}</span>
+            {holdoutDelta !== null && Math.abs(holdoutDelta) > 1e-9 ? (
+              <span className={holdoutImproved ? "cl-split-delta-ok" : "cl-split-delta-warn"}>
+                {fmtSigned(holdoutDelta)}
+              </span>
+            ) : null}
+          </div>
+          <span className="cl-split-foot">
+            {climb.holdoutTargetMet === true
+              ? "Holdout bar met — BAR REACHED unlocked"
+              : hasHoldoutGate
+                ? `BAR REACHED locked until Holdout ${isMin ? "≤" : "≥"} ${fmtNum(climb.holdoutTarget)}`
+                : "Aggregate-only · final generalization proof"}
+          </span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function lanePhases(climb: ScannedClimb): Array<{ id: string; label: string }> {
+  const steps: Array<{ id: string; label: string }> = [];
+  if (climb.guards.length > 0) steps.push({ id: "guards", label: "Guards" });
+  if (climb.probe) steps.push({ id: "probe", label: "Probe" });
+  steps.push({ id: "check", label: climb.val ? "Dev" : "Check" });
+  if (climb.val) steps.push({ id: "val", label: "Blind Val" });
+  return steps;
+}
+
+function laneProgressPct(
+  lane: ScannedRaceLane,
+  phases: Array<{ id: string; label: string }>,
+  elapsedSec: number,
+  avgSeconds?: number | null,
+): number {
+  const idx = phases.findIndex((p) => p.id === lane.phase);
+  if (idx >= 0 && phases.length > 0) {
+    const base = (idx / phases.length) * 100;
+    const slice = 100 / phases.length;
+    const intra = avgSeconds && avgSeconds > 5 ? Math.min(0.85, elapsedSec / avgSeconds) : 0.45;
+    return Math.max(8, Math.min(94, Math.round(base + slice * intra)));
+  }
+  if (avgSeconds && avgSeconds > 5) {
+    return Math.max(8, Math.min(92, Math.round((elapsedSec / avgSeconds) * 100)));
+  }
+  return 38;
+}
+
+function ParallelRaceTrack({
+  climb,
+  selectedSource,
+  onSelectSource,
+}: {
+  climb: ScannedClimb;
+  selectedSource: string;
+  onSelectSource: (source: string) => void;
+}) {
+  const lanes = climb.raceLanes ?? [];
+  const hasRunning = lanes.some((l) => l.status === "running");
+  const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    if (!hasRunning) return;
+    const id = window.setInterval(() => setNowSec(Date.now() / 1000), 1000);
+    return () => window.clearInterval(id);
+  }, [hasRunning]);
+
+  if (lanes.length === 0) return null;
+
+  const runningCount = lanes.filter((l) => l.status === "running").length;
+  const winnerCount = lanes.filter((l) => l.beatsBest && l.status !== "promoted").length;
+  const phases = lanePhases(climb);
+  const isMin = climb.direction === "min";
+
+  return (
+    <section className="cl-race-wrap" aria-label="Parallel Race Track">
+      <div className="cl-race-head">
+        <div>
+          <span className="cl-section-label">Parallel Race Track</span>
+          <p className="cl-race-sub">
+            {lanes.length} {lanes.length === 1 ? "lane" : "lanes"}
+            {runningCount > 0 ? ` · ${runningCount} running` : ""}
+            {winnerCount > 0 ? ` · ${winnerCount} ${winnerCount === 1 ? "beats" : "beat"} best` : ""}
+            {" · Click a lane to inspect its live activity tail"}
+          </p>
+        </div>
+        {runningCount > 0 ? (
+          <span className="cl-pill cl-pill-live">
+            <i className="cl-pulse" />
+            {runningCount} live {runningCount === 1 ? "lane" : "lanes"}
+          </span>
+        ) : winnerCount > 0 ? (
+          <span className="cl-pill cl-pill-ok">
+            {winnerCount} ready to promote
+          </span>
+        ) : null}
+      </div>
+
+      <div className="cl-race-grid">
+        {lanes.map((lane) => {
+          const isRunning = lane.status === "running";
+          const isWinner = lane.status === "winner" || (lane.beatsBest && lane.status !== "promoted" && !isRunning);
+          const isSelected = selectedSource === lane.lane;
+          const liveElapsed =
+            isRunning && lane.startedAt !== null
+              ? Math.max(0, Math.round(nowSec - lane.startedAt))
+              : lane.elapsed !== null
+                ? Math.round(lane.elapsed)
+                : null;
+          const activeIdx = phases.findIndex((p) => p.id === lane.phase);
+          const pct = isRunning ? laneProgressPct(lane, phases, liveElapsed ?? 0, climb.avgCheckSeconds) : 0;
+
+          const devBeatButValFailed =
+            !isRunning &&
+            !lane.beatsBest &&
+            lane.status === "checked" &&
+            climb.selectOn &&
+            climb.selectOn !== "dev" &&
+            lane.devScore !== null &&
+            typeof climb.devBest === "number" &&
+            (isMin ? lane.devScore < climb.devBest - 1e-9 : lane.devScore > climb.devBest + 1e-9);
+
+          const pill = isWinner
+            ? { label: "WINNER", tone: "ok" }
+            : isRunning
+              ? { label: `RUN${liveElapsed !== null ? ` · ${fmtDuration(liveElapsed)}` : ""}`, tone: "live" }
+              : lane.status === "promoted"
+                ? { label: "PROMOTED", tone: "ok" }
+                : lane.status === "failed" || lane.status === "broke" || lane.status === "interrupted"
+                  ? { label: lane.status.toUpperCase(), tone: "bad" }
+                  : lane.status === "checked"
+                    ? { label: "NO GAIN", tone: "muted" }
+                    : { label: "READY", tone: "prep" };
+
+          return (
+            <button
+              key={lane.lane}
+              type="button"
+              className={`cl-lane-card${isWinner ? " is-winner" : ""}${isRunning ? " is-running" : ""}${isSelected ? " is-selected" : ""}`}
+              onClick={() => onSelectSource(lane.lane)}
+            >
+              <div className="cl-lane-top">
+                <span className="cl-lane-name">{lane.lane}</span>
+                <span className={`cl-pill cl-pill-${pill.tone}`}>
+                  {isRunning ? <i className="cl-pulse" /> : null}
+                  {pill.label}
+                </span>
+              </div>
+
+              <div className="cl-lane-score">
+                {lane.score !== null ? (
+                  <>
+                    <span>{fmtNum(lane.score)}</span>
+                    {lane.delta !== null && Math.abs(lane.delta) > 1e-9 ? (
+                      <span className={lane.beatsBest ? "cl-split-delta-ok" : "cl-delta"}>
+                        {fmtSigned(lane.delta)}
+                      </span>
+                    ) : null}
+                  </>
+                ) : isRunning ? (
+                  <span className="cl-muted" style={{ fontSize: 13, fontWeight: 600 }}>
+                    {lane.devScore !== null && lane.phase === "val"
+                      ? `Dev ${fmtNum(lane.devScore)} · Scoring blind val…`
+                      : lane.phase === "guards"
+                        ? "Running guards…"
+                        : lane.phase === "probe"
+                          ? "Running fast probe…"
+                          : "Scoring check…"}
+                  </span>
+                ) : (
+                  <span className="cl-muted">—</span>
+                )}
+              </div>
+
+              {lane.devScore !== null || lane.valScore !== null || (isRunning && lane.phase === "val") ? (
+                <div className="cl-lane-splits">
+                  {lane.devScore !== null ? <span className="cl-lane-chip">Dev {fmtNum(lane.devScore)}</span> : null}
+                  {lane.valScore !== null ? (
+                    <span className={`cl-lane-chip${lane.beatsBest ? " is-ok" : ""}`}>Val {fmtNum(lane.valScore)}</span>
+                  ) : isRunning && lane.phase === "val" ? (
+                    <span className="cl-lane-chip">Val running…</span>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {isRunning ? (
+                <>
+                  <div className="cl-lane-stepper" aria-label="Lane phase progress">
+                    {phases.map((p, idx) => {
+                      const state =
+                        activeIdx >= 0 ? (idx < activeIdx ? "done" : idx === activeIdx ? "now" : "wait") : idx === 0 ? "now" : "wait";
+                      return (
+                        <span key={p.id} className={`cl-step-tag cl-step-${state}`}>
+                          {state === "done" ? "✓ " : state === "now" ? "● " : ""}
+                          {p.label}
+                        </span>
+                      );
+                    })}
+                  </div>
+                  <div className="cl-lane-bar" aria-hidden="true">
+                    <div className="cl-lane-bar-fill" style={{ width: `${pct}%` }} />
+                  </div>
+                </>
+              ) : null}
+
+              {lane.idea ? <p className="cl-lane-idea">{lane.idea}</p> : null}
+
+              {devBeatButValFailed ? (
+                <div className="cl-lane-discard-note">
+                  Auto-caught Dev-only gain — blind val did not beat best
+                </div>
+              ) : !isRunning && !lane.beatsBest && lane.why && lane.status !== "promoted" ? (
+                <div className="cl-lane-discard-note">{lane.why}</div>
+              ) : null}
+
+              <div className="cl-lane-foot">
+                <span>
+                  {lane.diffLines !== null
+                    ? `${lane.diffLines} line${lane.diffLines === 1 ? "" : "s"}${lane.files.length > 0 ? ` · ${lane.files.length} file${lane.files.length === 1 ? "" : "s"}` : ""}`
+                    : isRunning && lane.pid
+                      ? `PID ${lane.pid}`
+                      : lane.files.length > 0
+                        ? `${lane.files.length} file${lane.files.length === 1 ? "" : "s"}`
+                        : "worktree isolated"}
+                </span>
+                <span>
+                  {lane.seconds !== null
+                    ? fmtDuration(lane.seconds)
+                    : isRunning && liveElapsed !== null
+                      ? fmtDuration(liveElapsed)
+                      : ""}
+                </span>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function classifyLogLine(line: string): string {
+  if (/(?:✓|\bPASS\b|\bkept\b|\bBEAT BEST\b|guards passed)/i.test(line)) return "cl-log-line is-ok";
+  if (/(?:✗|\bFAIL\b|\bERROR\b|\bbroke\b|\bBLOCKED\b|\bTraceback\b)/i.test(line)) return "cl-log-line is-err";
+  if (/(?:▸|●|===|phase:|blind val|blind holdout|running guards|running probe|running check)/i.test(line)) {
+    return "cl-log-line is-hi";
+  }
+  return "cl-log-line";
+}
+
+function LiveActivityTail({
+  climb,
+  selectedSource,
+  onSelectSource,
+}: {
+  climb: ScannedClimb;
+  selectedSource: string;
+  onSelectSource: (source: string) => void;
+}) {
+  const [autoScroll, setAutoScroll] = useState(true);
+  const bodyRef = useRef<HTMLPreElement | null>(null);
+
+  const sources = useMemo(() => {
+    const items: Array<{ id: string; label: string; path: string; lines: string[]; active: boolean }> = [
+      {
+        id: "main",
+        label: "Main climb",
+        path: `.hill-climb/${climb.name}/running.log`,
+        lines: climb.runningLogTail ?? [],
+        active: Boolean(climb.running),
+      },
+    ];
+    for (const lane of climb.raceLanes ?? []) {
+      items.push({
+        id: lane.lane,
+        label: lane.lane,
+        path: `.hill-climb/${climb.name}/lanes/${lane.lane}/running.log`,
+        lines: lane.runningLogTail ?? [],
+        active: lane.status === "running",
+      });
+    }
+    return items;
+  }, [climb]);
+
+  const hasAnyContent = sources.some((s) => s.active || s.lines.length > 0);
+
+  const activeSource = useMemo(() => {
+    const explicit = sources.find((s) => s.id === selectedSource);
+    if (explicit && (explicit.active || explicit.lines.length > 0 || sources.length === 1)) {
+      return explicit;
+    }
+    return (
+      sources.find((s) => s.active) ??
+      sources.find((s) => s.lines.length > 0) ??
+      sources[0]!
+    );
+  }, [sources, selectedSource]);
+
+  useEffect(() => {
+    if (!autoScroll || !bodyRef.current) return;
+    bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
+  }, [autoScroll, activeSource.id, activeSource.lines.length]);
+
+  if (!hasAnyContent) return null;
+
+  const isBlindProtected = Boolean(climb.val || climb.holdout);
+
+  return (
+    <section className="cl-log-wrap" aria-label="Live Activity Tail">
+      <div className="cl-log-topbar">
+        <div className="cl-log-sources">
+          <span className="cl-section-label">Live Activity Tail</span>
+          {sources.length > 1
+            ? sources.map((src) => (
+                <button
+                  key={src.id}
+                  type="button"
+                  className={`cl-log-tab${activeSource.id === src.id ? " is-active" : ""}`}
+                  onClick={() => onSelectSource(src.id)}
+                >
+                  {src.active ? "● " : ""}
+                  {src.label}
+                </button>
+              ))
+            : null}
+        </div>
+        <button
+          type="button"
+          className={`cl-log-tab${autoScroll ? " is-active" : ""}`}
+          onClick={() => setAutoScroll((prev) => !prev)}
+        >
+          Auto-scroll: {autoScroll ? "On" : "Off"}
+        </button>
+      </div>
+
+      <div className="cl-log-card">
+        <div className="cl-log-head">
+          <span className="cl-log-path">{activeSource.path}</span>
+          {isBlindProtected ? (
+            <span className="cl-blind-badge">
+              Blind-split guard: val/holdout show phase &amp; elapsed only
+            </span>
+          ) : null}
+        </div>
+        <pre ref={bodyRef} className="cl-log-body">
+          {activeSource.lines.length > 0 ? (
+            activeSource.lines.map((line, i) => (
+              <span key={i} className={classifyLogLine(line)}>
+                {line}
+              </span>
+            ))
+          ) : (
+            <span className="cl-log-line">
+              {activeSource.active ? "Waiting for first output line…" : "No live output lines recorded yet."}
+            </span>
+          )}
+        </pre>
+      </div>
+    </section>
   );
 }
 
@@ -1026,6 +1505,13 @@ function buildClimbContextMarkdown(climb: ScannedClimb): string {
   if (climb.running) {
     lines.push(`Currently running: ${phaseLabel(climb.running)}${climb.running.idea ? ` — ${climb.running.idea}` : ""}`);
   }
+  if (climb.raceLanes && climb.raceLanes.length > 0) {
+    lines.push(
+      `Parallel race lanes (${climb.raceLanes.length}): ${climb.raceLanes
+        .map((l) => `${l.lane}[${l.status}${l.score !== null ? `=${fmtNum(l.score)}` : ""}]`)
+        .join(", ")}`,
+    );
+  }
   if (climb.goal) lines.push(`Goal: ${climb.goal}`);
   if (typeof climb.holdoutGain === "number") {
     const pct = typeof climb.transferRatio === "number" ? ` (transfer ratio ${Math.round(climb.transferRatio * 100)}%)` : "";
@@ -1094,6 +1580,7 @@ export function RepoClimbsView({
 }) {
   const [scope, setScope] = useState<"current" | "all">("current");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [logSourceByClimb, setLogSourceByClimb] = useState<Record<string, string>>({});
   const [trackingId, setTrackingId] = useState<string | null>(null);
   const [togglingAuto, setTogglingAuto] = useState(false);
   const [upgradingEngine, setUpgradingEngine] = useState(false);
@@ -1121,6 +1608,14 @@ export function RepoClimbsView({
   const effectiveScope = scope === "current" && currentClimbs.length === 0 && archivedClimbs.length > 0 ? "all" : scope;
   const visible = effectiveScope === "current" ? currentClimbs : payload.climbs;
   const chosen = visible.find((c) => c.id === selectedId) ?? visible[0] ?? null;
+  const hasLiveActivity = payload.climbs.some(
+    (c) => Boolean(c.running) || Boolean(c.raceLanes?.some((l) => l.status === "running")),
+  );
+  const chosenLogSource = chosen ? logSourceByClimb[chosen.id] ?? "" : "";
+  const setChosenLogSource = (src: string) => {
+    if (!chosen) return;
+    setLogSourceByClimb((prev) => ({ ...prev, [chosen.id]: src }));
+  };
 
   return (
     <section className="cl-root">
@@ -1167,7 +1662,14 @@ export function RepoClimbsView({
               Auto-track Outcomes: {payload.autoTrackClimbs !== false ? "On" : "Off"}
             </button>
           ) : null}
-          <span className="cl-muted">Updates every 10s</span>
+          {hasLiveActivity ? (
+            <span className="cl-pill cl-pill-live">
+              <i className="cl-pulse" />
+              Live · updates every 2s
+            </span>
+          ) : (
+            <span className="cl-muted">Updates every 10s</span>
+          )}
           <button type="button" className="hill-action-btn" onClick={onRefresh} disabled={loading}>
             {loading ? "Refreshing…" : "Refresh"}
           </button>
@@ -1307,7 +1809,9 @@ export function RepoClimbsView({
                     <div className="cl-detail-title-row">
                       <h2>{chosen.name}</h2>
                       <span className={`cl-pill cl-pill-${statusOf(chosen.verdict, chosen).tone}`}>
-                        {chosen.running ? <i className="cl-pulse" /> : null}
+                        {chosen.running || chosen.raceLanes?.some((l) => l.status === "running") ? (
+                          <i className="cl-pulse" />
+                        ) : null}
                         {statusOf(chosen.verdict, chosen).label}
                       </span>
                     </div>
@@ -1370,6 +1874,24 @@ export function RepoClimbsView({
                   <p>{plainSummary(chosen)}</p>
                   {chosen.goal ? <p className="cl-goal"><strong>Goal:</strong> {chosen.goal}</p> : null}
                 </div>
+
+                {chosen.status === "active" ? <SplitTelemetryStrip climb={chosen} /> : null}
+
+                {chosen.status === "active" ? (
+                  <ParallelRaceTrack
+                    climb={chosen}
+                    selectedSource={chosenLogSource}
+                    onSelectSource={setChosenLogSource}
+                  />
+                ) : null}
+
+                {chosen.status === "active" ? (
+                  <LiveActivityTail
+                    climb={chosen}
+                    selectedSource={chosenLogSource}
+                    onSelectSource={setChosenLogSource}
+                  />
+                ) : null}
 
                 {chosen.status === "prepared" ? (
                   <div className="cl-section">
