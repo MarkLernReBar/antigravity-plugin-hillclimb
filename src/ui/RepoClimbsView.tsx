@@ -257,6 +257,9 @@ function progressPct(climb: ScannedClimb): number | null {
 
 function plainSummary(climb: ScannedClimb): string {
   if (climb.status === "prepared") {
+    if (climb.running) {
+      return "climb.py init is measuring the baseline score right now (live progress streams below). Once baseline finishes, the full 3-split telemetry, chart, and parallel race track will appear automatically.";
+    }
     return "This agent is building the test/benchmark inputs before starting the scored loop. Once it runs climb.py init, the baseline score and every edit it tries will stream in here automatically.";
   }
   const verb = climb.direction === "min" ? "down" : "up";
