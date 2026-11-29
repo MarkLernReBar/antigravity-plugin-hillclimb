@@ -1008,21 +1008,21 @@ def cmd_init(args):
     val_score = None
     val_seconds = 0.0
     run_log = folder / "running.log"
-    _reset_run_log(folder)
+    _reset_run_log(run_log)
     init_idea = f"Baseline: {args.goal[:180]}"
     init_started = _set_running(folder, "init", phase="check", idea=init_idea)
-    _append_run_log(folder, f"▸ init {args.name}: scoring dev baseline check...")
+    _append_run_log(run_log, f"▸ init {args.name}: scoring dev baseline check...")
     try:
         dev_score, spread, dev_seconds = measure(
             args.check, args.runs, args.timeout, folder / "best.txt", args.score, mode, env=cache_env, log_path=run_log
         )
-        _append_run_log(folder, f"✓ dev baseline={dev_score} ({dev_seconds:.1f}s)")
+        _append_run_log(run_log, f"✓ dev baseline={dev_score} ({dev_seconds:.1f}s)")
         if val_cmd:
             _set_running(folder, "init", phase="val", idea=init_idea, started_at=init_started)
-            _append_run_log(folder, "● blind val split running (aggregate-only; per-case stdout suppressed)...")
+            _append_run_log(run_log, "● blind val split running (aggregate-only; per-case stdout suppressed)...")
             no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
             val_score, _, val_seconds = measure([val_cmd], 1, args.timeout, None, None, mode, env=no_cache)
-            _append_run_log(folder, f"✓ blind val baseline={val_score} ({val_seconds:.1f}s)")
+            _append_run_log(run_log, f"✓ blind val baseline={val_score} ({val_seconds:.1f}s)")
         score = select_score({"direction": args.direction, "select_on": sel_mode}, dev_score, val_score)
         seconds = dev_seconds + val_seconds
         if args.paired and score == 0:
@@ -1030,12 +1030,12 @@ def cmd_init(args):
         target = bar(args.target, score, args.direction)
         if args.guard:
             _set_running(folder, "init", phase="guards", idea=init_idea, started_at=init_started)
-            _append_run_log(folder, f"▸ running {len(args.guard)} pre-climb regression guard(s)...")
+            _append_run_log(run_log, f"▸ running {len(args.guard)} pre-climb regression guard(s)...")
         failed = failing_guards(args.guard or [], args.timeout, env=cache_env, log_path=run_log)
         if failed:
-            _append_run_log(folder, f"✗ guard failed: {failed[0]}")
+            _append_run_log(run_log, f"✗ guard failed: {failed[0]}")
             raise Fail(f"A guard already fails before the climb starts: {failed[0]}\n{failed[1]}")
-        _append_run_log(folder, f"✓ baseline ready: score={score} ({seconds:.1f}s)")
+        _append_run_log(run_log, f"✓ baseline ready: score={score} ({seconds:.1f}s)")
     finally:
         _clear_running(folder)
         cache_path.unlink(missing_ok=True)
