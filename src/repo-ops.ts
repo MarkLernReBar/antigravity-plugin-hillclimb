@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { HillClimbError } from "./errors.js";
 import {
+  bundledEngineFiles,
   bundledKitFiles,
   climbCommand,
   engineDir,
@@ -287,9 +288,10 @@ export function installEngine(repoPath: string): {
     }
   }
 
-  for (const name of ENGINE_FILES) {
-    writeLocalFile(engineFile(repoPath, name as EngineFile), readEngineSource(name));
-    wrote.push(engineFile(repoPath, name as EngineFile));
+  for (const file of bundledEngineFiles()) {
+    const path = joinPath(target, file.path);
+    writeLocalFile(path, file.content);
+    wrote.push(path);
   }
 
   for (const kit of bundledKitFiles()) {

@@ -29,6 +29,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+_ENGINE_DIR = str(Path(__file__).resolve().parent)
+if _ENGINE_DIR not in sys.path:
+    sys.path.insert(0, _ENGINE_DIR)
+from hc import sandbox as hc_sandbox  # noqa: E402
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 NUMBER = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
@@ -48,7 +52,7 @@ FILE_LIMIT = 512_000
 KIT_LIMIT = 2_000_000
 COMMIT_LIMIT = 10_000_000
 STATE_WARN = 200_000_000
-KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
+KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "holdout_vault", "holdout_budget", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
 LEGACY_SCORE_MODE = "failure-count"
 SCORE_MODES = ("numeric", LEGACY_SCORE_MODE)
 SELECT_MODES = ("dev", "val", "min")
@@ -948,12 +952,48 @@ def measure_val(card, cwd=None):
     return val_score, seconds
 
 
-def run_holdout(folder, card, reason):
+def _vault_dir_for(card):
+    raw = card.get("holdout_vault")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    if card.get("holdout_budget") is not None:
+        return hc_sandbox.default_vault_dir(repo(), card["name"])
+    return None
+
+
+def run_holdout(folder, card, reason, charge_budget=True):
     if not card["holdout"]:
         return None
-    no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
-    score, _, _ = measure([card["holdout"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache)
+    vault_dir = _vault_dir_for(card)
+    receipt = None
+    if vault_dir is not None:
+        commit_sha = card.get("best", {}).get("commit") or git("rev-parse", "HEAD")
+        def _parse_out(stdout_text):
+            return read_score(
+                subprocess.CompletedProcess(args=card["holdout"], returncode=0, stdout=stdout_text, stderr=""),
+                None,
+                score_mode(card),
+            )
+        try:
+            score, receipt = hc_sandbox.run_sandboxed_holdout(
+                repo_root=repo(),
+                holdout_cmd=card["holdout"],
+                vault_dir=vault_dir,
+                budget=card.get("holdout_budget"),
+                timeout=card["timeout"],
+                commit_sha=commit_sha,
+                lock_fingerprint=card.get("fingerprint"),
+                parse_score=_parse_out,
+                charge_budget=charge_budget,
+            )
+        except hc_sandbox.SandboxError as err:
+            raise Fail(str(err)) from None
+    else:
+        no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
+        score, _, _ = measure([card["holdout"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache)
     entry = {"kind": "holdout", "score": score, "visible": card["best"]["score"], "why": reason}
+    if receipt is not None:
+        entry["receipt"] = receipt
     if isinstance(card["best"].get("dev_score"), (int, float)):
         entry["dev_score"] = card["best"]["dev_score"]
     if isinstance(card["best"].get("val_score"), (int, float)):
@@ -1092,6 +1132,8 @@ def cmd_init(args):
         "holdout": args.holdout,
         "holdout_once": bool(args.holdout_once),
         "holdout_every": args.holdout_every,
+        "holdout_vault": str(Path(args.holdout_vault).expanduser().resolve()) if getattr(args, "holdout_vault", None) else None,
+        "holdout_budget": getattr(args, "holdout_budget", None),
         "lock": lock,
         "fingerprint": locked,
         "max_steps": args.max_steps,
@@ -2568,7 +2610,23 @@ def cmd_audit(args):
             "cannot claim victory until fresh blind holdout on current HEAD meets its target."
         )
 
+    receipt_warn = None
+    vault_dir = _vault_dir_for(card)
+    if vault_dir is not None and holdouts:
+        latest_h = holdouts[-1]
+        ok_rec, rec_reason = hc_sandbox.verify_holdout_receipt(
+            vault_dir=vault_dir,
+            receipt=latest_h.get("receipt"),
+            logged_score=latest_h.get("score"),
+            expected_fingerprint=card.get("fingerprint"),
+            expected_commit=card.get("best", {}).get("commit") if since_h == 0 else None,
+        )
+        if not ok_rec:
+            receipt_warn = f"HOLDOUT RECEIPT SIGNATURE INVALID: {rec_reason}."
+
     findings = []
+    if receipt_warn:
+        findings.append(receipt_warn)
     if leaks:
         findings.append(f"CASE-ID LEAK WARNING: {len(leaks)} benchmark identifier(s) found in added production string literals.")
     if ht_unmet_warn:
@@ -2719,7 +2777,7 @@ def cmd_audit(args):
                 print(f"  {idx}. {act}")
         print("Next: run a fresh-context Adversarial Win Audit (read-only research subagent) verifying cross-category generalization against every outcome criterion before confirming or merging.")
     allow_low = getattr(args, "allow_low_transfer", False)
-    if args.strict and (leaks or ht_unmet_warn or overfit_warn or (not allow_low and (low_tr_warn or bloat_warn or plateau_warn))):
+    if args.strict and (receipt_warn or leaks or ht_unmet_warn or overfit_warn or (not allow_low and (low_tr_warn or bloat_warn or plateau_warn))):
         raise Fail(
             "Strict audit failed: resolve case-ID leaks, unmet holdout target, overfit, low-transfer, holdout-plateau, or narrow-heuristic bloat warnings before shipping "
             "(or pass --allow-low-transfer only after explicit human sign-off)."
@@ -3808,6 +3866,10 @@ def parse(argv):
                       help="skip automatic holdout runs on init/try and allow one post-selection holdout read")
     init.add_argument("--holdout-every", type=int,
                       help="auto-run blind holdout checkpoint every N kept steps to catch overfitting mid-climb")
+    init.add_argument("--holdout-vault",
+                      help="external 0700 directory for process-isolated holdout signing key & query budget state")
+    init.add_argument("--holdout-budget", type=int,
+                      help="maximum blind holdout queries allowed across the climb (enforced cryptographically in vault)")
     init.add_argument("--lock", action="append", help="file or folder the climber may not edit")
     init.add_argument("--max-steps", type=int, help="soft limit: past it, steps go on while they still gain")
     init.add_argument("--max-hours", type=float, help="soft limit in hours since init, like --max-steps")

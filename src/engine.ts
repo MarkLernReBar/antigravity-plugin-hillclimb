@@ -119,6 +119,22 @@ export function readEngineSource(name: EngineFile): string {
   throw new Error(`the bundled engine is missing ${name}; reinstall the plugin`);
 }
 
+/** Read all bundled engine scripts, including modular `hc/*.py` helpers. */
+export function bundledEngineFiles(): Array<{ path: string; content: string }> {
+  readEngineSource("climb.py");
+  const root = cachedRoot!;
+  function collect(relative: string): Array<{ path: string; content: string }> {
+    const entries = readdirSync(join(root, relative), { withFileTypes: true });
+    return entries.sort((a, b) => a.name.localeCompare(b.name)).flatMap((entry) => {
+      const path = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isDirectory() && entry.name !== "__pycache__" && !entry.name.startsWith(".")) return collect(path);
+      if (!entry.isFile() || entry.name.startsWith(".") || !entry.name.endsWith(".py")) return [];
+      return [{ path, content: readFileSync(join(root, path), "utf8") }];
+    });
+  }
+  return collect("");
+}
+
 /** Install the released kit scripts and examples alongside the checkout's private engine. */
 export function bundledKitFiles(): Array<{ path: string; content: string }> {
   // Resolving the engine locates assets in both the source and built layouts.

@@ -28,7 +28,7 @@
 //             carries `val_score`, and a candidate's score is its best trial's
 //             median replicate.
 
-import { bundledKitFiles, ENGINE_FILES, readEngineSource } from "./engine.js";
+import { bundledEngineFiles, bundledKitFiles } from "./engine.js";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -876,8 +876,8 @@ function repoRecipe(args: {
     // the current holdout score — never the stale baseline on the left of the arrow.
     scorePattern: "Holdout (?:(?:-?[0-9.eE+-]+)\\s*->\\s*)?(-?[0-9.eE+-]+)",
   });
-  const files: RecipeFile[] = ENGINE_FILES.map(name => ({
-    path: `.hill-climb/engine/${name}`, content: readEngineSource(name), executable: true,
+  const files: RecipeFile[] = bundledEngineFiles().map(file => ({
+    path: `.hill-climb/engine/${file.path}`, content: file.content, executable: file.path === "climb.py" || file.path === "judge.py",
   }));
   const commands = [rig.preflight, ...rig.check, ...rig.guard, rig.holdout];
   if (commands.some(command => command?.includes(".hill-climb/kits/"))) {
