@@ -6,6 +6,7 @@ import { scanProjectClimbs } from "./repo-ops.js";
 import { computeInsights } from "./insights.js";
 import { exportShareableReport, generateArtifactFromTemplate, type ArtifactTemplateId } from "./artifacts.js";
 import { ingestAlert } from "./hooks.js";
+import { ingestProductionFailure } from "./production-feedback.js";
 
 function isHumanDecision(action: Action): boolean {
   return (
@@ -209,6 +210,29 @@ export function startLoopbackServer(
         }
         repo.act(projectId, parsed, { actor: String(body.actor ?? "rest-api"), via: "rest" });
         sendJson(res, 200, { ok: true, projectId, inbox: repo.view(projectId).inbox });
+        return;
+      }
+
+      if (method === "POST" && resource === "failures") {
+        const body = await readJsonBody(req);
+        const result = ingestProductionFailure(repo, {
+          project: projectId,
+          outcomeKey: String(body.outcomeKey ?? body.key ?? ""),
+          criterionIds: Array.isArray(body.criterionIds) ? body.criterionIds.map(String) : undefined,
+          traceId: String(body.traceId ?? `trace-${Date.now()}`),
+          title: String(body.title ?? "Production regression"),
+          input: body.input ?? null,
+          expectedBehavior: String(body.expectedBehavior ?? ""),
+          actualError: String(body.actualError ?? ""),
+          severity:
+            body.severity === "critical" || body.severity === "error" || body.severity === "warning"
+              ? body.severity
+              : "error",
+          source: String(body.source ?? "rest:prod"),
+          track: typeof body.track === "string" ? body.track : "main",
+          actor: "rest-failure",
+        });
+        sendJson(res, 201, result);
         return;
       }
 

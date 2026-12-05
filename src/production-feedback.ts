@@ -1,0 +1,149 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Repository } from "./repository.js";
+import { redactSecrets } from "./state.js";
+
+export interface ProductionFailureInput {
+  project: string;
+  outcomeKey: string;
+  criterionIds?: string[];
+  traceId: string;
+  title: string;
+  input: unknown;
+  expectedBehavior: string;
+  actualError: string;
+  severity?: "critical" | "error" | "warning";
+  source?: string;
+  track?: string;
+  actor?: string;
+}
+
+export interface ProductionFailureResult {
+  fixturePath: string;
+  evidenceId: string;
+  outcomeSignal: string;
+  suggestedGuardCommand: string;
+}
+
+const SENSITIVE_KEY_RE =
+  /(?:^|[-_])(?:token|secret|password|passwd|passphrase|credential|cookie|bearer|auth|authorization|session|signature|sig|private)(?:[-_]|$)|(?:api|access|refresh|client|signing|encryption)[-_]?key/i;
+
+const SECRET_VALUE_PATTERNS: RegExp[] = [
+  /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{8,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi,
+];
+
+function redactStringValue(text: string): string {
+  let out = redactSecrets(text);
+  for (const re of SECRET_VALUE_PATTERNS) {
+    out = out.replace(re, "[REDACTED]");
+  }
+  return out;
+}
+
+function deepRedact(value: unknown, depth = 0): unknown {
+  if (depth > 16) return "[TRUNCATED]";
+  if (typeof value === "string") return redactStringValue(value);
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => deepRedact(item, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_KEY_RE.test(k)) {
+      out[k] = "[REDACTED]";
+    } else {
+      out[k] = deepRedact(v, depth + 1);
+    }
+  }
+  return out;
+}
+
+function safeSegment(raw: string, fallback: string): string {
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+  return cleaned.length > 0 ? cleaned.slice(0, 80) : fallback;
+}
+
+export function ingestProductionFailure(
+  repo: Repository,
+  failure: ProductionFailureInput,
+): ProductionFailureResult {
+  const projectInfo = repo.getProject(failure.project);
+  if (!projectInfo || !projectInfo.directory) {
+    throw new Error(`Project ${failure.project} has no registered repository directory`);
+  }
+  const track = failure.track ?? "main";
+  const snapBefore = repo.view(failure.project, track);
+  const outcomeNode = snapBefore.outcomes.find((item) => item.key === failure.outcomeKey);
+  if (!outcomeNode) {
+    throw new Error(`Outcome ${failure.outcomeKey} not found in project ${failure.project}`);
+  }
+  const version = outcomeNode.version;
+  const criterionIds =
+    failure.criterionIds && failure.criterionIds.length > 0
+      ? failure.criterionIds
+      : outcomeNode.criteria.slice(0, 1).map((c) => c.id);
+
+  const safeOutcome = safeSegment(failure.outcomeKey, "outcome");
+  const safeTrace = safeSegment(failure.traceId, "trace");
+  const regressionsDir = join(projectInfo.directory, ".hill-climb", "regressions", safeOutcome);
+  mkdirSync(regressionsDir, { recursive: true });
+  const fixturePath = join(regressionsDir, `${safeTrace}.json`);
+
+  const fixturePayload = {
+    schema: "hc-regression-fixture/1",
+    project: failure.project,
+    outcomeKey: failure.outcomeKey,
+    criterionIds,
+    traceId: safeTrace,
+    severity: failure.severity ?? "error",
+    source: redactStringValue(failure.source ?? "production"),
+    title: redactStringValue(failure.title),
+    input: deepRedact(failure.input),
+    expectedBehavior: redactStringValue(failure.expectedBehavior),
+    actualError: redactStringValue(failure.actualError),
+    recordedAt: new Date().toISOString(),
+  };
+  writeFileSync(fixturePath, JSON.stringify(fixturePayload, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+
+  const relFixture = `.hill-climb/regressions/${safeOutcome}/${safeTrace}.json`;
+  const evidenceText = [
+    `[${fixturePayload.severity.toUpperCase()}] ${fixturePayload.title}`,
+    `trace=${safeTrace}`,
+    `expected=${fixturePayload.expectedBehavior}`,
+    `actual=${fixturePayload.actualError}`,
+    `fixture=${relFixture}`,
+  ].join(" | ");
+
+  repo.act(
+    failure.project,
+    {
+      op: "add_evidence",
+      key: failure.outcomeKey,
+      version,
+      kind: "denies",
+      criterionIds,
+      track,
+      source: fixturePayload.source,
+      text: evidenceText,
+    },
+    { actor: failure.actor ?? "production-feedback", via: "hook" },
+  );
+
+  const snapAfter = repo.view(failure.project, track);
+  const updated = snapAfter.ranked.find((item) => item.key === failure.outcomeKey);
+  const outcomeSignal = updated?.signal ?? "broken";
+  const outcomeEvidence = snapAfter.evidence.filter((e) => e.key === failure.outcomeKey);
+  const latestEvidence = outcomeEvidence[outcomeEvidence.length - 1];
+  const evidenceId = latestEvidence?.id ?? `ev-${safeTrace}`;
+  const suggestedGuardCommand = `python3 .hill-climb/engine/climb.py relock --why "lock production regression ${safeTrace}" # lock fixture: ${relFixture}`;
+
+  return {
+    fixturePath,
+    evidenceId,
+    outcomeSignal,
+    suggestedGuardCommand,
+  };
+}

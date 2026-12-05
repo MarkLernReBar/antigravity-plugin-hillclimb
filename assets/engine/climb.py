@@ -34,6 +34,7 @@ if _ENGINE_DIR not in sys.path:
     sys.path.insert(0, _ENGINE_DIR)
 from hc import adversarial as hc_adversarial  # noqa: E402
 from hc import archive as hc_archive  # noqa: E402
+from hc import attest as hc_attest  # noqa: E402
 from hc import pareto as hc_pareto  # noqa: E402
 from hc import sandbox as hc_sandbox  # noqa: E402
 from hc import stats as hc_stats  # noqa: E402
@@ -4213,6 +4214,112 @@ def cmd_archive(args):
         return
 
 
+def cmd_attest(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    log = rows(folder)
+    holdouts = [r for r in log if r["kind"] == "holdout"]
+    since_h = kept_since_holdout(log)
+    ht_met_now = holdout_reached(card, holdouts, log) if card.get("holdout_target") is not None else None
+    head_sha = git("rev-parse", "HEAD")
+
+    # Compute strict integrity flags consistent with cmd_audit --strict
+    leaks = scan_case_id_leaks(card, folder)
+    overfit_warn = holdout_transfer_warning(card, holdouts)
+    low_tr_warn = low_transfer_warning(card, holdouts, min_ratio=LOW_TRANSFER_RATIO)
+    gen_stats = audit_diff_generalization(card)
+    trajectory = holdout_transfer_trajectory(card, holdouts)
+    plateau_warn = trajectory["plateau_warning"]
+    h_gain = (
+        ((holdouts[-1]["score"] - holdouts[0]["score"]) if card["direction"] == "max" else (holdouts[0]["score"] - holdouts[-1]["score"]))
+        if len(holdouts) >= 2
+        else None
+    )
+    win_dev_gain = (card["best"]["score"] - card["baseline"]) if card["direction"] == "max" else (card["baseline"] - card["best"]["score"])
+    if len(holdouts) >= 2:
+        v0, v1 = holdouts[0].get("visible"), holdouts[-1].get("visible")
+        if isinstance(v0, (int, float)) and isinstance(v1, (int, float)) and abs(v1 - v0) > 1e-9:
+            win_dev_gain = (v1 - v0) if card["direction"] == "max" else (v0 - v1)
+    transfer_ratio = round(h_gain / win_dev_gain, 3) if (h_gain is not None and win_dev_gain > 1e-9) else None
+    bloat_warn = (
+        transfer_ratio is not None
+        and transfer_ratio < 0.40
+        and (gen_stats["added_regexes"] >= 12 or gen_stats["added_prod_lines"] >= 1200)
+    )
+    ht_unmet_warn = (card.get("holdout_target") is not None and not ht_met_now)
+    lock_bad = bool(card.get("lock") and fingerprint(card["lock"]) != card.get("fingerprint"))
+    receipt_warn = None
+    vault_dir = _vault_dir_for(card)
+    if vault_dir is not None and holdouts:
+        latest_h = holdouts[-1]
+        ok_rec, rec_reason = hc_sandbox.verify_holdout_receipt(
+            vault_dir=vault_dir,
+            receipt=latest_h.get("receipt"),
+            logged_score=latest_h.get("score"),
+            expected_fingerprint=card.get("fingerprint"),
+            expected_commit=card.get("best", {}).get("commit") if since_h == 0 else None,
+        )
+        if not ok_rec:
+            receipt_warn = rec_reason
+
+    strict_findings = []
+    if lock_bad:
+        strict_findings.append("locked files modified")
+    if receipt_warn:
+        strict_findings.append(f"holdout receipt invalid: {receipt_warn}")
+    if leaks:
+        strict_findings.append(f"{len(leaks)} case-ID leak(s)")
+    if ht_unmet_warn:
+        strict_findings.append("holdout target not met")
+    if overfit_warn:
+        strict_findings.append("overfit warning")
+    if not getattr(args, "allow_low_transfer", False):
+        if low_tr_warn:
+            strict_findings.append("low transfer warning")
+        if bloat_warn:
+            strict_findings.append("narrow heuristic bloat warning")
+        if plateau_warn:
+            strict_findings.append("holdout plateau warning")
+
+    try:
+        key = hc_attest.resolve_signing_key(card, key_env=args.key_env)
+    except ValueError as exc:
+        raise Fail(str(exc))
+
+    payload = {
+        "repo": repo().name,
+        "climb": card["name"],
+        "branch": card.get("branch"),
+        "commit_sha": head_sha,
+        "base_sha": card.get("start_commit"),
+        "lock_fingerprint": card.get("fingerprint"),
+        "direction": card.get("direction"),
+        "baseline_score": card.get("baseline"),
+        "best_score": card["best"]["score"],
+        "target": card.get("target"),
+        "holdout_score": holdouts[-1]["score"] if holdouts else None,
+        "holdout_target": card.get("holdout_target"),
+        "holdout_target_met": ht_met_now,
+        "kept_since_holdout": since_h,
+        "strict_audit_clean": len(strict_findings) == 0,
+        "audit_findings_count": len(strict_findings),
+        "audit_findings": strict_findings,
+    }
+    signed = hc_attest.sign_attestation(payload, key)
+    out_path = Path(args.out).expanduser().resolve() if args.out else (folder / "attestation.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
+    if getattr(args, "json", False):
+        print(json.dumps(signed, indent=2))
+    else:
+        print(
+            f"Signed attestation written: {out_path} "
+            f"(commit={head_sha[:8]}, best={number(card['best']['score'])}, "
+            f"holdout={number(holdouts[-1]['score']) if holdouts else 'n/a'}, "
+            f"strict_audit_clean={signed['strict_audit_clean']})"
+        )
+
+
 def cmd_telemetry(args):
     folder = resolve(args.name)
     card = load(folder)
@@ -4565,6 +4672,13 @@ def parse(argv):
     tel = sub.add_parser("telemetry", help="inspect structured per-case telemetry, flaky quarantine, failure clusters, and complementary lanes")
     tel.add_argument("name", nargs="?")
     tel.add_argument("--json", action="store_true", help="print structured JSON telemetry summary")
+
+    att = sub.add_parser("attest", help="emit an HMAC-SHA256 signed PR attestation (hc-attest/1) for CI verification")
+    att.add_argument("name", nargs="?")
+    att.add_argument("--out", help="destination path for signed attestation JSON (default: .hill-climb/<name>/attestation.json)")
+    att.add_argument("--key-env", default="HILLCLIMB_ATTEST_KEY", help="environment variable holding HMAC signing key")
+    att.add_argument("--allow-low-transfer", action="store_true", help="human-approved override matching audit --allow-low-transfer")
+    att.add_argument("--json", action="store_true", help="print signed attestation JSON to stdout")
     return parser.parse_args(argv)
 
 
@@ -4589,7 +4703,7 @@ def main(argv=None):
                 home = Path(".hill-climb/home")
                 if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
                     os.chdir(home.read_text().strip())
-            needs_global_lock = args.command not in ("status", "list", "kits", "audit", "telemetry", "preflight-adversarial", "check-invariance") and not (
+            needs_global_lock = args.command not in ("status", "list", "kits", "audit", "telemetry", "attest", "preflight-adversarial", "check-invariance") and not (
                 args.command == "race" and getattr(args, "race_action", None) in ("check", "status", "graft")
             ) and not (
                 args.command == "archive" and getattr(args, "archive_action", None) == "list"
@@ -4604,7 +4718,7 @@ def main(argv=None):
             "init": cmd_init, "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
             "raise": cmd_raise, "relock": cmd_relock, "review": cmd_review, "budget": cmd_budget, "drop": cmd_drop, "list": cmd_list,
             "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse, "check-noise": cmd_check_noise, "audit": cmd_audit, "race": cmd_race,
-            "archive": cmd_archive, "pareto": cmd_pareto, "telemetry": cmd_telemetry,
+            "archive": cmd_archive, "pareto": cmd_pareto, "telemetry": cmd_telemetry, "attest": cmd_attest,
             "preflight-adversarial": cmd_preflight_adversarial, "check-invariance": cmd_check_invariance,
         }
         try:

@@ -1,0 +1,26 @@
+name: Hill Climb Attestation Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  verify-hillclimb-attestation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify signed Hill Climb attestation
+        env:
+          HILLCLIMB_ATTEST_KEY: ${{ secrets.HILLCLIMB_ATTEST_KEY }}
+        run: |
+          node assets/ci/verify-attestation.mjs \
+            --attestation "${{ vars.HILLCLIMB_ATTESTATION_PATH || '.hill-climb/attestation.json' }}" \
+            --commit "${{ github.event.pull_request.head.sha }}" \
+            --require-holdout
