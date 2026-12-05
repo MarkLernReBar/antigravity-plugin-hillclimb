@@ -588,6 +588,26 @@ export interface ScannedClimbHealth {
   branchWarning: string | null;
 }
 
+export interface ParetoObjectiveSpec {
+  name: string;
+  direction: "min" | "max";
+}
+
+export interface ParetoFrontierPoint {
+  step: number;
+  commit: string | null;
+  tree: string | null;
+  idea: string | null;
+  values: Record<string, number>;
+}
+
+export interface ScannedParetoFront {
+  objectives: ParetoObjectiveSpec[];
+  reference: Record<string, number>;
+  hypervolume: number;
+  frontier: ParetoFrontierPoint[];
+}
+
 export interface ScannedClimb {
   id: string;
   name: string;
@@ -648,6 +668,7 @@ export interface ScannedClimb {
   transferRatio?: number | null;
   health?: ScannedClimbHealth;
   breakdown?: ClimbBreakdown | null;
+  paretoFront?: ScannedParetoFront | null;
   hasBestOutput?: boolean;
   hasLastOutput?: boolean;
 }
@@ -661,6 +682,49 @@ export interface ScannedProjectClimbs {
   archivedCount: number;
   climbs: ScannedClimb[];
   warnings: string[];
+}
+
+function readParetoFront(climbDir: string): ScannedParetoFront | null {
+  try {
+    const raw = JSON.parse(readFileSync(joinPath(climbDir, "pareto.json"), "utf8")) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.frontier)) return null;
+    const objectives: ParetoObjectiveSpec[] = Array.isArray(raw.objectives)
+      ? raw.objectives
+          .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+          .map((o): ParetoObjectiveSpec => ({
+            name: String(o.name ?? ""),
+            direction: o.direction === "min" ? "min" : "max",
+          }))
+          .filter((o) => o.name.length > 0)
+      : [];
+    const frontier: ParetoFrontierPoint[] = raw.frontier
+      .filter((pt): pt is Record<string, unknown> => Boolean(pt && typeof pt === "object"))
+      .map((pt) => {
+        const vals: Record<string, number> = {};
+        if (pt.values && typeof pt.values === "object") {
+          for (const [k, v] of Object.entries(pt.values as Record<string, unknown>)) {
+            if (typeof v === "number" && Number.isFinite(v)) vals[k] = v;
+          }
+        }
+        return {
+          step: typeof pt.step === "number" ? pt.step : 0,
+          commit: typeof pt.commit === "string" ? pt.commit : null,
+          tree: typeof pt.tree === "string" ? pt.tree : null,
+          idea: typeof pt.idea === "string" ? redactSecrets(pt.idea) : null,
+          values: vals,
+        };
+      });
+    const reference: Record<string, number> = {};
+    if (raw.reference && typeof raw.reference === "object") {
+      for (const [k, v] of Object.entries(raw.reference as Record<string, unknown>)) {
+        if (typeof v === "number" && Number.isFinite(v)) reference[k] = v;
+      }
+    }
+    const hypervolume = typeof raw.hypervolume === "number" && Number.isFinite(raw.hypervolume) ? raw.hypervolume : 0;
+    return { objectives, reference, hypervolume, frontier };
+  } catch {
+    return null;
+  }
 }
 
 function statMtimeMs(path: string): number {
@@ -1429,6 +1493,7 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
           branchWarning,
         },
         breakdown,
+        paretoFront: readParetoFront(climbDir),
         hasBestOutput,
         hasLastOutput,
       });
