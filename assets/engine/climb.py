@@ -33,6 +33,7 @@ _ENGINE_DIR = str(Path(__file__).resolve().parent)
 if _ENGINE_DIR not in sys.path:
     sys.path.insert(0, _ENGINE_DIR)
 from hc import sandbox as hc_sandbox  # noqa: E402
+from hc import stats as hc_stats  # noqa: E402
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 NUMBER = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
@@ -52,7 +53,7 @@ FILE_LIMIT = 512_000
 KIT_LIMIT = 2_000_000
 COMMIT_LIMIT = 10_000_000
 STATE_WARN = 200_000_000
-KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "holdout_vault", "holdout_budget", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
+KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "holdout_vault", "holdout_budget", "stat_test", "alpha", "race_early_stop", "auto_min_gain", "thresholdout", "thresholdout_tol", "thresholdout_noise", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
 LEGACY_SCORE_MODE = "failure-count"
 SCORE_MODES = ("numeric", LEGACY_SCORE_MODE)
 SELECT_MODES = ("dev", "val", "min")
@@ -458,13 +459,16 @@ def read_score(result, pattern, mode=LEGACY_SCORE_MODE):
     return score
 
 
-def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE_MODE, env=None, cwd=None, log_path=None, log_prefix=""):
+def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE_MODE, env=None, cwd=None, log_path=None, log_prefix="", early_stop=None, meta_out=None):
     patterns = patterns or [None]
     if len(patterns) not in (1, len(checks)):
         raise Fail(f"Give one --score for all checks, or one per check: {len(patterns)} for {len(checks)} checks.")
     patterns = patterns * len(checks) if len(patterns) == 1 else patterns
     scores, seconds = [], []
-    for attempt in range(runs + (runs > 1)):
+    use_early_stop = early_stop is not None and runs >= 3
+    total_attempts = runs if use_early_stop else (runs + (runs > 1))
+    early_stopped = False
+    for attempt in range(total_attempts):
         start = time.monotonic()
         outcomes = _together(checks, timeout, env=env, cwd=cwd, log_path=log_path, log_prefix=log_prefix)
         seconds.append(time.monotonic() - start)
@@ -485,10 +489,20 @@ def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE
         score = sum(values)
         if not math.isfinite(score):
             raise Fail(f"the checks add up to {score!r}, which is not a finite number")
-        if runs > 1 and attempt == 0:
+        if not use_early_stop and runs > 1 and attempt == 0:
             seconds.pop()
             continue
         scores.append(score)
+        if use_early_stop and len(scores) >= 2 and len(scores) < runs:
+            incumbent, direction, min_gain_val = early_stop
+            if hc_stats.should_early_stop(scores, incumbent, direction, min_gain_val):
+                early_stopped = True
+                break
+    if isinstance(meta_out, dict):
+        meta_out["samples"] = list(scores)
+        meta_out["early_stopped"] = early_stopped
+        meta_out["runs_completed"] = len(scores)
+        meta_out["runs_saved"] = max(0, runs - len(scores)) if early_stopped else 0
     return statistics.median(scores), max(scores) - min(scores), sum(seconds) / len(seconds)
 
 
@@ -966,16 +980,20 @@ def run_holdout(folder, card, reason, charge_budget=True):
         return None
     vault_dir = _vault_dir_for(card)
     receipt = None
+    use_thresholdout = bool(card.get("thresholdout")) and reason != "baseline"
+    thresholdout_triggered = None
+    commit_sha = card.get("best", {}).get("commit") or git("rev-parse", "HEAD")
+
+    def _parse_out(stdout_text):
+        return read_score(
+            subprocess.CompletedProcess(args=card["holdout"], returncode=0, stdout=stdout_text, stderr=""),
+            None,
+            score_mode(card),
+        )
+
     if vault_dir is not None:
-        commit_sha = card.get("best", {}).get("commit") or git("rev-parse", "HEAD")
-        def _parse_out(stdout_text):
-            return read_score(
-                subprocess.CompletedProcess(args=card["holdout"], returncode=0, stdout=stdout_text, stderr=""),
-                None,
-                score_mode(card),
-            )
         try:
-            score, receipt = hc_sandbox.run_sandboxed_holdout(
+            raw_score, raw_receipt = hc_sandbox.run_sandboxed_holdout(
                 repo_root=repo(),
                 holdout_cmd=card["holdout"],
                 vault_dir=vault_dir,
@@ -984,16 +1002,38 @@ def run_holdout(folder, card, reason, charge_budget=True):
                 commit_sha=commit_sha,
                 lock_fingerprint=card.get("fingerprint"),
                 parse_score=_parse_out,
-                charge_budget=charge_budget,
+                charge_budget=(False if use_thresholdout else charge_budget),
             )
+            if use_thresholdout:
+                tol = float(card.get("thresholdout_tol") if card.get("thresholdout_tol") is not None else 0.02)
+                sigma = float(card.get("thresholdout_noise") if card.get("thresholdout_noise") is not None else 0.01)
+                score, thresholdout_triggered = hc_stats.thresholdout_release(card["best"]["score"], raw_score, tol=tol, sigma=sigma)
+                receipt = hc_sandbox.record_vault_receipt(
+                    vault_dir=vault_dir,
+                    budget=card.get("holdout_budget"),
+                    commit_sha=commit_sha,
+                    lock_fingerprint=card.get("fingerprint"),
+                    score=score,
+                    charge_budget=bool(thresholdout_triggered and charge_budget),
+                )
+            else:
+                score, receipt = raw_score, raw_receipt
         except hc_sandbox.SandboxError as err:
             raise Fail(str(err)) from None
     else:
         no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
-        score, _, _ = measure([card["holdout"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache)
+        raw_score, _, _ = measure([card["holdout"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache)
+        if use_thresholdout:
+            tol = float(card.get("thresholdout_tol") if card.get("thresholdout_tol") is not None else 0.02)
+            sigma = float(card.get("thresholdout_noise") if card.get("thresholdout_noise") is not None else 0.01)
+            score, thresholdout_triggered = hc_stats.thresholdout_release(card["best"]["score"], raw_score, tol=tol, sigma=sigma)
+        else:
+            score = raw_score
     entry = {"kind": "holdout", "score": score, "visible": card["best"]["score"], "why": reason}
     if receipt is not None:
         entry["receipt"] = receipt
+    if thresholdout_triggered is not None:
+        entry["thresholdout_triggered"] = thresholdout_triggered
     if isinstance(card["best"].get("dev_score"), (int, float)):
         entry["dev_score"] = card["best"]["dev_score"]
     if isinstance(card["best"].get("val_score"), (int, float)):
@@ -1071,9 +1111,11 @@ def cmd_init(args):
     init_idea = f"Baseline: {args.goal[:180]}"
     init_started = _set_running(folder, "init", phase="check", idea=init_idea)
     _append_run_log(run_log, f"▸ init {args.name}: scoring dev baseline check...")
+    init_meta = {}
     try:
         dev_score, spread, dev_seconds = measure(
-            args.check, args.runs, args.timeout, folder / "best.txt", args.score, mode, env=cache_env, log_path=run_log
+            args.check, args.runs, args.timeout, folder / "best.txt", args.score, mode,
+            env=cache_env, log_path=run_log, meta_out=init_meta,
         )
         _append_run_log(run_log, f"✓ dev baseline={dev_score} ({dev_seconds:.1f}s)")
         if val_cmd:
@@ -1110,6 +1152,11 @@ def cmd_init(args):
             git("switch", "-q", "-c", f"climb/{args.name}", cwd=path)
     commit(roots, f"climb({args.name}): add the check")
     base = bases[0]
+    eff_min_gain = args.min_gain
+    if getattr(args, "auto_min_gain", False) and init_meta.get("samples"):
+        existing_gain = threshold(args.min_gain, score)
+        calibrated = hc_stats.auto_min_gain_from_samples(init_meta["samples"], existing=existing_gain)
+        eff_min_gain = str(calibrated)
     card = {
         "name": args.name,
         "goal": args.goal,
@@ -1127,7 +1174,14 @@ def cmd_init(args):
         "holdout_target_text": holdout_target_text,
         "after": args.after,
         "runs": args.runs,
-        "min_gain": args.min_gain,
+        "min_gain": eff_min_gain,
+        "auto_min_gain": bool(getattr(args, "auto_min_gain", False)),
+        "stat_test": getattr(args, "stat_test", None),
+        "alpha": float(getattr(args, "alpha", 0.05) or 0.05),
+        "race_early_stop": bool(getattr(args, "race_early_stop", False)),
+        "thresholdout": bool(getattr(args, "thresholdout", False)),
+        "thresholdout_tol": float(getattr(args, "thresholdout_tol", 0.02) if getattr(args, "thresholdout_tol", None) is not None else 0.02),
+        "thresholdout_noise": float(getattr(args, "thresholdout_noise", 0.01) if getattr(args, "thresholdout_noise", None) is not None else 0.01),
         "timeout": args.timeout,
         "holdout": args.holdout,
         "holdout_once": bool(args.holdout_once),
@@ -1321,14 +1375,24 @@ def cmd_try(args):
         _set_running(folder, "try", phase="check", step=step, idea=args.idea, started_at=started_at)
         _append_run_log(run_log, "● dev check running...")
         val_score = None
+        measure_meta = {}
         try:
             if card.get("paired"):
                 dev_score, row["pair"], dev_seconds = paired(folder, card, cache_env=cache_env)
             else:
+                es_cfg = (
+                    (best, card["direction"], threshold(card["min_gain"], best))
+                    if card.get("race_early_stop") and card["runs"] >= 3 and not args.fix
+                    else None
+                )
                 dev_score, _, dev_seconds = measure(
                     card["check"], card["runs"], card["timeout"], folder / "last.txt",
                     card["score"], score_mode(card), env=cache_env, log_path=run_log, log_prefix="dev    ",
+                    early_stop=es_cfg, meta_out=measure_meta,
                 )
+            if measure_meta.get("early_stopped"):
+                row["early_stopped"] = True
+                row["runs_saved"] = measure_meta.get("runs_saved", 0)
             _append_run_log(run_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
             val_seconds = 0.0
             if card.get("val"):
@@ -1362,12 +1426,40 @@ def cmd_try(args):
         accept_drop = bool(getattr(args, "accept_drop", False))
         if accept_drop and not args.fix:
             raise Fail("--accept-drop requires --fix (reserved for human-approved anti-exploit / correctness fixes).")
-        if not (better(card, score, best) or (args.fix and (held or accept_drop))):
+        stat_rejected = None
+        if (
+            not args.fix
+            and card.get("stat_test")
+            and better(card, score, best)
+            and (folder / "best.txt").is_file()
+            and (folder / "last.txt").is_file()
+        ):
+            stat_res = hc_stats.run_stat_test(
+                card["stat_test"],
+                (folder / "best.txt").read_text(encoding="utf-8", errors="replace"),
+                (folder / "last.txt").read_text(encoding="utf-8", errors="replace"),
+                card["direction"],
+                alpha=float(card.get("alpha", 0.05) or 0.05),
+            )
+            row["stat_test"] = stat_res
+            if stat_res.get("sufficient") and not stat_res.get("significant"):
+                ci_part = (
+                    f", 95% CI [{number(stat_res['ci_low'])}, {number(stat_res['ci_high'])}]"
+                    if "ci_low" in stat_res
+                    else ""
+                )
+                stat_rejected = (
+                    f"stat test ({stat_res['method']}) not significant "
+                    f"(p={stat_res['p_value']:.4f} > alpha={card.get('alpha', 0.05)}{ci_part}, n={stat_res['n']})"
+                )
+        if stat_rejected or not (better(card, score, best) or (args.fix and (held or accept_drop))):
             delta_block, delta_summary = diff_check_outputs(folder / "best.txt", folder / "last.txt", card["direction"])
             if delta_summary:
                 row["delta_summary"] = delta_summary
             undo(card)
-            if args.fix:
+            if stat_rejected:
+                reason = stat_rejected
+            elif args.fix:
                 reason = "score got worse"
             elif strictly_better:
                 delta = abs(score - best)
@@ -1376,7 +1468,7 @@ def cmd_try(args):
             else:
                 reason = "no gain"
             logged = append(folder, {**row, "result": "undone", "why": reason})
-            extra = f"  [{reason}]" if strictly_better and not args.fix else ""
+            extra = f"  [{reason}]" if (stat_rejected or (strictly_better and not args.fix)) else ""
             split_info = _split_tag(card, dev_score, val_score)
             print(f"step {step} undone  {number(score)} (best {number(best)}){split_info}  {args.idea}{extra}\nOutput: {folder / 'last.txt'}")
             if delta_block:
@@ -3870,6 +3962,20 @@ def parse(argv):
                       help="external 0700 directory for process-isolated holdout signing key & query budget state")
     init.add_argument("--holdout-budget", type=int,
                       help="maximum blind holdout queries allowed across the climb (enforced cryptographically in vault)")
+    init.add_argument("--stat-test", choices=["bootstrap", "permutation"],
+                      help="require paired case-level statistical significance before keeping a gain")
+    init.add_argument("--alpha", type=float, default=0.05,
+                      help="significance threshold for --stat-test (default: 0.05)")
+    init.add_argument("--race-early-stop", action="store_true",
+                      help="F-Race early stopping: halt remaining repeats when a candidate is clearly losing")
+    init.add_argument("--auto-min-gain", action="store_true",
+                      help="auto-calibrate --min-gain floor from baseline repeat noise (2 * noise_std)")
+    init.add_argument("--thresholdout", action="store_true",
+                      help="enable Dwork et al. Thresholdout reusable holdout release")
+    init.add_argument("--thresholdout-tol", type=float, default=0.02,
+                      help="Thresholdout dev-vs-holdout agreement tolerance (default: 0.02)")
+    init.add_argument("--thresholdout-noise", type=float, default=0.01,
+                      help="Thresholdout Laplace noise scale sigma (default: 0.01)")
     init.add_argument("--lock", action="append", help="file or folder the climber may not edit")
     init.add_argument("--max-steps", type=int, help="soft limit: past it, steps go on while they still gain")
     init.add_argument("--max-hours", type=float, help="soft limit in hours since init, like --max-steps")
