@@ -1739,10 +1739,19 @@ export function summarize(files: ClimbFiles, recentLimit = 15, now = Date.now())
   const holdoutTarget = typeof card.holdout_target === "number" && Number.isFinite(card.holdout_target) ? card.holdout_target : null;
   const devTargetReached =
     card.target !== null && (card.direction === "max" ? card.best.score >= card.target : card.best.score <= card.target);
+  let lastHoldoutRowIdx = -1;
+  for (let i = 0; i < rows.length; i += 1) {
+    if (rows[i]?.kind === "holdout") lastHoldoutRowIdx = i;
+  }
+  const keptSinceLastHoldout =
+    lastHoldoutRowIdx < 0
+      ? kept.length
+      : rows.slice(lastHoldoutRowIdx + 1).filter((row) => row.kind === "step" && row.result === "kept").length;
   const holdoutTargetMet: boolean | null =
     holdoutTarget === null
       ? null
       : holdouts.length > 0 &&
+        keptSinceLastHoldout === 0 &&
         (card.direction === "max"
           ? holdouts[holdouts.length - 1]!.score >= holdoutTarget
           : holdouts[holdouts.length - 1]!.score <= holdoutTarget);

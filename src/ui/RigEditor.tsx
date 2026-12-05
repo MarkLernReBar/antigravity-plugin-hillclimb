@@ -188,6 +188,9 @@ export function kitCommands(kit: KitMeta, inputs: KitInputs): KitCommands {
     shellQuote(inputs.candidate),
     '--holdout-candidate',
     shellQuote(inputs.holdoutCandidate),
+    // A kit with a holdout step has a configured holdout manifest; pass it so
+    // preflight validates the real file instead of the default holdout.json.
+    ...(kit.holdout === undefined ? [] : ['--holdout', shellQuote(holdoutPathOf(kit, inputs))]),
   ].join(' ')
   return {
     score,
@@ -320,11 +323,14 @@ export function emptyDraft(engine: 'repo' | 'search'): Draft {
 
 const KIT_DEFAULTS: Record<string, { target: string; minGain: string; runner: string }> = {
   'flow-ux': { target: '8.0', minGain: '0.15', runner: 'run_flows.py' },
-  correctness: { target: '1.0', minGain: '0.01', runner: 'run_eval.py' },
+  // `cases_correct` counts cases (sample baseline 5): the bar is a count, not a ratio.
+  correctness: { target: '10', minGain: '1', runner: 'run_eval.py' },
   retrieval: { target: '0.85', minGain: '0.01', runner: 'run_eval.py' },
-  'agent-outcomes': { target: '0.9', minGain: '0.01', runner: 'run_eval.py' },
+  // `tasks_completed` counts tasks (sample baseline 3): likewise a count.
+  'agent-outcomes': { target: '5', minGain: '1', runner: 'run_eval.py' },
   'latency-cost': { target: '100', minGain: '2%', runner: 'run_bench.py' },
-  tuning: { target: '0.85', minGain: '0.01', runner: 'run_eval.py' },
+  // `validation_objective` is minimised (sample baseline 11.8 ms), so the bar sits below it.
+  tuning: { target: '10', minGain: '0.1', runner: 'run_eval.py' },
 }
 
 function outcomeSlug(key: string): string {

@@ -1282,10 +1282,13 @@ export function createRuntime(repo: Repository, overrides: RuntimeOptions = {}) 
       return refuse(`track ${row.track} is not defined in this tree`);
     }
 
+    // Same-track only: proof measured on one track (e.g. `staging`) must never
+    // deduplicate away a receipt that proves the same text on another track.
     const twin = tree.evidence.find(
       (item) =>
         item.key === row.key &&
         item.version === row.version &&
+        item.track === row.track &&
         item.source === receipt.source &&
         item.text === receipt.text &&
         item.kind === receipt.verdict &&

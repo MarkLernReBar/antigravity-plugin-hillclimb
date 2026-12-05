@@ -270,6 +270,11 @@ async function main(): Promise<number> {
         }
         const activeRepo = ensureRepo();
         const project = activeRepo.resolveProjectId(str(options.project), str(options.dir));
+        if (action.op === "create_outcome" && activeRepo.getSetting(project, "requireApprovalForNewOutcomes") === "true") {
+          throw new HillClimbError("This project requires human approval for new outcomes. Use propose_outcome instead of create_outcome.", {
+            code: "approval_required_for_new_outcome",
+          });
+        }
         activeRepo.act(project, action, { actor: "cli", via: "cli" });
         const view = activeRepo.view(project);
         console.log(
@@ -394,7 +399,8 @@ async function main(): Promise<number> {
           ...existingTree.goals.map((g) => g.key),
           ...existingTree.outcomes.map((o) => o.key),
         ]);
-        const asProposals = bool(options.propose);
+        const requireApproval = activeRepo.getSetting(project, "requireApprovalForNewOutcomes") === "true";
+        const asProposals = bool(options.propose) || requireApproval;
         const built = bpId
           ? blueprintActions(bpId, { asProposals, keyPrefix: str(options.prefix), existingKeys })
           : parseMarkdownImport(readFileSync(resolve(filePath!), "utf8"), {

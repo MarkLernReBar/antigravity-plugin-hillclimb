@@ -906,6 +906,43 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
+  function assertEvidenceNotOverfit(
+    pid: string,
+    tree: ReturnType<Repository["read"]>,
+    ev: { key: string; kind: string; criterionIds: string[]; text: string },
+  ): string | undefined {
+    if (ev.kind !== "confirms") return undefined;
+    const outcome = tree.outcomes.find((o) => o.key === ev.key);
+    const linked = autoTracker.linkedClimbForOutcome(pid, ev.key);
+    if (!outcome || !linked) return undefined;
+    try {
+      const st = getClimbStatus(linked.directory, linked.climbName, 0).summary;
+      if (st.holdoutWarning) {
+        const targetedCriteria =
+          ev.criterionIds.length > 0
+            ? outcome.criteria.filter((c) => ev.criterionIds.includes(c.id))
+            : outcome.criteria;
+        const holdoutMentioned =
+          /\b(?:holdout|unseen|generaliz)/i.test(ev.text) ||
+          targetedCriteria.some((c) => /\b(?:holdout|unseen|generaliz)/i.test(`${c.given} ${c.when} ${c.then}`));
+        if (holdoutMentioned && st.holdoutGain !== null && st.holdoutGain <= 1e-9) {
+          throw new Error(
+            `Cannot record confirms evidence for a holdout criterion on ${ev.key}: ${st.holdoutWarning}`,
+          );
+        }
+        if (holdoutMentioned) {
+          return st.holdoutWarning;
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Cannot record confirms evidence")) {
+        throw err;
+      }
+      // ignore unreadable climb directory
+    }
+    return undefined;
+  }
+
   server.registerTool(
     "hillclimb_act",
     {
@@ -943,6 +980,19 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
           }
           return parsed;
         });
+        if (parsedList.some((p) => p.op === "add_evidence")) {
+          const currentTree = repo.read(pid);
+          for (const parsed of parsedList) {
+            if (parsed.op === "add_evidence") {
+              assertEvidenceNotOverfit(pid, currentTree, {
+                key: parsed.key,
+                kind: parsed.kind,
+                criterionIds: parsed.criterionIds ?? [],
+                text: parsed.text,
+              });
+            }
+          }
+        }
         const meta = { actor: defaultSessionActor(), via: "mcp" as const };
         if (parsedList.length === 1) {
           repo.act(pid, parsedList[0]!, meta);
@@ -1450,37 +1500,12 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
         if (!tree.tracks.some((row) => row.name === trackName)) {
           throw new Error(`unknown track ${trackName}`);
         }
-        let overfitWarning: string | undefined;
-        if (input.kind === "confirms") {
-          const linked = autoTracker.linkedClimbForOutcome(pid, input.key);
-          if (linked) {
-            try {
-              const st = getClimbStatus(linked.directory, linked.climbName, 0).summary;
-              if (st.holdoutWarning) {
-                const targetedCriteria =
-                  input.criterionIds.length > 0
-                    ? outcome.criteria.filter((c) => input.criterionIds.includes(c.id))
-                    : outcome.criteria;
-                const holdoutMentioned =
-                  /\b(?:holdout|unseen|generaliz)/i.test(input.text) ||
-                  targetedCriteria.some((c) => /\b(?:holdout|unseen|generaliz)/i.test(`${c.given} ${c.when} ${c.then}`));
-                if (holdoutMentioned && st.holdoutGain !== null && st.holdoutGain < -1e-9) {
-                  throw new Error(
-                    `Cannot record confirms evidence for a holdout criterion on ${input.key}: ${st.holdoutWarning}`,
-                  );
-                }
-                if (holdoutMentioned) {
-                  overfitWarning = st.holdoutWarning;
-                }
-              }
-            } catch (err) {
-              if (err instanceof Error && err.message.startsWith("Cannot record confirms evidence")) {
-                throw err;
-              }
-              // ignore unreadable climb directory
-            }
-          }
-        }
+        const overfitWarning = assertEvidenceNotOverfit(pid, tree, {
+          key: input.key,
+          kind: input.kind,
+          criterionIds: input.criterionIds,
+          text: input.text,
+        });
         const parsedAttachments = input.attachments
           ? input.attachments.map((a) => ({
               label: String(a.label ?? "Attachment"),
@@ -3146,6 +3171,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
             title: String(p.title ?? "Untitled"),
             body: String(p.body ?? ""),
             locked: typeof p.locked === "boolean" ? p.locked : undefined,
+            allowUnlock: true,
             citations: Array.isArray(p.citations) ? p.citations.map(String) : undefined,
             actor: "human",
           });

@@ -70,12 +70,21 @@ export function generateArtifactFromTemplate(
     scannedClimbs?: ScannedProjectClimbs | null;
     actor?: string | null;
     save?: boolean;
+    allowedKeys?: ReadonlySet<string> | null;
   },
 ): { title: string; folder: string; body: string; citations: string[]; saved?: ArtifactRecord } {
   const track = opts.track ?? "main";
   const days = opts.days ?? 7;
+  const allowedKeys = opts.allowedKeys ?? null;
   const snap = repo.view(projectId, track);
   const insights = computeInsights(repo, projectId, { days, track, scannedClimbs: opts.scannedClimbs });
+  // Scope every rendered section to the requested outcome keys so no out-of-scope outcome leaks in.
+  const scopedRanked = allowedKeys ? snap.ranked.filter((r) => allowedKeys.has(r.key)) : snap.ranked;
+  const scopedOutcomes = allowedKeys ? snap.outcomes.filter((o) => allowedKeys.has(o.key)) : snap.outcomes;
+  const scopedVerified = scopedRanked.filter((r) => r.signal === "verified" || r.signal === "recheck").length;
+  const scopedBroken = scopedRanked.filter((r) => r.signal === "broken").length;
+  const scopedVerifiedRatePct =
+    scopedRanked.length > 0 ? Number(((scopedVerified / scopedRanked.length) * 100).toFixed(1)) : 0;
   const proj = repo.getProject(projectId);
   const projName = proj?.name ?? projectId;
   const today = new Date().toISOString().slice(0, 10);
@@ -91,7 +100,7 @@ export function generateArtifactFromTemplate(
   lines.push(`- **Project:** ${projName} (\`${projectId}\`)`);
   lines.push(`- **Track:** \`${track}\` · **Generated:** ${insights.generatedAt}`);
   lines.push(
-    `- **Coverage:** ${insights.totals.bySignal.verified + insights.totals.bySignal.recheck}/${insights.totals.outcomes} outcomes verified (${insights.totals.verifiedRatePct}%) · ${insights.totals.bySignal.broken} broken · ${insights.totals.inbox} inbox pending`,
+    `- **Coverage:** ${scopedVerified}/${scopedRanked.length} outcomes verified (${scopedVerifiedRatePct}%) · ${scopedBroken} broken · ${insights.totals.inbox} inbox pending`,
   );
   lines.push("");
 
@@ -107,14 +116,15 @@ export function generateArtifactFromTemplate(
       const rankMap = new Map(snap.ranked.map((r) => [r.key, r]));
       const outMap = new Map(snap.outcomes.map((o) => [o.key, o]));
       for (const rel of releases) {
-        const ready = rel.keys.filter((k) => {
+        const relKeys = allowedKeys ? rel.keys.filter((k) => allowedKeys.has(k)) : rel.keys;
+        const ready = relKeys.filter((k) => {
           const sig = rankMap.get(k)?.signal;
           return sig === "verified" || sig === "recheck";
         });
-        const pct = rel.keys.length > 0 ? Math.round((ready.length / rel.keys.length) * 100) : 0;
-        lines.push(`### ${rel.name} (${rel.scenario}) — Target ${rel.date} · ${pct}% ready (${ready.length}/${rel.keys.length})`);
+        const pct = relKeys.length > 0 ? Math.round((ready.length / relKeys.length) * 100) : 0;
+        lines.push(`### ${rel.name} (${rel.scenario}) — Target ${rel.date} · ${pct}% ready (${ready.length}/${relKeys.length})`);
         lines.push("");
-        for (const k of rel.keys) {
+        for (const k of relKeys) {
           const r = rankMap.get(k);
           const o = outMap.get(k);
           citations.add(`outcome:${k}@v${o?.version ?? 1}`);
@@ -154,7 +164,7 @@ export function generateArtifactFromTemplate(
     lines.push("## Contract & Evidence Ledger");
     lines.push("");
     const rankMap = new Map(snap.ranked.map((r) => [r.key, r]));
-    for (const o of snap.outcomes) {
+    for (const o of scopedOutcomes) {
       const r = rankMap.get(o.key);
       citations.add(`outcome:${o.key}@v${o.version}`);
       lines.push(`### ${o.key} v${o.version} — ${o.title} (\`${r?.signal ?? "unverified"}\`)`);
@@ -175,7 +185,7 @@ export function generateArtifactFromTemplate(
   } else if (opts.template === "postmortem") {
     lines.push("## Broken Outcomes & Regressions");
     lines.push("");
-    const broken = snap.ranked.filter((r) => r.signal === "broken");
+    const broken = scopedRanked.filter((r) => r.signal === "broken");
     if (broken.length === 0) {
       lines.push("_No outcomes are currently broken on this track._");
     } else {
@@ -195,10 +205,13 @@ export function generateArtifactFromTemplate(
     // weekly-update
     lines.push(`## Verified in the Last ${days} Days`);
     lines.push("");
-    if (insights.recentVerifications.length === 0) {
+    const recentVerifications = allowedKeys
+      ? insights.recentVerifications.filter((v) => allowedKeys.has(v.key))
+      : insights.recentVerifications;
+    if (recentVerifications.length === 0) {
       lines.push(`_No outcomes confirmed in the last ${days} days._`);
     } else {
-      for (const v of insights.recentVerifications.slice(0, 20)) {
+      for (const v of recentVerifications.slice(0, 20)) {
         citations.add(`outcome:${v.key}`);
         citations.add(`evidence:${v.evidenceId}`);
         lines.push(`- \`${v.key}\` **${v.title}** — verified via \`${v.source}\` by \`${v.actor}\` (${v.at.slice(0, 10)})`);
@@ -213,7 +226,7 @@ export function generateArtifactFromTemplate(
       );
       lines.push("");
     }
-    const blockers = snap.ranked.filter(
+    const blockers = scopedRanked.filter(
       (r) => r.signal === "broken" || r.availability === "blocked" || r.blockedBy.length > 0,
     );
     if (blockers.length > 0) {
@@ -290,6 +303,7 @@ export function exportShareableReport(
       track,
       scannedClimbs: opts?.scannedClimbs,
       save: false,
+      allowedKeys,
     });
     return {
       format: "markdown",

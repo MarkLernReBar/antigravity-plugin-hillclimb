@@ -70,7 +70,7 @@ function dayKey(iso: string): string {
 
 function inferActor(source: string, explicitActor?: string): string {
   if (explicitActor && explicitActor.trim() !== "") return explicitActor.trim();
-  if (source.startsWith("climb:") || source.startsWith("receipt:")) return "climb-engine";
+  if (source.startsWith("climb:") || source.startsWith("climb.py:") || source.startsWith("receipt:")) return "climb-engine";
   if (source.startsWith("ci://") || source.startsWith("junit:")) return "ci";
   if (source.startsWith("track:")) return "track-cutover";
   if (source.startsWith("alert:")) return "monitoring";
@@ -80,7 +80,7 @@ function inferActor(source: string, explicitActor?: string): string {
 
 function inferVia(source: string, explicitVia?: string): string {
   if (explicitVia) return explicitVia;
-  if (source.startsWith("climb:")) return "auto-track";
+  if (source.startsWith("climb:") || source.startsWith("climb.py:")) return "auto-track";
   if (source.startsWith("ci://") || source.startsWith("junit:")) return "ci";
   if (source.startsWith("alert:")) return "hook";
   return "mcp";
@@ -233,7 +233,7 @@ export function computeInsights(
     for (const row of c.rows) {
       if (row.kind === "step" && row.result === "kept" && typeof row.score === "number") {
         lastDevScore = row.score;
-      } else if (row.kind === "step" && row.result && /guard/i.test(row.result)) {
+      } else if (row.kind === "step" && row.result !== "kept" && ((row.result && /guard/i.test(row.result)) || (row.why && /guard/i.test(row.why)))) {
         guardRegressionsCaught += 1;
       } else if (row.kind === "holdout" && typeof row.score === "number") {
         holdoutChecksRun += 1;

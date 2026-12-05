@@ -27677,7 +27677,7 @@ var require_dist = __commonJS({
 });
 
 // src/mcp-server.ts
-import { readFileSync as readFileSync8, realpathSync as realpathSync4 } from "node:fs";
+import { readFileSync as readFileSync8, realpathSync as realpathSync5 } from "node:fs";
 import { dirname as dirname6, join as join9, resolve as resolve8 } from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
@@ -40720,7 +40720,12 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
   }));
   const holdoutTarget = typeof card.holdout_target === "number" && Number.isFinite(card.holdout_target) ? card.holdout_target : null;
   const devTargetReached = card.target !== null && (card.direction === "max" ? card.best.score >= card.target : card.best.score <= card.target);
-  const holdoutTargetMet = holdoutTarget === null ? null : holdouts.length > 0 && (card.direction === "max" ? holdouts[holdouts.length - 1].score >= holdoutTarget : holdouts[holdouts.length - 1].score <= holdoutTarget);
+  let lastHoldoutRowIdx = -1;
+  for (let i = 0; i < rows.length; i += 1) {
+    if (rows[i]?.kind === "holdout") lastHoldoutRowIdx = i;
+  }
+  const keptSinceLastHoldout = lastHoldoutRowIdx < 0 ? kept.length : rows.slice(lastHoldoutRowIdx + 1).filter((row) => row.kind === "step" && row.result === "kept").length;
+  const holdoutTargetMet = holdoutTarget === null ? null : holdouts.length > 0 && keptSinceLastHoldout === 0 && (card.direction === "max" ? holdouts[holdouts.length - 1].score >= holdoutTarget : holdouts[holdouts.length - 1].score <= holdoutTarget);
   const reached = (card.target !== null || holdoutTarget !== null) && (card.target === null || devTargetReached) && (holdoutTarget === null || holdoutTargetMet === true);
   const plateau = sinceGain >= PLATEAU && (lastReview === null || steps.length - lastReview >= PLATEAU);
   const verdict = reached ? "bar-reached" : stuck ? "stuck" : plateau ? "plateau" : "climbing";
@@ -41953,7 +41958,7 @@ ${art.citations.join(" ")}`);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const id = input2.id?.trim() || slugId("art", title);
     const existing = getArtifact(project, id);
-    if (existing?.locked && input2.locked !== false) {
+    if (existing?.locked && !(input2.allowUnlock === true && input2.locked === false)) {
       throw new Error(`Artifact "${existing.title}" (${id}) is locked; unlock it before editing.`);
     }
     const history = existing ? [...existing.history] : [];
@@ -42072,17 +42077,31 @@ ${art.citations.join(" ")}`);
   }
   function search(project, query, opts) {
     const q = query.trim();
-    const limit = Math.min(Math.max(opts?.limit ?? 30, 1), 100);
+    const rawLimit = typeof opts?.limit === "number" && Number.isFinite(opts.limit) ? opts.limit : 30;
+    const limit = Math.min(Math.max(Math.floor(rawLimit), 1), 100);
     if (!q) return [];
-    const typeFilter = opts?.types && opts.types.length > 0 ? new Set(opts.types) : null;
+    const typesArr = opts?.types && opts.types.length > 0 ? [...new Set(opts.types)] : [];
+    const typeFilter = typesArr.length > 0 ? new Set(typesArr) : null;
     if (ftsAvailable) {
       const ftsQuery = sanitizeFtsQuery(q);
       if (ftsQuery) {
         try {
-          const sql = project ? `SELECT project, entity_type, entity_id, title, snippet(hc_fts, 4, '[', ']', '\u2026', 20) AS snippet, bm25(hc_fts) AS score
-               FROM hc_fts WHERE project = ? AND hc_fts MATCH ? ORDER BY score LIMIT ?` : `SELECT project, entity_type, entity_id, title, snippet(hc_fts, 4, '[', ']', '\u2026', 20) AS snippet, bm25(hc_fts) AS score
-               FROM hc_fts WHERE hc_fts MATCH ? ORDER BY score LIMIT ?`;
-          const rows = project ? db.prepare(sql).all(project, ftsQuery, limit * 2) : db.prepare(sql).all(ftsQuery, limit * 2);
+          const whereClauses = [];
+          const params = [];
+          if (project) {
+            whereClauses.push("project = ?");
+            params.push(project);
+          }
+          whereClauses.push("hc_fts MATCH ?");
+          params.push(ftsQuery);
+          if (typesArr.length > 0) {
+            whereClauses.push(`entity_type IN (${typesArr.map(() => "?").join(", ")})`);
+            params.push(...typesArr);
+          }
+          const sql = `SELECT project, entity_type, entity_id, title, snippet(hc_fts, 4, '[', ']', '\u2026', 20) AS snippet, bm25(hc_fts) AS score
+               FROM hc_fts WHERE ${whereClauses.join(" AND ")} ORDER BY score LIMIT ?`;
+          params.push(limit);
+          const rows = db.prepare(sql).all(...params);
           const filtered = rows.filter((r2) => !typeFilter || typeFilter.has(r2.entity_type)).slice(0, limit).map((r2) => ({
             project: r2.project,
             entityType: r2.entity_type,
@@ -43112,12 +43131,15 @@ function scanProjectClimbs(repoPath, opts) {
     }
   }
   const warnings = [];
-  const engineInstalled = existsSync(engineFile(normalizedMain, "climb.py"));
-  const worktrees = linkedWorktreesOf(normalizedMain, warnings);
-  const roots = [normalizedMain, ...worktrees];
+  const mainCheckout = mainCheckoutOf(normalizedMain);
+  const effectiveMain = mainCheckout && existsSync(mainCheckout) ? resolve2(mainCheckout) : normalizedMain;
+  const engineInstalled = existsSync(engineFile(normalizedMain, "climb.py")) || existsSync(engineFile(effectiveMain, "climb.py"));
+  const worktrees = linkedWorktreesOf(effectiveMain, warnings);
+  const rootSet = /* @__PURE__ */ new Set([effectiveMain, normalizedMain, ...worktrees]);
+  const roots = [...rootSet];
   const climbs = [];
   for (const root of roots) {
-    const isMain = root === normalizedMain;
+    const isMain = root === effectiveMain;
     const baseStateDir = stateDir(root);
     if (!existsSync(baseStateDir)) continue;
     const found = discoverClimbs(root);
@@ -43337,6 +43359,7 @@ function scanProjectClimbs(repoPath, opts) {
         bestCommit: card.best.commit?.trim() || null,
         preparedFiles: 0,
         preparedSampleFiles: [],
+        started: typeof card.started === "number" && Number.isFinite(card.started) ? card.started : null,
         updatedAt,
         running,
         runningLogTail,
@@ -43782,7 +43805,11 @@ function repoRecipe(args) {
     track: args.track,
     command: verifier,
     argv,
-    scorePattern: "Holdout (-?[0-9.eE+-]+)"
+    // `climb.py holdout` prints either `Holdout 10, visible best 10.` (first holdout)
+    // or `Holdout 1 -> 10 (+9), visible 1 -> 10 (+9).` (a later holdout). The
+    // `baseline -> score` prefix is optional and non-capturing so group 1 is always
+    // the current holdout score — never the stale baseline on the left of the arrow.
+    scorePattern: "Holdout (?:(?:-?[0-9.eE+-]+)\\s*->\\s*)?(-?[0-9.eE+-]+)"
   });
   const files = ENGINE_FILES.map((name2) => ({
     path: `.hill-climb/engine/${name2}`,
@@ -44336,6 +44363,7 @@ async function readRepo(files, root, marker) {
   const lastHoldout = holdouts.length > 0 ? holdouts[holdouts.length - 1] : null;
   const trail = [];
   let bestStep = 0;
+  let keptCount = 0;
   for (const row of rows) {
     if (row.kind === "baseline") {
       trail.push({ id: "baseline", parent: null, score: finite(row.score), label: "baseline", at: at2(row.time) });
@@ -44351,9 +44379,11 @@ async function readRepo(files, root, marker) {
       label: typeof row.idea === "string" && row.idea !== "" ? redactSecrets(row.idea) : String(row.result ?? "step"),
       at: at2(row.time)
     });
-    if (row.result === "kept") bestStep = step;
+    if (row.result === "kept") {
+      bestStep = step;
+      keptCount += 1;
+    }
   }
-  const kept = trail.filter((row) => row.id.startsWith("step-"));
   const live = {
     engine: "repo",
     baseline: card.baseline,
@@ -44362,7 +44392,7 @@ async function readRepo(files, root, marker) {
     rows: trim(trail),
     holdout: lastHoldout === null ? null : number4(finite(lastHoldout.score) ?? 0)
   };
-  const identity = `climb ${card.name}${card.best.commit ? `@${card.best.commit.slice(0, 12)}` : ""}${card.branch ? ` (${card.branch})` : ""}, ${kept.length} steps kept`;
+  const identity = `climb ${card.name}${card.best.commit ? `@${card.best.commit.slice(0, 12)}` : ""}${card.branch ? ` (${card.branch})` : ""}, ${keptCount} ${keptCount === 1 ? "step" : "steps"} kept`;
   const lastVisible = finite(lastHoldout?.visible);
   const reached = lastHoldout !== null && lastVisible !== null && lastVisible === card.best.score;
   return {
@@ -45722,7 +45752,7 @@ function createRuntime(repo, overrides = {}) {
       return refuse(`track ${row.track} is not defined in this tree`);
     }
     const twin = tree.evidence.find(
-      (item) => item.key === row.key && item.version === row.version && item.source === receipt.source && item.text === receipt.text && item.kind === receipt.verdict && sameSet(item.criterionIds, bound3)
+      (item) => item.key === row.key && item.version === row.version && item.track === row.track && item.source === receipt.source && item.text === receipt.text && item.kind === receipt.verdict && sameSet(item.criterionIds, bound3)
     );
     if (twin) {
       recordReceipt(receipt, row, "applied", null, twin.id);
@@ -46945,6 +46975,17 @@ function lintTree(input2, now = /* @__PURE__ */ new Date()) {
 }
 
 // src/auto-track.ts
+function climbStartedKey(climb) {
+  return typeof climb.started === "number" && Number.isFinite(climb.started) ? String(climb.started) : null;
+}
+function resolveLinkProgress(climb, link) {
+  const climbStarted = climbStartedKey(climb);
+  const storedStarted = link.climb_started ?? null;
+  const isNewInstance = climb.status === "active" && climbStarted !== null && (storedStarted !== null && storedStarted !== climbStarted || storedStarted === null && link.last_synced_steps >= 0 && climb.steps < link.last_synced_steps && Number(climbStarted) * 1e3 > Date.parse(link.updated));
+  const effectiveLink = isNewInstance ? { ...link, last_synced_steps: -1, last_synced_verdict: null, climb_started: climbStarted } : link;
+  const isStaleStep = !isNewInstance && climb.status === "active" && effectiveLink.last_synced_steps >= 0 && climb.steps < effectiveLink.last_synced_steps;
+  return { climbStarted, isNewInstance, isStaleStep, effectiveLink };
+}
 var DEFAULT_GOAL_KEY = "CLIMBS";
 function fmtNum(v2) {
   if (v2 === null || !Number.isFinite(v2)) return "\u2014";
@@ -47060,6 +47101,7 @@ function buildOutcomeContract(climb) {
 function climbMeetsTargetWithGain(climb) {
   if (climb.status !== "active" || climb.verdict !== "bar-reached") return false;
   if (climb.health?.overfitWarning || climb.health?.lowTransferWarning) return false;
+  if (climb.health?.holdoutPlateauWarning || climb.health?.gapWideningWarning) return false;
   if (climb.best === null) return false;
   const targetMet = climb.target === null ? true : climb.direction === "min" ? climb.best <= climb.target : climb.best >= climb.target;
   if (!targetMet) return false;
@@ -47174,6 +47216,7 @@ function createAutoTracker(repo) {
       auto_created INTEGER NOT NULL DEFAULT 1,
       last_synced_steps INTEGER NOT NULL DEFAULT -1,
       last_synced_verdict TEXT,
+      climb_started TEXT,
       created TEXT NOT NULL,
       updated TEXT NOT NULL,
       PRIMARY KEY (project_id, climb_id)
@@ -47240,6 +47283,10 @@ function createAutoTracker(repo) {
     CREATE INDEX IF NOT EXISTS hc_climb_links_project_outcome ON hc_climb_links(project_id, outcome_key);
     CREATE INDEX IF NOT EXISTS hc_climb_links_project_name ON hc_climb_links(project_id, climb_name);
   `);
+  const linkInfoCols = db.prepare("PRAGMA table_info(hc_climb_links)").all();
+  if (!linkInfoCols.some((c) => c.name === "climb_started")) {
+    db.exec("ALTER TABLE hc_climb_links ADD COLUMN climb_started TEXT");
+  }
   const getSettingStmt = db.prepare("SELECT auto_track_climbs FROM hc_settings WHERE project_id = ?");
   const setSettingStmt = db.prepare(
     `INSERT INTO hc_settings(project_id, auto_track_climbs, updated) VALUES(?, ?, ?)
@@ -47255,8 +47302,8 @@ function createAutoTracker(repo) {
   const upsertLinkStmt = db.prepare(
     `INSERT INTO hc_climb_links(
        project_id, climb_name, climb_id, outcome_key, directory, origin,
-       auto_created, last_synced_steps, last_synced_verdict, created, updated
-     ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       auto_created, last_synced_steps, last_synced_verdict, climb_started, created, updated
+     ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(project_id, climb_id) DO UPDATE SET
        climb_name = excluded.climb_name,
        outcome_key = excluded.outcome_key,
@@ -47264,6 +47311,7 @@ function createAutoTracker(repo) {
        origin = excluded.origin,
        last_synced_steps = excluded.last_synced_steps,
        last_synced_verdict = excluded.last_synced_verdict,
+       climb_started = excluded.climb_started,
        updated = excluded.updated`
   );
   let activeRunCheckStmt = null;
@@ -47287,9 +47335,9 @@ function createAutoTracker(repo) {
   function assessProgressWrite(tree, projectId, climb, link, nowMs) {
     const outcome2 = tree.outcomes.find((o) => o.key === link.outcome_key);
     if (!outcome2) return { treeWrite: false, linkWrite: false };
-    const isStaleStep = climb.status === "active" && link.last_synced_steps >= 0 && climb.steps < link.last_synced_steps;
+    const { climbStarted, isStaleStep, effectiveLink } = resolveLinkProgress(climb, link);
     let treeWrite = false;
-    let linkWrite = !isStaleStep && (link.climb_name !== climb.name || link.directory !== climb.directory || link.origin !== climb.origin);
+    let linkWrite = !isStaleStep && (link.climb_name !== climb.name || link.directory !== climb.directory || link.origin !== climb.origin || (link.climb_started ?? null) !== climbStarted);
     const existingClaim = tree.claims.find((c) => c.key === outcome2.key);
     if (existingClaim?.threadId === "main checkout") {
       treeWrite = true;
@@ -47327,10 +47375,10 @@ function createAutoTracker(repo) {
     if (isStaleStep) {
       return { treeWrite, linkWrite };
     }
-    const changed = climb.steps !== link.last_synced_steps || climb.verdict !== link.last_synced_verdict;
+    const changed = climb.steps !== effectiveLink.last_synced_steps || climb.verdict !== effectiveLink.last_synced_verdict;
     if (!changed) return { treeWrite, linkWrite };
     linkWrite = true;
-    if (shouldRecordAutoNote(tree, outcome2, climb, link)) {
+    if (shouldRecordAutoNote(tree, outcome2, climb, effectiveLink)) {
       treeWrite = true;
     }
     return { treeWrite, linkWrite };
@@ -47338,8 +47386,8 @@ function createAutoTracker(repo) {
   function applySyncProgressInTx(tree, projectId, climb, link, now, nowMs, warnings) {
     const outcome2 = tree.outcomes.find((o) => o.key === link.outcome_key);
     if (!outcome2) return;
-    const isStaleStep = climb.status === "active" && link.last_synced_steps >= 0 && climb.steps < link.last_synced_steps;
-    if (!isStaleStep && canUpgradePreparedContract(link, climb, outcome2, tree)) {
+    const { climbStarted, isNewInstance, isStaleStep, effectiveLink } = resolveLinkProgress(climb, link);
+    if (!isStaleStep && canUpgradePreparedContract(effectiveLink, climb, outcome2, tree)) {
       const upgraded = buildOutcomeContract(climb);
       outcome2.title = upgraded.title;
       outcome2.story = upgraded.story;
@@ -47388,7 +47436,7 @@ function createAutoTracker(repo) {
         }
       }
     }
-    const metaChanged = link.climb_name !== climb.name || link.directory !== climb.directory || link.origin !== climb.origin;
+    const metaChanged = link.climb_name !== climb.name || link.directory !== climb.directory || link.origin !== climb.origin || (link.climb_started ?? null) !== climbStarted;
     if (climb.status !== "active") {
       if (link.last_synced_verdict !== climb.verdict || metaChanged) {
         upsertLinkStmt.run(
@@ -47401,6 +47449,7 @@ function createAutoTracker(repo) {
           link.auto_created,
           link.last_synced_steps,
           climb.verdict,
+          climbStarted ?? link.climb_started ?? null,
           link.created,
           now
         );
@@ -47436,7 +47485,7 @@ function createAutoTracker(repo) {
       }
       return;
     }
-    const changed = climb.steps !== link.last_synced_steps || climb.verdict !== link.last_synced_verdict;
+    const changed = isNewInstance || climb.steps !== effectiveLink.last_synced_steps || climb.verdict !== effectiveLink.last_synced_verdict;
     if (!changed && !needsConfirms) {
       if (metaChanged) {
         upsertLinkStmt.run(
@@ -47447,8 +47496,9 @@ function createAutoTracker(repo) {
           climb.directory,
           climb.origin,
           link.auto_created,
-          link.last_synced_steps,
-          link.last_synced_verdict,
+          effectiveLink.last_synced_steps,
+          effectiveLink.last_synced_verdict,
+          climbStarted ?? link.climb_started ?? null,
           link.created,
           now
         );
@@ -47471,9 +47521,9 @@ function createAutoTracker(repo) {
         },
         now
       );
-    } else if (shouldRecordAutoNote(tree, outcome2, climb, link)) {
+    } else if (shouldRecordAutoNote(tree, outcome2, climb, effectiveLink)) {
       const targetPart = climb.target !== null ? ` (target ${climb.targetText ?? fmtNum(climb.target)})` : "";
-      const trustWarning = climb.health?.overfitWarning ?? climb.health?.lowTransferWarning ?? null;
+      const trustWarning = climb.health?.overfitWarning ?? climb.health?.lowTransferWarning ?? climb.health?.holdoutPlateauWarning ?? climb.health?.gapWideningWarning ?? null;
       const holdoutRows = climb.rows.filter((r2) => r2.kind === "holdout" && typeof r2.score === "number" && Number.isFinite(r2.score));
       const latestHoldout = holdoutRows.length > 0 ? holdoutRows[holdoutRows.length - 1].score : null;
       const holdoutSuffix = latestHoldout !== null ? ` Blind holdout: ${fmtNum(latestHoldout)}.` : "";
@@ -47494,7 +47544,7 @@ function createAutoTracker(repo) {
       );
     }
     if (changed || metaChanged) {
-      const nextSteps = Math.max(link.last_synced_steps, climb.steps);
+      const nextSteps = isNewInstance ? climb.steps : Math.max(link.last_synced_steps, climb.steps);
       upsertLinkStmt.run(
         projectId,
         climb.name,
@@ -47505,6 +47555,7 @@ function createAutoTracker(repo) {
         link.auto_created,
         nextSteps,
         climb.verdict,
+        climbStarted ?? link.climb_started ?? null,
         link.created,
         now
       );
@@ -47520,6 +47571,9 @@ function createAutoTracker(repo) {
     const takenOutcomeKeys = /* @__PURE__ */ new Set();
     for (const [oKey, cId] of linkedOutcomeToClimbId) {
       if (cId !== climb.id) takenOutcomeKeys.add(oKey);
+    }
+    for (const outcome2 of tree.outcomes) {
+      if (outcome2.goalKey !== DEFAULT_GOAL_KEY) takenOutcomeKeys.add(outcome2.key);
     }
     const outcomeKey2 = deriveOutcomeKey(climb.name, goalKeys, takenOutcomeKeys, climb.workerLabel);
     const existingOutcome = tree.outcomes.find((o) => o.key === outcomeKey2);
@@ -47559,6 +47613,7 @@ function createAutoTracker(repo) {
       auto_created: existingOutcome ? 0 : autoCreated ? 1 : 0,
       last_synced_steps: -1,
       last_synced_verdict: null,
+      climb_started: climbStartedKey(climb),
       created: now,
       updated: now
     };
@@ -47572,6 +47627,7 @@ function createAutoTracker(repo) {
       link.auto_created,
       link.last_synced_steps,
       link.last_synced_verdict,
+      link.climb_started ?? null,
       link.created,
       link.updated
     );
@@ -47635,10 +47691,11 @@ function createAutoTracker(repo) {
       try {
         for (const { climb, link } of linkOnlyUpdates) {
           const current = getLinkByIdStmt.get(projectId, climb.id) ?? link;
-          if (climb.status === "active" && current.last_synced_steps >= 0 && climb.steps < current.last_synced_steps) {
+          const { climbStarted, isNewInstance, isStaleStep } = resolveLinkProgress(climb, current);
+          if (isStaleStep) {
             continue;
           }
-          const nextSteps = climb.status === "active" ? Math.max(current.last_synced_steps, climb.steps) : current.last_synced_steps;
+          const nextSteps = climb.status === "active" ? isNewInstance ? climb.steps : Math.max(current.last_synced_steps, climb.steps) : current.last_synced_steps;
           upsertLinkStmt.run(
             projectId,
             climb.name,
@@ -47649,6 +47706,7 @@ function createAutoTracker(repo) {
             current.auto_created,
             nextSteps,
             climb.verdict,
+            climbStarted ?? current.climb_started ?? null,
             current.created,
             now
           );
@@ -48316,6 +48374,30 @@ function postTestEvidenceBundle(repo, options) {
   const allActions = toActions(bundle.evidence);
   assertTrackAgreement(trackName, bundle.track, allActions);
   const tree = repo.read(options.project);
+  const frozenAt = typeof bundle.contractFrozenAt === "string" && bundle.contractFrozenAt.trim() !== "" ? bundle.contractFrozenAt : null;
+  if (frozenAt !== null) {
+    const breaches = frozenBreaches(
+      tree,
+      frozenAt,
+      allActions.map((action) => action.key)
+    );
+    if (breaches.length > 0) {
+      return finishIngest(
+        repo,
+        options.project,
+        { actions: [], existing: [], stale: breaches, invalid: [] },
+        {
+          apply: options.apply === true,
+          label: "post-test-evidence",
+          source: bundle.source,
+          track: trackName,
+          limit,
+          skipped: [],
+          contractFrozenAt: frozenAt
+        }
+      );
+    }
+  }
   const plan = planActions(tree, allActions);
   const skipped = (Array.isArray(bundle.skipped) ? bundle.skipped : []).map((entry) => ({
     reason: "the CI hook skipped this",
@@ -48331,7 +48413,7 @@ function postTestEvidenceBundle(repo, options) {
     track: trackName,
     limit,
     skipped,
-    contractFrozenAt: typeof bundle.contractFrozenAt === "string" ? bundle.contractFrozenAt : null
+    contractFrozenAt: frozenAt
   });
   if (!bundleRefused) return result;
   return {
@@ -48348,6 +48430,7 @@ function postTestEvidenceBundle(repo, options) {
 }
 
 // src/studies.ts
+import { realpathSync as realpathSync3 } from "node:fs";
 import { readFile, readdir as readdir2, stat } from "node:fs/promises";
 import { posix } from "node:path";
 var join7 = posix.join;
@@ -48412,9 +48495,31 @@ function isWithin(root, candidate) {
   const relative3 = posix.relative(base, target);
   return relative3 !== "" && relative3 !== ".." && !relative3.startsWith("../") && !posix.isAbsolute(relative3);
 }
+function realPathOf(path) {
+  let head = path;
+  const tail2 = [];
+  for (; ; ) {
+    try {
+      const real = realpathSync3(head);
+      return tail2.length === 0 ? real : posix.join(real, ...tail2.reverse());
+    } catch {
+      const parent = posix.dirname(head);
+      if (parent === head) return null;
+      tail2.push(posix.basename(head));
+      head = parent;
+    }
+  }
+}
+function escapesRootByLink(root, candidate) {
+  const realRoot = realPathOf(root);
+  if (realRoot === null) return false;
+  const realCandidate = realPathOf(candidate);
+  if (realCandidate === null) return false;
+  return !isWithin(stripTrailing(realRoot) || "/", realCandidate);
+}
 function assertWithin(root, candidate, operation) {
   void operation;
-  if (isWithin(root, candidate)) return;
+  if (isWithin(root, candidate) && !escapesRootByLink(root, candidate)) return;
   throw new HillClimbError(`${candidate} is outside the selected directory ${root}`, {
     code: "path_outside_root",
     hint: `A study path from YAML/JSON or --artifact must stay under --dir. Move it under ${root} or pass the right --dir.`
@@ -49065,15 +49170,21 @@ function assembleReport(input2) {
   const { summaries, rows } = input2;
   const budgets = {};
   const repeats = {};
+  const seenBudgets = {};
   for (const row of rows) {
-    budgets[row.experiment] = row.budgetSeconds;
+    const seen = seenBudgets[row.experiment] ?? /* @__PURE__ */ new Set();
+    seen.add(row.budgetSeconds);
+    seenBudgets[row.experiment] = seen;
     const set2 = repeats[row.experiment] ?? [];
     if (!set2.includes(row.repeat)) set2.push(row.repeat);
     repeats[row.experiment] = set2;
   }
+  for (const [experiment, seen] of Object.entries(seenBudgets)) {
+    const only = [...seen];
+    budgets[experiment] = only.length === 1 ? only[0] : null;
+  }
   for (const key2 of Object.keys(repeats)) repeats[key2] = (repeats[key2] ?? []).sort((a, b2) => a - b2);
-  const budgetValues = Object.values(budgets);
-  const sameBudget = budgetValues.length === 0 ? null : budgetValues.every((value) => value !== null && value === budgetValues[0]);
+  const sameBudget = rows.length === 0 ? null : rows.every((row) => row.budgetSeconds !== null && row.budgetSeconds === rows[0].budgetSeconds);
   const repeatSets = Object.values(repeats);
   const sameRepeats = repeatSets.length < 2 ? repeatSets.length === 1 ? repeatSets[0].length >= 2 : null : repeatSets.every((set2) => set2.length === repeatSets[0].length && set2.every((r2) => repeatSets[0].includes(r2)));
   const unfinishedByArm = /* @__PURE__ */ new Map();
@@ -49988,7 +50099,7 @@ function dayKey(iso2) {
 }
 function inferActor(source, explicitActor) {
   if (explicitActor && explicitActor.trim() !== "") return explicitActor.trim();
-  if (source.startsWith("climb:") || source.startsWith("receipt:")) return "climb-engine";
+  if (source.startsWith("climb:") || source.startsWith("climb.py:") || source.startsWith("receipt:")) return "climb-engine";
   if (source.startsWith("ci://") || source.startsWith("junit:")) return "ci";
   if (source.startsWith("track:")) return "track-cutover";
   if (source.startsWith("alert:")) return "monitoring";
@@ -49997,7 +50108,7 @@ function inferActor(source, explicitActor) {
 }
 function inferVia(source, explicitVia) {
   if (explicitVia) return explicitVia;
-  if (source.startsWith("climb:")) return "auto-track";
+  if (source.startsWith("climb:") || source.startsWith("climb.py:")) return "auto-track";
   if (source.startsWith("ci://") || source.startsWith("junit:")) return "ci";
   if (source.startsWith("alert:")) return "hook";
   return "mcp";
@@ -50126,7 +50237,7 @@ function computeInsights(repo, projectId, opts) {
     for (const row of c.rows) {
       if (row.kind === "step" && row.result === "kept" && typeof row.score === "number") {
         lastDevScore = row.score;
-      } else if (row.kind === "step" && row.result && /guard/i.test(row.result)) {
+      } else if (row.kind === "step" && row.result !== "kept" && (row.result && /guard/i.test(row.result) || row.why && /guard/i.test(row.why))) {
         guardRegressionsCaught += 1;
       } else if (row.kind === "holdout" && typeof row.score === "number") {
         holdoutChecksRun += 1;
@@ -50222,8 +50333,14 @@ function escapeHtml(text3) {
 function generateArtifactFromTemplate(repo, projectId, opts) {
   const track2 = opts.track ?? "main";
   const days = opts.days ?? 7;
+  const allowedKeys = opts.allowedKeys ?? null;
   const snap = repo.view(projectId, track2);
   const insights = computeInsights(repo, projectId, { days, track: track2, scannedClimbs: opts.scannedClimbs });
+  const scopedRanked = allowedKeys ? snap.ranked.filter((r2) => allowedKeys.has(r2.key)) : snap.ranked;
+  const scopedOutcomes = allowedKeys ? snap.outcomes.filter((o) => allowedKeys.has(o.key)) : snap.outcomes;
+  const scopedVerified = scopedRanked.filter((r2) => r2.signal === "verified" || r2.signal === "recheck").length;
+  const scopedBroken = scopedRanked.filter((r2) => r2.signal === "broken").length;
+  const scopedVerifiedRatePct = scopedRanked.length > 0 ? Number((scopedVerified / scopedRanked.length * 100).toFixed(1)) : 0;
   const proj = repo.getProject(projectId);
   const projName = proj?.name ?? projectId;
   const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
@@ -50237,7 +50354,7 @@ function generateArtifactFromTemplate(repo, projectId, opts) {
   lines.push(`- **Project:** ${projName} (\`${projectId}\`)`);
   lines.push(`- **Track:** \`${track2}\` \xB7 **Generated:** ${insights.generatedAt}`);
   lines.push(
-    `- **Coverage:** ${insights.totals.bySignal.verified + insights.totals.bySignal.recheck}/${insights.totals.outcomes} outcomes verified (${insights.totals.verifiedRatePct}%) \xB7 ${insights.totals.bySignal.broken} broken \xB7 ${insights.totals.inbox} inbox pending`
+    `- **Coverage:** ${scopedVerified}/${scopedRanked.length} outcomes verified (${scopedVerifiedRatePct}%) \xB7 ${scopedBroken} broken \xB7 ${insights.totals.inbox} inbox pending`
   );
   lines.push("");
   if (opts.template === "release-readiness") {
@@ -50250,14 +50367,15 @@ function generateArtifactFromTemplate(repo, projectId, opts) {
       const rankMap = new Map(snap.ranked.map((r2) => [r2.key, r2]));
       const outMap = new Map(snap.outcomes.map((o) => [o.key, o]));
       for (const rel of releases) {
-        const ready = rel.keys.filter((k2) => {
+        const relKeys = allowedKeys ? rel.keys.filter((k2) => allowedKeys.has(k2)) : rel.keys;
+        const ready = relKeys.filter((k2) => {
           const sig = rankMap.get(k2)?.signal;
           return sig === "verified" || sig === "recheck";
         });
-        const pct = rel.keys.length > 0 ? Math.round(ready.length / rel.keys.length * 100) : 0;
-        lines.push(`### ${rel.name} (${rel.scenario}) \u2014 Target ${rel.date} \xB7 ${pct}% ready (${ready.length}/${rel.keys.length})`);
+        const pct = relKeys.length > 0 ? Math.round(ready.length / relKeys.length * 100) : 0;
+        lines.push(`### ${rel.name} (${rel.scenario}) \u2014 Target ${rel.date} \xB7 ${pct}% ready (${ready.length}/${relKeys.length})`);
         lines.push("");
-        for (const k2 of rel.keys) {
+        for (const k2 of relKeys) {
           const r2 = rankMap.get(k2);
           const o = outMap.get(k2);
           citations.add(`outcome:${k2}@v${o?.version ?? 1}`);
@@ -50297,7 +50415,7 @@ function generateArtifactFromTemplate(repo, projectId, opts) {
     lines.push("## Contract & Evidence Ledger");
     lines.push("");
     const rankMap = new Map(snap.ranked.map((r2) => [r2.key, r2]));
-    for (const o of snap.outcomes) {
+    for (const o of scopedOutcomes) {
       const r2 = rankMap.get(o.key);
       citations.add(`outcome:${o.key}@v${o.version}`);
       lines.push(`### ${o.key} v${o.version} \u2014 ${o.title} (\`${r2?.signal ?? "unverified"}\`)`);
@@ -50318,7 +50436,7 @@ function generateArtifactFromTemplate(repo, projectId, opts) {
   } else if (opts.template === "postmortem") {
     lines.push("## Broken Outcomes & Regressions");
     lines.push("");
-    const broken = snap.ranked.filter((r2) => r2.signal === "broken");
+    const broken = scopedRanked.filter((r2) => r2.signal === "broken");
     if (broken.length === 0) {
       lines.push("_No outcomes are currently broken on this track._");
     } else {
@@ -50337,10 +50455,11 @@ function generateArtifactFromTemplate(repo, projectId, opts) {
   } else {
     lines.push(`## Verified in the Last ${days} Days`);
     lines.push("");
-    if (insights.recentVerifications.length === 0) {
+    const recentVerifications = allowedKeys ? insights.recentVerifications.filter((v2) => allowedKeys.has(v2.key)) : insights.recentVerifications;
+    if (recentVerifications.length === 0) {
       lines.push(`_No outcomes confirmed in the last ${days} days._`);
     } else {
-      for (const v2 of insights.recentVerifications.slice(0, 20)) {
+      for (const v2 of recentVerifications.slice(0, 20)) {
         citations.add(`outcome:${v2.key}`);
         citations.add(`evidence:${v2.evidenceId}`);
         lines.push(`- \`${v2.key}\` **${v2.title}** \u2014 verified via \`${v2.source}\` by \`${v2.actor}\` (${v2.at.slice(0, 10)})`);
@@ -50355,7 +50474,7 @@ function generateArtifactFromTemplate(repo, projectId, opts) {
       );
       lines.push("");
     }
-    const blockers = snap.ranked.filter(
+    const blockers = scopedRanked.filter(
       (r2) => r2.signal === "broken" || r2.availability === "blocked" || r2.blockedBy.length > 0
     );
     if (blockers.length > 0) {
@@ -50410,7 +50529,8 @@ function exportShareableReport(repo, projectId, opts) {
       releaseName: opts?.releaseName,
       track: track2,
       scannedClimbs: opts?.scannedClimbs,
-      save: false
+      save: false,
+      allowedKeys
     });
     return {
       format: "markdown",
@@ -51235,7 +51355,7 @@ Resume work on outcome ${payload.key} in ${dir ?? "this project"}.`
 }
 
 // src/design-kit.ts
-import { existsSync as existsSync3, readdirSync as readdirSync5, readFileSync as readFileSync7, realpathSync as realpathSync3, statSync as statSync3 } from "node:fs";
+import { existsSync as existsSync3, readdirSync as readdirSync5, readFileSync as readFileSync7, realpathSync as realpathSync4, statSync as statSync3 } from "node:fs";
 import { basename as basename6, extname, isAbsolute as isAbsolute5, join as join8, relative as relative2, resolve as resolve7 } from "node:path";
 var SKIP_DIRS = /* @__PURE__ */ new Set([
   "node_modules",
@@ -51370,7 +51490,7 @@ function extractCssTokens(repoDir, stylesheets) {
   return tokens;
 }
 function scanDesignKit(repoDir, opts) {
-  const root = realpathSync3(repoDir);
+  const root = realpathSync4(repoDir);
   const designDocs = [];
   for (const candidate of ["DESIGN.md", "design.md", "docs/DESIGN.md", "docs/design-system.md", "tokens.json"]) {
     const full = join8(root, candidate);
@@ -51458,10 +51578,10 @@ ${tokenEntries.map(([k2, v2]) => `  ${k2}: ${v2};`).join("\n")}
 }
 function resolveSafeWorkspacePath(repoDir, inputPath) {
   try {
-    const root = realpathSync3(repoDir);
+    const root = realpathSync4(repoDir);
     const cleaned = inputPath.trim().replace(/^file:\/\//, "");
     const target = isAbsolute5(cleaned) ? resolve7(cleaned) : resolve7(root, cleaned);
-    const realTarget = existsSync3(target) ? realpathSync3(target) : target;
+    const realTarget = existsSync3(target) ? realpathSync4(target) : target;
     const rel = relative2(root, realTarget);
     if (rel.startsWith("..") || isAbsolute5(rel)) return null;
     return realTarget;
@@ -52260,6 +52380,32 @@ ${drift.hint}` : "";
       }
     }
   );
+  function assertEvidenceNotOverfit(pid, tree, ev) {
+    if (ev.kind !== "confirms") return void 0;
+    const outcome2 = tree.outcomes.find((o) => o.key === ev.key);
+    const linked = autoTracker.linkedClimbForOutcome(pid, ev.key);
+    if (!outcome2 || !linked) return void 0;
+    try {
+      const st = getClimbStatus(linked.directory, linked.climbName, 0).summary;
+      if (st.holdoutWarning) {
+        const targetedCriteria = ev.criterionIds.length > 0 ? outcome2.criteria.filter((c) => ev.criterionIds.includes(c.id)) : outcome2.criteria;
+        const holdoutMentioned = /\b(?:holdout|unseen|generaliz)/i.test(ev.text) || targetedCriteria.some((c) => /\b(?:holdout|unseen|generaliz)/i.test(`${c.given} ${c.when} ${c.then}`));
+        if (holdoutMentioned && st.holdoutGain !== null && st.holdoutGain <= 1e-9) {
+          throw new Error(
+            `Cannot record confirms evidence for a holdout criterion on ${ev.key}: ${st.holdoutWarning}`
+          );
+        }
+        if (holdoutMentioned) {
+          return st.holdoutWarning;
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Cannot record confirms evidence")) {
+        throw err;
+      }
+    }
+    return void 0;
+  }
   server.registerTool(
     "hillclimb_act",
     {
@@ -52297,6 +52443,19 @@ ${drift.hint}` : "";
           }
           return parsed;
         });
+        if (parsedList.some((p2) => p2.op === "add_evidence")) {
+          const currentTree = repo.read(pid);
+          for (const parsed of parsedList) {
+            if (parsed.op === "add_evidence") {
+              assertEvidenceNotOverfit(pid, currentTree, {
+                key: parsed.key,
+                kind: parsed.kind,
+                criterionIds: parsed.criterionIds ?? [],
+                text: parsed.text
+              });
+            }
+          }
+        }
         const meta3 = { actor: defaultSessionActor(), via: "mcp" };
         if (parsedList.length === 1) {
           repo.act(pid, parsedList[0], meta3);
@@ -52760,31 +52919,12 @@ ${drift.hint}` : "";
         if (!tree.tracks.some((row) => row.name === trackName)) {
           throw new Error(`unknown track ${trackName}`);
         }
-        let overfitWarning;
-        if (input2.kind === "confirms") {
-          const linked = autoTracker.linkedClimbForOutcome(pid, input2.key);
-          if (linked) {
-            try {
-              const st = getClimbStatus(linked.directory, linked.climbName, 0).summary;
-              if (st.holdoutWarning) {
-                const targetedCriteria = input2.criterionIds.length > 0 ? outcome2.criteria.filter((c) => input2.criterionIds.includes(c.id)) : outcome2.criteria;
-                const holdoutMentioned = /\b(?:holdout|unseen|generaliz)/i.test(input2.text) || targetedCriteria.some((c) => /\b(?:holdout|unseen|generaliz)/i.test(`${c.given} ${c.when} ${c.then}`));
-                if (holdoutMentioned && st.holdoutGain !== null && st.holdoutGain < -1e-9) {
-                  throw new Error(
-                    `Cannot record confirms evidence for a holdout criterion on ${input2.key}: ${st.holdoutWarning}`
-                  );
-                }
-                if (holdoutMentioned) {
-                  overfitWarning = st.holdoutWarning;
-                }
-              }
-            } catch (err) {
-              if (err instanceof Error && err.message.startsWith("Cannot record confirms evidence")) {
-                throw err;
-              }
-            }
-          }
-        }
+        const overfitWarning = assertEvidenceNotOverfit(pid, tree, {
+          key: input2.key,
+          kind: input2.kind,
+          criterionIds: input2.criterionIds,
+          text: input2.text
+        });
         const parsedAttachments = input2.attachments ? input2.attachments.map((a) => ({
           label: String(a.label ?? "Attachment"),
           path: String(a.path ?? ""),
@@ -53648,9 +53788,9 @@ ${drift.hint}` : "";
           const readContainedJson = (relPath) => {
             if (!relPath?.trim()) return null;
             if (!dir) throw new Error("Workspace directory required to read tracePath / judgeJsonPath.");
-            const baseReal = realpathSync4(dir);
+            const baseReal = realpathSync5(dir);
             const target = resolve8(baseReal, relPath.trim());
-            const targetReal = realpathSync4(target);
+            const targetReal = realpathSync5(target);
             if (targetReal !== baseReal && !targetReal.startsWith(`${baseReal}/`)) {
               throw new Error(`Path escapes workspace root: ${relPath}`);
             }
@@ -54299,6 +54439,7 @@ ${drift.hint}` : "";
             title: String(p2.title ?? "Untitled"),
             body: String(p2.body ?? ""),
             locked: typeof p2.locked === "boolean" ? p2.locked : void 0,
+            allowUnlock: true,
             citations: Array.isArray(p2.citations) ? p2.citations.map(String) : void 0,
             actor: "human"
           });
@@ -54524,7 +54665,7 @@ ${drift.hint}` : "";
 function isMainEntrypoint(metaUrl) {
   if (!process.argv[1]) return false;
   try {
-    return realpathSync4(fileURLToPath4(metaUrl)) === realpathSync4(process.argv[1]);
+    return realpathSync5(fileURLToPath4(metaUrl)) === realpathSync5(process.argv[1]);
   } catch {
     return resolve8(fileURLToPath4(metaUrl)) === resolve8(process.argv[1]);
   }

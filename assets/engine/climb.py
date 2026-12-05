@@ -494,16 +494,20 @@ def switch_trees(trees):
         git("read-tree", "-u", "--reset", tree, cwd=path)
 
 
-def paired(folder, card, cache_env=None):
+def paired(folder, card, cache_env=None, roots=None, last_out=None, log_path=None):
     if card["best"]["score"] == 0:
         raise Fail("--paired needs a score that is never 0")
+    target_roots = list(roots) if roots is not None else checkouts(card)
     trees = {}
-    for path in checkouts(card):
+    for path in target_roots:
         git("add", "-A", cwd=path)
         trees[str(path)] = git("write-tree", cwd=path)
     pending = folder / "pending-tree"
     pending.write_text(json.dumps(trees) + "\n")
+    last_target = Path(last_out) if last_out is not None else (folder / "last.txt")
     base_log = folder / "last-base.txt"
+    run_cwd = target_roots[0] if roots is not None and len(target_roots) == 1 else None
+    lock_root = target_roots[0] if roots is not None and len(target_roots) == 1 else None
     no_cache_env = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
     base, new, seconds = [], [], []
     try:
@@ -511,15 +515,18 @@ def paired(folder, card, cache_env=None):
             order = [(trees, new), (dict.fromkeys(trees, "HEAD"), base)]
             for side, scores in order if turn % 2 == 0 else order[::-1]:
                 switch_trees(side)
-                log_target = folder / "last.txt" if side is trees else base_log
+                log_target = last_target if side is trees else base_log
                 step_env = cache_env if side is trees else no_cache_env
                 try:
-                    score, _, took = measure(card["check"], 1, card["timeout"], log_target, card["score"], score_mode(card), env=step_env)
+                    score, _, took = measure(
+                        card["check"], 1, card["timeout"], log_target, card["score"], score_mode(card),
+                        env=step_env, cwd=run_cwd, log_path=log_path,
+                    )
                 except Fail:
                     if side is not trees and base_log.exists():
-                        shutil.copyfile(base_log, folder / "last.txt")
+                        shutil.copyfile(base_log, last_target)
                     raise
-                if card["lock"] and fingerprint(card["lock"]) != card["fingerprint"]:
+                if card["lock"] and fingerprint(card["lock"], root=lock_root) != card["fingerprint"]:
                     raise Fail("the check changed a locked file")
                 scores.append(score)
                 seconds.append(took)
@@ -528,8 +535,9 @@ def paired(folder, card, cache_env=None):
             git("reset", "-q", cwd=path)
         pending.unlink(missing_ok=True)
     except BaseException as exc:
-        if not isinstance(exc, Fail):
-            kill_active_pgs()
+        if not isinstance(exc, Fail) or roots is not None:
+            if not isinstance(exc, Fail):
+                kill_active_pgs()
             try:
                 switch_trees(trees)
                 for path in trees:
@@ -573,13 +581,20 @@ def fingerprint(paths, root=None):
         if not target.exists():
             raise Fail(f"Locked path does not exist: {name}")
         if target.is_file():
+            # An explicitly locked file is always hashed: a gitignored file passed to --lock
+            # (e.g. eval/holdout.json) must not silently drop out of the fingerprint.
             files = [target]
-            skip = set() if ".hill-climb" in target.parts else ignored(files, target.parent)
+            skip = set()
         else:
             prune = {".git", "__pycache__"}
             check_ignore = ".hill-climb" not in target.parts
             if check_ignore:
                 prune.add(".hill-climb")
+            # When the locked directory itself is gitignored, honor the explicit lock and hash
+            # its files anyway (a locked dir must never fingerprint as empty). For the repo root
+            # (--lock .) keep check-ignore filtering so build/cache artifacts are not locked.
+            if check_ignore and target != root and ignored([f"{name.rstrip('/')}/"], root):
+                check_ignore = False
             files = []
             for dirpath, dirnames, filenames in os.walk(target):
                 kept = [d for d in sorted(dirnames) if d not in prune]
@@ -626,11 +641,15 @@ def reached(card, score):
     return score >= target if card["direction"] == "max" else score <= target
 
 
-def holdout_reached(card, holdouts):
+def holdout_reached(card, holdouts, log=None):
     ht = card.get("holdout_target")
     if ht is None:
         return True
     if not holdouts:
+        return False
+    # A holdout reading only describes the current HEAD while no step has been kept after it.
+    # Once kept steps land post-holdout, the last reading is stale and cannot clear the bar.
+    if log is not None and kept_since_holdout(log) > 0:
         return False
     latest = holdouts[-1].get("score")
     if not isinstance(latest, (int, float)):
@@ -638,14 +657,14 @@ def holdout_reached(card, holdouts):
     return latest >= ht if card["direction"] == "max" else latest <= ht
 
 
-def bar_fully_reached(card, score, holdouts):
+def bar_fully_reached(card, score, holdouts, log=None):
     has_sel = card.get("target") is not None
     has_ht = card.get("holdout_target") is not None
     if not has_sel and not has_ht:
         return False
     if has_sel and not reached(card, score):
         return False
-    if has_ht and not holdout_reached(card, holdouts):
+    if has_ht and not holdout_reached(card, holdouts, log):
         return False
     return True
 
@@ -1197,6 +1216,8 @@ def cmd_try(args):
         )
     if not dirty(roots):
         raise Fail("No change to try. Edit the code first.")
+    if bool(getattr(args, "accept_drop", False)) and not args.fix:
+        raise Fail("--accept-drop requires --fix (reserved for human-approved anti-exploit / correctness fixes).")
     files_changed, diff_lines = diff_stats(roots)
     step = len(steps) + 1
     best = card["best"]["score"]
@@ -1398,7 +1419,7 @@ def cmd_try(args):
             _clear_running(folder)
         log_now = rows(folder)
         holdouts_now = [r for r in log_now if r["kind"] == "holdout"]
-        if bar_fully_reached(card, score, holdouts_now):
+        if bar_fully_reached(card, score, holdouts_now, log_now):
             ht_msg = f" and holdout {number(holdouts_now[-1]['score'])} meets holdout bar {number(card['holdout_target'])}" if has_ht and holdouts_now else ""
             print(f"BAR REACHED: {number(score)} meets {number(card['target'])}{ht_msg}. The card says: {card['after']}.")
             if holdout is not None:
@@ -1408,7 +1429,12 @@ def cmd_try(args):
                     print(warn)
             print(f"Pre-ship audit: run `climb.py audit {card['name']}` and a fresh-context Adversarial Win Audit before confirming criteria or merging.")
         else:
-            h_cur = number(holdouts_now[-1]["score"]) if holdouts_now else "not yet run"
+            stale_n = kept_since_holdout(log_now)
+            h_cur = (
+                f"{number(holdouts_now[-1]['score'])} (stale: {stale_n} kept step(s) since holdout)"
+                if holdouts_now and stale_n > 0
+                else (number(holdouts_now[-1]["score"]) if holdouts_now else "not yet run")
+            )
             print(
                 f"SELECTION BAR REACHED ({number(score)} meets {number(card['target'])}), "
                 f"BUT HOLDOUT TARGET NOT MET ({h_cur} vs {number(card['holdout_target'])}) — "
@@ -1440,7 +1466,7 @@ def cmd_try(args):
                         print(warn)
                 else:
                     print(f"Holdout checkpoint: {number(h_score)} (visible {number(score)}).")
-                if has_ht and bar_fully_reached(card, score, holdouts_now):
+                if has_ht and bar_fully_reached(card, score, holdouts_now, log_now):
                     print(
                         f"BAR REACHED: holdout {number(h_score)} meets holdout bar {number(card['holdout_target'])}. "
                         f"The card says: {card['after']}."
@@ -1454,13 +1480,13 @@ def cmd_try(args):
             cp_warn = holdout_checkpoint_warning(card, log_now)
             if cp_warn:
                 print(cp_warn)
-        if sel_reached and has_ht and not holdout_reached(card, holdouts_now):
+        if sel_reached and has_ht and not holdout_reached(card, holdouts_now, log_now):
             h_cur = number(holdouts_now[-1]["score"]) if holdouts_now else "not yet run"
             print(
                 f"Holdout target still unmet ({h_cur} vs {number(card['holdout_target'])}) — "
                 "keep generalizing before claiming BAR REACHED."
             )
-    if not bar_fully_reached(card, score, holdouts_now):
+    if not bar_fully_reached(card, score, holdouts_now, log_now):
         p_warn = probe_warning(card, log_now)
         if p_warn:
             print(p_warn)
@@ -1495,7 +1521,7 @@ def holdout_checkpoint_warning(card, log):
     if not card.get("holdout") or card.get("holdout_once"):
         return None
     holdouts = [row for row in log if row.get("kind") == "holdout"]
-    if bar_fully_reached(card, card["best"]["score"], holdouts):
+    if bar_fully_reached(card, card["best"]["score"], holdouts, log):
         return None
     since_h = kept_since_holdout(log)
     cadence = card.get("holdout_every") or HOLDOUT_CHECKPOINT_KEPT
@@ -1893,7 +1919,7 @@ def probe_warning(card, log):
     if card.get("probe"):
         return None
     holdouts = [row for row in log if row.get("kind") == "holdout"]
-    if bar_fully_reached(card, card["best"]["score"], holdouts):
+    if bar_fully_reached(card, card["best"]["score"], holdouts, log):
         return None
     timed = [
         row["seconds"]
@@ -2143,8 +2169,9 @@ def notes_staleness(folder, steps):
 def stall_and_notes_warnings(folder, card, steps):
     """Return actionable thrash, stall, and stale-notes warnings."""
     out = []
-    holdouts = [row for row in rows(folder) if row.get("kind") == "holdout"]
-    if not bar_fully_reached(card, card["best"]["score"], holdouts):
+    full_log = rows(folder)
+    holdouts = [row for row in full_log if row.get("kind") == "holdout"]
+    if not bar_fully_reached(card, card["best"]["score"], holdouts, full_log):
         since = len(steps) - card["best"]["step"]
         thrash = detect_thrash(steps, card["best"]["step"])
         if thrash:
@@ -2247,14 +2274,19 @@ def cmd_status(args):
     size = folder_size(climbs_dir())
     if size > STATE_WARN:
         print(f"STORAGE: .hill-climb holds {size // 1_000_000} MB. Shrink or delete .hill-climb/{card['name']}/data/.")
-    if bar_fully_reached(card, card["best"]["score"], holdouts):
+    if bar_fully_reached(card, card["best"]["score"], holdouts, log):
         if card.get("holdout_target") is not None:
             print(f"BAR REACHED (selection + holdout bar {number(card['holdout_target'])} met). Then {card['after']}.")
         else:
             print(f"BAR REACHED. {'Check the holdout, then ' if card['holdout'] else 'Then '}{card['after']}.")
     else:
-        if card["target"] is not None and reached(card, card["best"]["score"]) and card.get("holdout_target") is not None and not holdout_reached(card, holdouts):
-            h_cur = number(holdouts[-1]["score"]) if holdouts else "not yet run"
+        if card["target"] is not None and reached(card, card["best"]["score"]) and card.get("holdout_target") is not None and not holdout_reached(card, holdouts, log):
+            stale_n = kept_since_holdout(log)
+            h_cur = (
+                f"{number(holdouts[-1]['score'])} (stale: {stale_n} kept step(s) since holdout)"
+                if holdouts and stale_n > 0
+                else (number(holdouts[-1]["score"]) if holdouts else "not yet run")
+            )
             print(
                 f"SELECTION BAR REACHED ({number(card['best']['score'])} meets {number(card['target'])}), "
                 f"BUT HOLDOUT TARGET NOT MET ({h_cur} vs {number(card['holdout_target'])}). Keep generalizing."
@@ -2279,7 +2311,11 @@ def cmd_holdout(args):
         _append_run_log(folder / "running.log", f"✓ blind holdout finished: {number(score)}")
     finally:
         _clear_running(folder)
-    holdouts = [row for row in rows(folder) if row["kind"] == "holdout"]
+    log_after = rows(folder)
+    holdouts = [row for row in log_after if row["kind"] == "holdout"]
+    if card.get("holdout_target") is None and card.get("holdout_target_text") and holdouts:
+        card["holdout_target"] = bar(card["holdout_target_text"], holdouts[0]["score"], card["direction"])
+        save(folder, card)
     if len(holdouts) >= 2:
         h0 = holdouts[0]["score"]
         print(
@@ -2293,9 +2329,9 @@ def cmd_holdout(args):
         print(f"Holdout {number(score)}, visible best {number(card['best']['score'])}.")
     if card.get("holdout_target") is not None:
         ht = card["holdout_target"]
-        if bar_fully_reached(card, card["best"]["score"], holdouts):
+        if bar_fully_reached(card, card["best"]["score"], holdouts, log_after):
             print(f"BAR REACHED: holdout {number(score)} meets holdout bar {number(ht)}. The card says: {card['after']}.")
-        elif holdout_reached(card, holdouts):
+        elif holdout_reached(card, holdouts, log_after):
             print(
                 f"Holdout bar met ({number(score)} vs {number(ht)}), "
                 f"selection bar still pending ({number(card['best']['score'])} vs {number(card['target'])})."
@@ -2308,15 +2344,17 @@ def cmd_holdout(args):
 def cmd_raise(args):
     folder = resolve(args.name)
     card = load(folder)
-    holdouts = [row for row in rows(folder) if row["kind"] == "holdout"]
-    if not bar_fully_reached(card, card["best"]["score"], holdouts):
+    log_now = rows(folder)
+    holdouts = [row for row in log_now if row["kind"] == "holdout"]
+    if not bar_fully_reached(card, card["best"]["score"], holdouts, log_now):
         raise Fail("Reach the current bar before you raise it.")
     old = card["target"]
     card["target"] = bar(args.target, card["best"]["score"], card["direction"])
     if reached(card, card["best"]["score"]):
         raise Fail("The new bar is already met. Pick a harder one.")
+    old_label = number(old) if old is not None else "none"
     save(folder, card)
-    append(folder, {"kind": "raise", "why": f"bar {number(old)} -> {number(card['target'])}: {args.why}"})
+    append(folder, {"kind": "raise", "why": f"bar {old_label} -> {number(card['target'])}: {args.why}"})
     print(f"Bar raised to {number(card['target'])}.")
 
 
@@ -2340,13 +2378,15 @@ def cmd_relock(args):
         failed = failing_guards(card["guards"], card["timeout"], env=guard_env)
         if failed:
             raise Fail(f"A guard fails with the changed check: {failed[0]}\n{failed[1]}")
-        commit(roots, f"climb({card['name']}): fix the check\n\n{args.why}")
         _set_running(folder, "relock", phase="check", idea=args.why)
-        dev_score, _, _ = measure(card["check"], card["runs"], card["timeout"], folder / "best.txt", card["score"], score_mode(card), env=measure_env)
+        dev_score, _, _ = measure(card["check"], card["runs"], card["timeout"], folder / "last.txt", card["score"], score_mode(card), env=measure_env)
         if card.get("val"):
             _set_running(folder, "relock", phase="val", idea=args.why)
             val_score, _ = measure_val(card)
         score = select_score(card, dev_score, val_score)
+        if (folder / "last.txt").exists():
+            shutil.copyfile(folder / "last.txt", folder / "best.txt")
+        commit(roots, f"climb({card['name']}): fix the check\n\n{args.why}")
     finally:
         cache_path.unlink(missing_ok=True)
         _clear_running(folder)
@@ -2517,11 +2557,15 @@ def cmd_audit(args):
     introspection_actions = move37_introspection_actions(card, trajectory, density, has_divergence=has_divergence)
 
     ht_unmet_warn = None
-    if card.get("holdout_target") is not None and not holdout_reached(card, holdouts):
-        h_cur = number(holdouts[-1]["score"]) if holdouts else "not yet run"
+    ht_met_now = holdout_reached(card, holdouts, log) if card.get("holdout_target") is not None else None
+    if card.get("holdout_target") is not None and not ht_met_now:
+        if holdouts and since_h > 0:
+            h_cur = f"{number(holdouts[-1]['score'])} (stale: {since_h} kept step(s) since holdout)"
+        else:
+            h_cur = number(holdouts[-1]["score"]) if holdouts else "not yet run"
         ht_unmet_warn = (
             f"HOLDOUT TARGET NOT MET: blind holdout is {h_cur} vs --holdout-target {number(card['holdout_target'])} — "
-            "cannot claim victory until blind holdout meets its target."
+            "cannot claim victory until fresh blind holdout on current HEAD meets its target."
         )
 
     findings = []
@@ -2572,7 +2616,7 @@ def cmd_audit(args):
         "best": card["best"]["score"],
         "target": card.get("target"),
         "holdout_target": card.get("holdout_target"),
-        "holdout_target_met": holdout_reached(card, holdouts) if card.get("holdout_target") is not None else None,
+        "holdout_target_met": ht_met_now,
         "select_on": select_mode(card),
         "has_val": bool(card.get("val")),
         "direction": card["direction"],
@@ -2628,7 +2672,7 @@ def cmd_audit(args):
             print(f"Selection split: select_on={select_mode(card)} (blind --val enabled)")
         if holdouts:
             tr_text = f", transfer_ratio={transfer_ratio:.2f}" if transfer_ratio is not None else ""
-            ht_text = f", holdout_target={number(card['holdout_target'])} ({'MET' if holdout_reached(card, holdouts) else 'UNMET'})" if card.get("holdout_target") is not None else ""
+            ht_text = f", holdout_target={number(card['holdout_target'])} ({'MET' if ht_met_now else 'UNMET'})" if card.get("holdout_target") is not None else ""
             h_text = ", ".join(f"{number(h['score'])} ({h['why']})" for h in holdouts)
             print(f"Holdout: {h_text} | kept_since_holdout={since_h}{tr_text}{ht_text}")
         elif card.get("holdout"):
@@ -2778,7 +2822,7 @@ def cmd_review(args):
     append(folder, entry)
     print(f"Review logged after step {len(steps)}. Climb at least {PLATEAU} more steps before the next one.")
     holdouts = [row for row in log if row["kind"] == "holdout"]
-    if (card["target"] is not None or card.get("holdout_target") is not None) and not bar_fully_reached(card, card["best"]["score"], holdouts):
+    if (card["target"] is not None or card.get("holdout_target") is not None) and not bar_fully_reached(card, card["best"]["score"], holdouts, log):
         target_desc = f"{number(card['best']['score'])} vs {number(card['target'])}" if card["target"] is not None else f"holdout vs {number(card['holdout_target'])}"
         print(
             f"Bar not reached ({target_desc}). "
@@ -2987,17 +3031,46 @@ def _clone_tree(src, dst):
 def _prune_excluded(target, globs):
     if not globs or not target.exists():
         return 0
+    lowered = [g.lower() for g in globs]
+    def _matches(name, rel):
+        nl = name.lower()
+        rl = rel.lower()
+        rl_dir = rl + "/"
+        parts = rl.split("/")
+        return any(
+            fnmatch.fnmatch(nl, g)
+            or fnmatch.fnmatch(rl, g)
+            or fnmatch.fnmatch(rl_dir, g)
+            or any(fnmatch.fnmatch(seg, g) for seg in parts)
+            for g in lowered
+        )
     removed = 0
     if target.is_file() or target.is_symlink():
-        if any(fnmatch.fnmatch(target.name.lower(), g.lower()) for g in globs):
+        if _matches(target.name, target.name):
             target.unlink(missing_ok=True)
             return 1
         return 0
-    for dirpath, _dirnames, filenames in os.walk(target):
+    for dirpath, dirnames, filenames in os.walk(target):
+        kept_dirs = []
+        for dname in dirnames:
+            dpath = Path(dirpath) / dname
+            rel = dpath.relative_to(target).as_posix()
+            if _matches(dname, rel):
+                try:
+                    if dpath.is_symlink() or dpath.is_file():
+                        dpath.unlink(missing_ok=True)
+                    else:
+                        shutil.rmtree(dpath, ignore_errors=True)
+                    removed += 1
+                except OSError:
+                    pass
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
         for fname in filenames:
             fpath = Path(dirpath) / fname
             rel = fpath.relative_to(target).as_posix()
-            if any(fnmatch.fnmatch(fname.lower(), g.lower()) or fnmatch.fnmatch(rel.lower(), g.lower()) for g in globs):
+            if _matches(fname, rel):
                 try:
                     fpath.unlink(missing_ok=True)
                     removed += 1
@@ -3065,7 +3138,7 @@ def _hydrate_lane_worktree(main_root, card, worktree, clone_paths, link_paths, e
                 continue
             if entry.is_file():
                 shutil.copy2(entry, wt_hc / entry.name)
-            elif entry.is_dir() and entry.name == "engine":
+            elif entry.is_dir() and entry.name in ("engine", "kits"):
                 _copy_state_subpath(entry, wt_hc / entry.name)
 
     # 2. Copy any locked .hill-climb subpaths (including inside .hill-climb/<climb>/ if locked)
@@ -3389,11 +3462,17 @@ def cmd_race_check(args):
         last_out = lane_dir / "last.txt"
         val_score = None
         try:
-            dev_score, _, dev_seconds = measure(
-                card["check"], card["runs"], card["timeout"], last_out,
-                card["score"], score_mode(card), env=lane_env, cwd=worktree,
-                log_path=lane_log, log_prefix="dev    ",
-            )
+            if card.get("paired"):
+                dev_score, _, dev_seconds = paired(
+                    lane_dir, card, cache_env=lane_env, roots=[worktree],
+                    last_out=last_out, log_path=lane_log,
+                )
+            else:
+                dev_score, _, dev_seconds = measure(
+                    card["check"], card["runs"], card["timeout"], last_out,
+                    card["score"], score_mode(card), env=lane_env, cwd=worktree,
+                    log_path=lane_log, log_prefix="dev    ",
+                )
             _append_run_log(lane_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
             val_seconds = 0.0
             if card.get("val"):
@@ -3635,7 +3714,13 @@ def cmd_race_promote(args):
         no_probe=bool(getattr(args, "no_probe", False)),
     )
     print(f"Promoting race lane {lane!r} onto {card['branch']} via canonical `climb.py try`...")
-    cmd_try(try_args)
+    try:
+        cmd_try(try_args)
+    except BaseException:
+        if git("rev-parse", "HEAD", cwd=main_root) == prev_commit:
+            git("reset", "--hard", "-q", "HEAD", cwd=main_root)
+            git("clean", "-fdq", cwd=main_root)
+        raise
     updated = load(folder)
     if updated["best"]["commit"] != prev_commit:
         meta["status"] = "promoted"

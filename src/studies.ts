@@ -24,6 +24,7 @@
 // a StudyIO adapter; `--dir` may only narrow that root. Standalone tests may
 // inject a fake `StudyIO` explicitly.
 
+import { realpathSync } from "node:fs";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { posix } from "node:path";
 import { HillClimbError as PluginCliError } from "./errors.js";
@@ -139,9 +140,44 @@ export function isWithin(root: string, candidate: string): boolean {
   return relative !== "" && relative !== ".." && !relative.startsWith("../") && !posix.isAbsolute(relative);
 }
 
+/**
+ * The real path of `path`, or of its nearest existing ancestor plus the rest of
+ * the (not yet created) tail. Returns null when nothing along the chain exists,
+ * which is the case for the virtual paths unit tests pass to a fake StudyIO.
+ */
+function realPathOf(path: string): string | null {
+  let head = path;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(head);
+      return tail.length === 0 ? real : posix.join(real, ...tail.reverse());
+    } catch {
+      const parent = posix.dirname(head);
+      if (parent === head) return null;
+      tail.push(posix.basename(head));
+      head = parent;
+    }
+  }
+}
+
+/**
+ * Lexical containment alone is not enough: a symlink inside `--dir` can point
+ * anywhere. When both paths exist on disk, compare their real locations too.
+ * Virtual paths (fake IO in tests, unwritten output paths) keep the lexical
+ * answer, so nothing that never touches the filesystem gets rejected.
+ */
+function escapesRootByLink(root: string, candidate: string): boolean {
+  const realRoot = realPathOf(root);
+  if (realRoot === null) return false;
+  const realCandidate = realPathOf(candidate);
+  if (realCandidate === null) return false;
+  return !isWithin(stripTrailing(realRoot) || "/", realCandidate);
+}
+
 function assertWithin(root: string, candidate: string, operation: string): void {
   void operation;
-  if (isWithin(root, candidate)) return;
+  if (isWithin(root, candidate) && !escapesRootByLink(root, candidate)) return;
   throw new PluginCliError(`${candidate} is outside the selected directory ${root}`, {
     code: "path_outside_root",
     hint: `A study path from YAML/JSON or --artifact must stay under --dir. Move it under ${root} or pass the right --dir.`,
@@ -1121,18 +1157,28 @@ function assembleReport(input: {
   const { summaries, rows } = input;
   const budgets: Record<string, number | null> = {};
   const repeats: Record<string, number[]> = {};
+  /** Every budget seen for an arm, so a repeat that changed budget shows up. */
+  const seenBudgets: Record<string, Set<number | null>> = {};
   for (const row of rows) {
-    budgets[row.experiment] = row.budgetSeconds;
+    const seen = seenBudgets[row.experiment] ?? new Set<number | null>();
+    seen.add(row.budgetSeconds);
+    seenBudgets[row.experiment] = seen;
     const set = repeats[row.experiment] ?? [];
     if (!set.includes(row.repeat)) set.push(row.repeat);
     repeats[row.experiment] = set;
   }
+  for (const [experiment, seen] of Object.entries(seenBudgets)) {
+    // One budget per arm, or null: an arm whose repeats disagree has no single
+    // budget to report (and must not read as if it did).
+    const only = [...seen];
+    budgets[experiment] = only.length === 1 ? only[0]! : null;
+  }
   for (const key of Object.keys(repeats)) repeats[key] = (repeats[key] ?? []).sort((a, b) => a - b);
-  const budgetValues = Object.values(budgets);
+  // Compare every row, not one budget per arm: repeats of one arm can differ.
   const sameBudget =
-    budgetValues.length === 0
+    rows.length === 0
       ? null
-      : budgetValues.every((value) => value !== null && value === budgetValues[0]);
+      : rows.every((row) => row.budgetSeconds !== null && row.budgetSeconds === rows[0]!.budgetSeconds);
   const repeatSets = Object.values(repeats);
   const sameRepeats =
     repeatSets.length < 2

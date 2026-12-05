@@ -632,6 +632,7 @@ export interface ScannedClimb {
   bestCommit: string | null;
   preparedFiles: number;
   preparedSampleFiles: string[];
+  started?: number | null;
   updatedAt: string | null;
   running?: ScannedClimbRunning | null;
   runningLogTail?: string[];
@@ -1119,13 +1120,16 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
   }
 
   const warnings: string[] = [];
-  const engineInstalled = existsSync(engineFile(normalizedMain, "climb.py"));
-  const worktrees = linkedWorktreesOf(normalizedMain, warnings);
-  const roots = [normalizedMain, ...worktrees];
+  const mainCheckout = mainCheckoutOf(normalizedMain);
+  const effectiveMain = mainCheckout && existsSync(mainCheckout) ? resolve(mainCheckout) : normalizedMain;
+  const engineInstalled = existsSync(engineFile(normalizedMain, "climb.py")) || existsSync(engineFile(effectiveMain, "climb.py"));
+  const worktrees = linkedWorktreesOf(effectiveMain, warnings);
+  const rootSet = new Set<string>([effectiveMain, normalizedMain, ...worktrees]);
+  const roots = [...rootSet];
   const climbs: ScannedClimb[] = [];
 
   for (const root of roots) {
-    const isMain = root === normalizedMain;
+    const isMain = root === effectiveMain;
     const baseStateDir = stateDir(root);
     if (!existsSync(baseStateDir)) continue;
     const found = discoverClimbs(root);
@@ -1398,6 +1402,7 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         bestCommit: card.best.commit?.trim() || null,
         preparedFiles: 0,
         preparedSampleFiles: [],
+        started: typeof card.started === "number" && Number.isFinite(card.started) ? card.started : null,
         updatedAt,
         running,
         runningLogTail,

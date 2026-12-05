@@ -113,7 +113,16 @@ export function startLoopbackServer(
 
       if (method === "GET" && resource === "search") {
         const q = url.searchParams.get("q") ?? "";
-        const limit = Number(url.searchParams.get("limit") ?? "30");
+        let limit = 30;
+        if (url.searchParams.has("limit")) {
+          const rawLimit = url.searchParams.get("limit") ?? "";
+          const parsedLimit = Number(rawLimit);
+          if (rawLimit.trim() === "" || !Number.isFinite(parsedLimit) || !Number.isInteger(parsedLimit) || parsedLimit < 1) {
+            sendJson(res, 400, { error: "Invalid limit parameter; expected a positive integer" });
+            return;
+          }
+          limit = parsedLimit;
+        }
         sendJson(res, 200, { projectId, query: q, hits: repo.search(projectId, q, { limit }) });
         return;
       }
@@ -157,6 +166,7 @@ export function startLoopbackServer(
           body: String(body.body ?? ""),
           citations: Array.isArray(body.citations) ? body.citations.map(String) : undefined,
           locked: typeof body.locked === "boolean" ? body.locked : undefined,
+          allowUnlock: req.headers["x-hillclimb-human-confirmed"] === "true",
           actor: "rest-api",
         });
         sendJson(res, 201, { artifact: saved });
@@ -190,6 +200,11 @@ export function startLoopbackServer(
         const humanConfirmed = req.headers["x-hillclimb-human-confirmed"] === "true";
         if (isHumanDecision(parsed) && !humanConfirmed) {
           sendJson(res, 403, { error: "Human confirmation header required for contract/flow/track approval decisions" });
+          return;
+        }
+        const requireApproval = repo.getSetting(projectId, "requireApprovalForNewOutcomes") === "true";
+        if (requireApproval && parsed.op === "create_outcome" && !humanConfirmed) {
+          sendJson(res, 403, { error: "This project requires human approval for new outcomes. Use propose_outcome or pass x-hillclimb-human-confirmed: true." });
           return;
         }
         repo.act(projectId, parsed, { actor: String(body.actor ?? "rest-api"), via: "rest" });

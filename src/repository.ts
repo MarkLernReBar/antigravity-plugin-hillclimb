@@ -1083,6 +1083,8 @@ export function createRepository(db: DatabaseSync) {
       body: string;
       citations?: string[];
       locked?: boolean;
+      /** Explicit human/UI confirmation required to unlock a locked artifact. */
+      allowUnlock?: boolean;
       actor?: string | null;
     },
   ): ArtifactRecord {
@@ -1093,7 +1095,7 @@ export function createRepository(db: DatabaseSync) {
     const now = new Date().toISOString();
     const id = input.id?.trim() || slugId("art", title);
     const existing = getArtifact(project, id);
-    if (existing?.locked && input.locked !== false) {
+    if (existing?.locked && !(input.allowUnlock === true && input.locked === false)) {
       throw new Error(`Artifact "${existing.title}" (${id}) is locked; unlock it before editing.`);
     }
     const history: ArtifactRevision[] = existing ? [...existing.history] : [];
@@ -1249,21 +1251,31 @@ export function createRepository(db: DatabaseSync) {
     opts?: { types?: SearchHit["entityType"][]; limit?: number },
   ): SearchHit[] {
     const q = query.trim();
-    const limit = Math.min(Math.max(opts?.limit ?? 30, 1), 100);
+    const rawLimit = typeof opts?.limit === "number" && Number.isFinite(opts.limit) ? opts.limit : 30;
+    const limit = Math.min(Math.max(Math.floor(rawLimit), 1), 100);
     if (!q) return [];
-    const typeFilter = opts?.types && opts.types.length > 0 ? new Set(opts.types) : null;
+    const typesArr = opts?.types && opts.types.length > 0 ? [...new Set(opts.types)] : [];
+    const typeFilter = typesArr.length > 0 ? new Set(typesArr) : null;
     if (ftsAvailable) {
       const ftsQuery = sanitizeFtsQuery(q);
       if (ftsQuery) {
         try {
-          const sql = project
-            ? `SELECT project, entity_type, entity_id, title, snippet(hc_fts, 4, '[', ']', '…', 20) AS snippet, bm25(hc_fts) AS score
-               FROM hc_fts WHERE project = ? AND hc_fts MATCH ? ORDER BY score LIMIT ?`
-            : `SELECT project, entity_type, entity_id, title, snippet(hc_fts, 4, '[', ']', '…', 20) AS snippet, bm25(hc_fts) AS score
-               FROM hc_fts WHERE hc_fts MATCH ? ORDER BY score LIMIT ?`;
-          const rows = (project
-            ? db.prepare(sql).all(project, ftsQuery, limit * 2)
-            : db.prepare(sql).all(ftsQuery, limit * 2)) as Array<{
+          const whereClauses: string[] = [];
+          const params: (string | number)[] = [];
+          if (project) {
+            whereClauses.push("project = ?");
+            params.push(project);
+          }
+          whereClauses.push("hc_fts MATCH ?");
+          params.push(ftsQuery);
+          if (typesArr.length > 0) {
+            whereClauses.push(`entity_type IN (${typesArr.map(() => "?").join(", ")})`);
+            params.push(...typesArr);
+          }
+          const sql = `SELECT project, entity_type, entity_id, title, snippet(hc_fts, 4, '[', ']', '…', 20) AS snippet, bm25(hc_fts) AS score
+               FROM hc_fts WHERE ${whereClauses.join(" AND ")} ORDER BY score LIMIT ?`;
+          params.push(limit);
+          const rows = db.prepare(sql).all(...params) as Array<{
             project: string;
             entity_type: SearchHit["entityType"];
             entity_id: string;

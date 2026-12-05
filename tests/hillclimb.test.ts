@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,8 +15,9 @@ import { parseBestBreakdown } from "../src/state.js";
 import { actionSchema } from "../src/actions.js";
 import { lintTree } from "../src/linter.js";
 import { writeMirror } from "../src/mirror.js";
-import { ingestJunitReport } from "../src/ci-ingest.js";
-import { runStudyPreview } from "../src/studies.js";
+import { ingestJunitReport, postTestEvidenceBundle } from "../src/ci-ingest.js";
+import { buildStudyReport, localStudyIO, runStudyPreview } from "../src/studies.js";
+import { read as bridgeRead, recipe as bridgeRecipe } from "../src/search-bridge.js";
 import { computeInsights } from "../src/insights.js";
 import { exportShareableReport, generateArtifactFromTemplate } from "../src/artifacts.js";
 import { blueprintActions, listBlueprints, parseMarkdownImport } from "../src/templates.js";
@@ -2171,7 +2172,7 @@ experiments:
         // Trigger auto-track link between email-cov climb and EMAIL-COV outcome
         await client.callTool({ name: "app_tree", arguments: { projectId: "v070", force: true } });
 
-        // Flat holdout -> confirms on ac2 returns overfitWarning
+        // Flat zero-transfer holdout (OVERFIT WARNING) -> hard-refuses confirms on holdout criterion via both tools!
         const flatEv = await client.callTool({
           name: "hillclimb_add_evidence",
           arguments: {
@@ -2183,8 +2184,25 @@ experiments:
             source: "climb.py:email-cov",
           },
         });
-        assert.ok(!flatEv.isError);
-        assert.match(String((flatEv.structuredContent as { overfitWarning?: string }).overfitWarning ?? ""), /OVERFIT WARNING/);
+        assert.equal(flatEv.isError, true, "Zero-transfer OVERFIT WARNING must block confirms on holdout criterion");
+        assert.match(String((flatEv.content as Array<{ text?: string }>)[0]?.text ?? ""), /Cannot record confirms evidence for a holdout criterion/);
+        const flatAct = await client.callTool({
+          name: "hillclimb_act",
+          arguments: {
+            projectId: "v070",
+            action: {
+              op: "add_evidence",
+              key: "EMAIL-COV",
+              version: 1,
+              kind: "confirms",
+              criterionIds: ["ac2"],
+              track: "main",
+              text: "Holdout measured 0.60 vs 0.60 baseline",
+              source: "climb.py:email-cov",
+            },
+          },
+        });
+        assert.equal(flatAct.isError, true, "hillclimb_act must enforce the same holdout overfit guard");
 
         // Claim and release while still unverified & below target -> belowTargetNotice
         await client.callTool({ name: "hillclimb_claim", arguments: { projectId: "v070", key: "EMAIL-COV" } });
@@ -3513,8 +3531,8 @@ print(json.dumps({
       const corrKit = kitById("correctness");
       assert.ok(corrKit, "correctness kit must be bundled");
       const switched = draftForKit(prefilled, corrKit, sampleOutcome);
-      assert.equal(switched.target, "1.0");
-      assert.equal(switched.minGain, "0.01");
+      assert.equal(switched.target, "10");
+      assert.equal(switched.minGain, "1");
       assert.ok(switched.candidate.includes("run_eval.py"), `Expected switched candidate to use run_eval.py, got ${switched.candidate}`);
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
@@ -4234,6 +4252,441 @@ else:
       assert.ok(appHtml.includes("updates every 2s"), "dist/app.html must include 2s adaptive live indicator");
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("interrogate regressions (engine): gitignored locks, stale holdout gate, race exclude/kitcore/paired/promote rollback, relock atomicity, relative holdout-target, and raise without --target", () => {
+    const work = tempDir("hc-int-eng-");
+    const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+    const env = { ...process.env, HOME: join(work, "home"), HILL_CLIMB_HOME: join(work, "hc") };
+    mkdirSync(env.HOME, { recursive: true });
+    mkdirSync(env.HILL_CLIMB_HOME, { recursive: true });
+    try {
+      // #2: gitignored --lock file must still be hashed and reject tampering
+      const rLock = join(work, "r-lock");
+      mkdirSync(rLock, { recursive: true });
+      initGitRepo(rLock);
+      writeFileSync(join(rLock, ".gitignore"), "eval/holdout.json\n", "utf8");
+      mkdirSync(join(rLock, "eval"), { recursive: true });
+      writeFileSync(join(rLock, "eval", "holdout.json"), '{"target": 100}\n', "utf8");
+      writeFileSync(join(rLock, "check.py"), 'import json; print(json.load(open("eval/holdout.json"))["target"])\n', "utf8");
+      execFileSync("git", ["add", ".gitignore", "check.py"], { cwd: rLock });
+      execFileSync("git", ["commit", "-qm", "add eval"], { cwd: rLock });
+      execFileSync("python3", [climbPy, "init", "demo", "--goal", "g", "--check", "python3 check.py", "--direction", "max", "--target", "999", "--lock", "check.py", "--lock", "eval/holdout.json", "--here"], { cwd: rLock, env });
+      writeFileSync(join(rLock, "eval", "holdout.json"), '{"target": 1000}\n', "utf8");
+      writeFileSync(join(rLock, "app.py"), "def value():\n    return 3\n", "utf8");
+      const lockRes = spawnSync("python3", [climbPy, "try", "tamper"], { cwd: rLock, env, encoding: "utf8" });
+      assert.notEqual(lockRes.status, 0, "Tampering with gitignored locked file must fail climb.py try");
+      assert.match(lockRes.stdout + lockRes.stderr, /Locked files changed/);
+
+      // #3: stale holdout must not satisfy BAR REACHED or clean audit --strict after post-holdout kept steps
+      const rStale = join(work, "r-stale");
+      mkdirSync(rStale, { recursive: true });
+      initGitRepo(rStale);
+      writeFileSync(join(rStale, "dev.txt"), "50\n", "utf8");
+      writeFileSync(join(rStale, "holdout.txt"), "50\n", "utf8");
+      execFileSync("git", ["add", "dev.txt", "holdout.txt"], { cwd: rStale });
+      execFileSync("git", ["commit", "-qm", "add scores"], { cwd: rStale });
+      execFileSync("python3", [climbPy, "init", "stale", "--goal", "g", "--check", "cat dev.txt", "--holdout", "cat holdout.txt", "--holdout-once", "--direction", "max", "--target", "80", "--holdout-target", "70", "--here"], { cwd: rStale, env });
+      writeFileSync(join(rStale, "dev.txt"), "75\n", "utf8");
+      writeFileSync(join(rStale, "holdout.txt"), "75\n", "utf8");
+      execFileSync("python3", [climbPy, "try", "s1"], { cwd: rStale, env });
+      execFileSync("python3", [climbPy, "holdout", "stale", "--why", "cp"], { cwd: rStale, env });
+      writeFileSync(join(rStale, "dev.txt"), "90\n", "utf8");
+      writeFileSync(join(rStale, "holdout.txt"), "10\n", "utf8");
+      const staleTry = execFileSync("python3", [climbPy, "try", "s2"], { cwd: rStale, env, encoding: "utf8" });
+      assert.doesNotMatch(staleTry, /^BAR REACHED/m, "Stale holdout must not unlock BAR REACHED");
+      assert.equal(getClimbStatus(rStale, "stale").summary.holdoutTargetMet, false, "TS state must reject stale holdout");
+      const staleAudit = spawnSync("python3", [climbPy, "audit", "stale", "--strict"], { cwd: rStale, env, encoding: "utf8" });
+      assert.notEqual(staleAudit.status, 0, "audit --strict must fail when holdout reading is stale");
+
+      // #4: race start --clone --exclude must prune symlinked dirs and bare directory-name globs
+      const rExcl = join(work, "r-excl");
+      const secretDir = join(work, "secret-ho");
+      mkdirSync(rExcl, { recursive: true });
+      mkdirSync(secretDir, { recursive: true });
+      writeFileSync(join(secretDir, "cases.json"), '{"secret":"TOP"}\n', "utf8");
+      initGitRepo(rExcl);
+      writeFileSync(join(rExcl, ".gitignore"), "cache/\n", "utf8");
+      writeFileSync(join(rExcl, "check.py"), "print(10)\n", "utf8");
+      execFileSync("git", ["add", ".gitignore", "check.py"], { cwd: rExcl });
+      execFileSync("git", ["commit", "-qm", "add cache"], { cwd: rExcl });
+      mkdirSync(join(rExcl, "cache", "holdout_dir"), { recursive: true });
+      writeFileSync(join(rExcl, "cache", "holdout_dir", "cases.json"), '{"secret":"DIR"}\n', "utf8");
+      symlinkSync(secretDir, join(rExcl, "cache", "holdout_link"));
+      execFileSync("python3", [climbPy, "init", "ex", "--goal", "g", "--check", "python3 check.py", "--direction", "max", "--target", "20", "--lock", "check.py", "--here"], { cwd: rExcl, env });
+      execFileSync("python3", [climbPy, "race", "start", "laneA", "--clone", "cache", "--exclude", "*holdout_link*", "--exclude", "holdout_dir"], { cwd: rExcl, env });
+      const laneExcl = join(rExcl, ".hill-climb", ".lanes", "ex", "laneA");
+      assert.equal(existsSync(join(laneExcl, "cache", "holdout_link")), false, "Excluded directory symlink must be pruned");
+      assert.equal(existsSync(join(laneExcl, "cache", "holdout_dir")), false, "Excluded directory glob must be pruned");
+      execFileSync("python3", [climbPy, "race", "clean", "--all"], { cwd: rExcl, env });
+
+      // #7: race lane worktree must hydrate .hill-climb/kits/kitcore.py for kit climbs
+      const rKit = join(work, "r-kit");
+      mkdirSync(rKit, { recursive: true });
+      initGitRepo(rKit);
+      installEngine(rKit);
+      execFileSync("python3", [join(rKit, ".hill-climb", "engine", "climb.py"), "init", "k1", "--goal", "g", "--check", "python3 .hill-climb/kits/correctness/score.py --manifest .hill-climb/kits/correctness/cases.json --results .hill-climb/kits/correctness/fixtures/sample-good.jsonl", "--direction", "max", "--target", "10", "--lock", ".hill-climb/kits/correctness"], { cwd: rKit, env });
+      execFileSync("python3", [join(rKit, ".hill-climb", "engine", "climb.py"), "race", "start", "lk", "--name", "k1"], { cwd: rKit, env });
+      const wtKit = join(rKit, ".hill-climb", ".lanes", "k1", "lk");
+      writeFileSync(join(wtKit, "app.py"), "def value():\n    return 9\n", "utf8");
+      const kitLaneOut = execFileSync("python3", [join(rKit, ".hill-climb", "engine", "climb.py"), "race", "check", "lk", "test kitcore", "--name", "k1"], { cwd: rKit, env, encoding: "utf8" });
+      assert.doesNotMatch(kitLaneOut, /ModuleNotFoundError/, "race check must hydrate kitcore.py");
+      execFileSync("python3", [join(rKit, ".hill-climb", "engine", "climb.py"), "race", "clean", "--all", "--name", "k1"], { cwd: rKit, env });
+
+      // #8: relative --holdout-target 2x resolves on subsequent climb.py holdout --why baseline
+      const rRel = join(work, "r-rel");
+      mkdirSync(rRel, { recursive: true });
+      initGitRepo(rRel);
+      writeFileSync(join(rRel, "s.txt"), "10\n", "utf8");
+      writeFileSync(join(rRel, "h.py"), 'import os, sys\nif not os.path.exists("h.txt"): sys.exit(1)\nprint(open("h.txt").read().strip())\n', "utf8");
+      execFileSync("git", ["add", "s.txt", "h.py"], { cwd: rRel });
+      execFileSync("git", ["commit", "-qm", "init rel"], { cwd: rRel });
+      execFileSync("python3", [climbPy, "init", "rel", "--goal", "g", "--check", "cat s.txt", "--holdout", "python3 h.py", "--direction", "max", "--target", "20", "--holdout-target", "2x", "--here"], { cwd: rRel, env });
+      writeFileSync(join(rRel, "h.txt"), "10\n", "utf8");
+      execFileSync("python3", [climbPy, "holdout", "rel", "--why", "baseline"], { cwd: rRel, env });
+      const relCard = JSON.parse(readFileSync(join(rRel, ".hill-climb", "rel", "card.json"), "utf8")) as { holdout_target: number | null };
+      assert.equal(relCard.holdout_target, 20, "Relative holdout_target 2x must resolve to 20 once baseline holdout is recorded");
+      writeFileSync(join(rRel, "s.txt"), "25\n", "utf8");
+      const relTry = execFileSync("python3", [climbPy, "try", "dev only"], { cwd: rRel, env, encoding: "utf8" });
+      assert.doesNotMatch(relTry, /^BAR REACHED/m, "Dev-only gain must not declare BAR REACHED while resolved holdout_target is unmet");
+
+      // #9: failed cmd_relock must not commit a broken check or brick subsequent try
+      const rRelock = join(work, "r-relock");
+      mkdirSync(rRelock, { recursive: true });
+      initGitRepo(rRelock);
+      writeFileSync(join(rRelock, "check.py"), "print(10)\n", "utf8");
+      execFileSync("git", ["add", "check.py"], { cwd: rRelock });
+      execFileSync("git", ["commit", "-qm", "check"], { cwd: rRelock });
+      execFileSync("python3", [climbPy, "init", "rl", "--goal", "g", "--check", "python3 check.py", "--direction", "max", "--target", "20", "--lock", "check.py", "--here"], { cwd: rRelock, env });
+      const headBefore = execFileSync("git", ["rev-parse", "HEAD"], { cwd: rRelock, encoding: "utf8" }).trim();
+      writeFileSync(join(rRelock, "check.py"), 'raise RuntimeError("broken")\n', "utf8");
+      const rlRes = spawnSync("python3", [climbPy, "relock", "rl", "--why", "broken"], { cwd: rRelock, env, encoding: "utf8" });
+      assert.notEqual(rlRes.status, 0);
+      assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: rRelock, encoding: "utf8" }).trim(), headBefore, "Failed relock must not advance HEAD");
+
+      // #10 & #11: paired race check ranks accurately under drift & failed race promote leaves main clean
+      const rPaired = join(work, "r-paired");
+      mkdirSync(rPaired, { recursive: true });
+      initGitRepo(rPaired);
+      const loadFile = join(rPaired, "spd.txt");
+      writeFileSync(loadFile, "1.0\n", "utf8");
+      writeFileSync(join(rPaired, ".gitignore"), "spd.txt\n", "utf8");
+      writeFileSync(join(rPaired, "app.py"), "BASE = 100\n", "utf8");
+      writeFileSync(join(rPaired, "lane_only.txt"), "0\n", "utf8");
+      writeFileSync(join(rPaired, "check.py"), `import pathlib, app\nprint(app.BASE * float(pathlib.Path(${JSON.stringify(loadFile)}).read_text()))\n`, "utf8");
+      execFileSync("git", ["add", "."], { cwd: rPaired });
+      execFileSync("git", ["commit", "-qm", "paired"], { cwd: rPaired });
+      execFileSync("python3", [climbPy, "init", "pr", "--goal", "g", "--check", "python3 check.py", "--direction", "max", "--runs", "2", "--paired", "--target", "105", "--max-steps", "1", "--hard", "--lock", "check.py"], { cwd: rPaired, env });
+      execFileSync("python3", [climbPy, "race", "start", "lane-a", "lane-b", "--name", "pr"], { cwd: rPaired, env });
+      const wtA = join(rPaired, ".hill-climb", ".lanes", "pr", "lane-a");
+      const wtB = join(rPaired, ".hill-climb", ".lanes", "pr", "lane-b");
+      writeFileSync(join(wtA, "app.py"), "BASE = 110\n", "utf8");
+      writeFileSync(join(wtA, "lane_only.txt"), "15\n", "utf8");
+      writeFileSync(join(wtB, "app.py"), "BASE = 90\n", "utf8");
+      writeFileSync(loadFile, "0.5\n", "utf8");
+      const outA = execFileSync("python3", [climbPy, "race", "check", "lane-a", "real +10%", "--name", "pr"], { cwd: rPaired, env, encoding: "utf8" });
+      writeFileSync(loadFile, "1.2\n", "utf8");
+      const outB = execFileSync("python3", [climbPy, "race", "check", "lane-b", "real -10%", "--name", "pr"], { cwd: rPaired, env, encoding: "utf8" });
+      assert.match(outA, /WINNER\s+110/, "Paired race check must score real +10% lane as WINNER 110 despite 0.5x load drift");
+      assert.match(outB, /NO GAIN\s+90/, "Paired race check must score real -10% lane as NO GAIN 90 despite 1.2x load drift");
+      writeFileSync(join(rPaired, "app.py"), "BASE = 102\n", "utf8");
+      execFileSync("python3", [climbPy, "try", "use step budget"], { cwd: rPaired, env });
+      const failProm = spawnSync("python3", [climbPy, "race", "promote", "lane-a", "--name", "pr"], { cwd: rPaired, env, encoding: "utf8" });
+      assert.notEqual(failProm.status, 0);
+      assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: rPaired, encoding: "utf8" }).trim(), "", "Failed race promote must leave main checkout clean");
+      execFileSync("python3", [climbPy, "race", "clean", "--all", "--name", "pr"], { cwd: rPaired, env });
+
+      // #12: climb.py raise succeeds when only --holdout-target was set (target=None)
+      const rRaise = join(work, "r-raise");
+      mkdirSync(rRaise, { recursive: true });
+      initGitRepo(rRaise);
+      writeFileSync(join(rRaise, "s.txt"), "10\n", "utf8");
+      writeFileSync(join(rRaise, "h.txt"), "10\n", "utf8");
+      execFileSync("git", ["add", "s.txt", "h.txt"], { cwd: rRaise });
+      execFileSync("git", ["commit", "-qm", "raise"], { cwd: rRaise });
+      execFileSync("python3", [climbPy, "init", "rz", "--goal", "g", "--check", "cat s.txt", "--holdout", "cat h.txt", "--direction", "max", "--holdout-target", "20", "--here"], { cwd: rRaise, env });
+      writeFileSync(join(rRaise, "s.txt"), "25\n", "utf8");
+      writeFileSync(join(rRaise, "h.txt"), "25\n", "utf8");
+      execFileSync("python3", [climbPy, "try", "hit 25"], { cwd: rRaise, env });
+      execFileSync("python3", [climbPy, "holdout", "rz", "--why", "verify"], { cwd: rRaise, env });
+      const raiseOut = execFileSync("python3", [climbPy, "raise", "50", "--why", "higher"], { cwd: rRaise, env, encoding: "utf8" });
+      assert.match(raiseOut, /Bar raised to 50/);
+      const raiseLog = readFileSync(join(rRaise, ".hill-climb", "rz", "log.jsonl"), "utf8");
+      assert.match(raiseLog, /"kind":\s*"raise"/);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("interrogate regressions (bridge, runtime, auto-track, repo-ops): improving holdout proof, kept step count, cross-track dedupe, manual outcome collision, plateau block, drop+reinit, linked worktree scan", async () => {
+    const work = tempDir("hc-int-br-");
+    const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+    const env = { ...process.env, HOME: join(work, "home"), HILL_CLIMB_HOME: join(work, "hc") };
+    mkdirSync(env.HOME, { recursive: true });
+    mkdirSync(env.HILL_CLIMB_HOME, { recursive: true });
+    try {
+      // #1 & #23: search-bridge repo proof captures new holdout score & counts only kept steps
+      const rBr = join(work, "r-br");
+      mkdirSync(rBr, { recursive: true });
+      initGitRepo(rBr);
+      writeFileSync(join(rBr, "app.py"), "X = 1\n", "utf8");
+      writeFileSync(join(rBr, "check.py"), "import app; print(app.X)\n", "utf8");
+      writeFileSync(join(rBr, "holdout.py"), "import app; print(app.X)\n", "utf8");
+      writeFileSync(join(rBr, "guard.py"), "print('ok')\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rBr });
+      execFileSync("git", ["commit", "-qm", "init br"], { cwd: rBr });
+      const outcome: Outcome = {
+        key: "O1", goalKey: "G1", title: "Perf", story: "Fast", version: 1, rank: 1, recheckDays: null, dependsOn: [],
+        criteria: [{ id: "C1", given: "g", when: "w", then: "t" }],
+        availability: "active", availabilityReason: null, deferredUntil: null, tags: [],
+        created: new Date().toISOString(), updated: new Date().toISOString(),
+      };
+      const rec = bridgeRecipe({
+        workspace: { directory: rBr },
+        outcome, ancestors: [], engine: "repo",
+        rig: { engine: "repo", name: "btest", check: ["python3 check.py"], direction: "max", target: 10, guard: ["python3 guard.py"], holdout: "python3 holdout.py", lock: ["check.py", "holdout.py"] },
+      });
+      for (const f of rec.files) {
+        const p = join(rBr, f.path);
+        mkdirSync(dirname(p), { recursive: true });
+        writeFileSync(p, f.content, "utf8");
+      }
+      execFileSync("sh", ["-c", rec.activation], { cwd: rBr, env });
+      writeFileSync(join(rBr, "app.py"), "X = 0\n", "utf8");
+      execFileSync("python3", [climbPy, "try", "bad undone", "--name", "btest"], { cwd: rBr, env });
+      writeFileSync(join(rBr, "app.py"), "X = 10\n", "utf8");
+      execFileSync("python3", [climbPy, "try", "good kept", "--name", "btest"], { cwd: rBr, env });
+      execFileSync("sh", ["-c", rec.proof], { cwd: rBr, env });
+      const br = await bridgeRead({ workspace: { directory: rBr }, outcome, engine: "repo", runId: rec.runId });
+      assert.equal(br.reason, null, `Improving holdout climb must reconcile cleanly, got: ${br.reason}`);
+      assert.ok(br.receipt && br.receipt.verdict === "confirms");
+      assert.match(br.receipt.text, /1 step kept/, `Expected only 1 kept step (excluding undone), got: ${br.receipt.text}`);
+
+      // #18: cross-track receipt deduplication must scope by track
+      const rTrk = join(work, "r-trk");
+      const dTrk = join(work, "d-trk");
+      mkdirSync(rTrk, { recursive: true });
+      mkdirSync(dTrk, { recursive: true });
+      initGitRepo(rTrk);
+      installEngine(rTrk);
+      const dbTrk = openDatabase(dTrk);
+      const repoTrk = createRepository(dbTrk);
+      const projTrk = repoTrk.registerProject({ id: "ptrk", name: "Trk", directory: rTrk });
+      repoTrk.act(projTrk.id, { op: "create_goal", key: "G1", parentGoalKey: null, title: "Core", brief: "Core", rank: 1 });
+      repoTrk.act(projTrk.id, { op: "create_outcome", key: "O1", goalKey: "G1", contract: { title: "Checkout", story: "S", criteria: [{ id: "C1", given: "g", when: "w", then: "t" }], dependsOn: [], rank: 1, recheckDays: null } });
+      repoTrk.act(projTrk.id, { op: "create_track", name: "staging", description: "Staging" });
+      const rtTrk = createRuntime(repoTrk, { automatic: false, disableConversationService: true });
+      rtTrk.saveRig(projTrk.id, "O1", 1, { engine: "repo", name: "o1-trk", goal: "pass", direction: "max", target: 1, check: ["echo 1"], guard: ["true"], holdout: "echo 1", lock: ["app.py"], criteria: ["C1"] });
+      const stgRun = await rtTrk.dispatch(projTrk.id, "O1", "repo", "staging");
+      execFileSync("sh", ["-c", stgRun.activation], { cwd: rTrk, env });
+      execFileSync("sh", ["-c", stgRun.proof], { cwd: rTrk, env });
+      await rtTrk.reconcile(projTrk.id);
+      rtTrk.retire(stgRun.runId, "closed", "done");
+      const mainRun = await rtTrk.dispatch(projTrk.id, "O1", "repo", "main");
+      execFileSync("sh", ["-c", mainRun.proof], { cwd: rTrk, env });
+      await rtTrk.reconcile(projTrk.id);
+      assert.equal(repoTrk.view(projTrk.id, "main").ranked[0]?.signal, "verified", "main track must receive its own confirms evidence independent of staging");
+      dbTrk.close();
+
+      // #19, #20, #21, #22: manual outcome isolation, plateau warning block, drop+reinit sync, and linked worktree scan
+      const rMain = join(work, "r-main");
+      const rWt = join(work, "r-wt");
+      const dAt = join(work, "d-at");
+      mkdirSync(rMain, { recursive: true });
+      mkdirSync(dAt, { recursive: true });
+      initGitRepo(rMain);
+      writeFileSync(join(rMain, "dev.txt"), "0.50\n", "utf8");
+      writeFileSync(join(rMain, "hold.txt"), "0.50\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rMain });
+      execFileSync("git", ["commit", "-qm", "init at"], { cwd: rMain });
+      execFileSync("python3", [climbPy, "init", "latency", "--goal", "gen", "--check", "cat dev.txt", "--holdout", "cat hold.txt", "--direction", "max", "--target", "0.90"], { cwd: rMain, env });
+      writeFileSync(join(rMain, "dev.txt"), "0.66\n", "utf8");
+      writeFileSync(join(rMain, "hold.txt"), "0.65\n", "utf8");
+      execFileSync("python3", [climbPy, "try", "s1", "--name", "latency"], { cwd: rMain, env });
+      execFileSync("python3", [climbPy, "holdout", "latency", "--why", "cp1"], { cwd: rMain, env });
+      writeFileSync(join(rMain, "dev.txt"), "0.90\n", "utf8");
+      execFileSync("python3", [climbPy, "try", "s2", "--name", "latency"], { cwd: rMain, env });
+      execFileSync("git", ["worktree", "add", "-q", "-b", "wt-b", rWt, "main"], { cwd: rMain });
+      execFileSync("python3", [climbPy, "init", "wt-climb", "--goal", "w", "--check", "cat dev.txt", "--direction", "max", "--target", "2.0"], { cwd: rWt, env });
+
+      const fromWt = scanProjectClimbs(rWt, { bypassCache: true }).climbs.map((c) => c.name);
+      assert.ok(fromWt.includes("latency") && fromWt.includes("wt-climb"), `Scanning from linked worktree must find both climbs, got ${JSON.stringify(fromWt)}`);
+
+      const dbAt = openDatabase(dAt);
+      const repoAt = createRepository(dbAt);
+      repoAt.registerProject({ id: "pat", name: "AT", directory: rMain });
+      repoAt.act("pat", { op: "create_goal", key: "G1", parentGoalKey: null, title: "Manual Goal", brief: "Manual", rank: 1 });
+      repoAt.act("pat", { op: "create_outcome", key: "LATENCY", goalKey: "G1", contract: { title: "Manual auth p99", story: "SLA", criteria: [{ id: "C1", given: "auth", when: "load", then: "p99 < 100ms" }], dependsOn: [], rank: 1, recheckDays: null } });
+      const tracker = createAutoTracker(repoAt);
+      const synced1 = tracker.syncScannedClimbs("pat", scanProjectClimbs(rMain, { bypassCache: true }));
+      const latClimb = synced1.climbs.find((c) => c.name === "latency")!;
+      assert.notEqual(latClimb.outcomeKey, "LATENCY", "Auto-track must never hijack an unrelated manual outcome under G1");
+      const viewAt = repoAt.view("pat");
+      assert.equal(viewAt.ranked.find((r) => r.key === "LATENCY")?.signal, "unverified");
+      assert.equal(viewAt.ranked.find((r) => r.key === latClimb.outcomeKey)?.signal, "unverified", "Holdout plateau / widening gap must block auto-verification");
+
+      // #21: drop + re-init reusing same climb name must sync fresh steps
+      execFileSync("python3", [climbPy, "drop", "latency"], { cwd: rMain, env });
+      writeFileSync(join(rMain, "dev.txt"), "0.20\n", "utf8");
+      execFileSync("git", ["add", "dev.txt"], { cwd: rMain });
+      execFileSync("git", ["commit", "-qm", "reset dev"], { cwd: rMain });
+      execFileSync("python3", [climbPy, "init", "latency", "--goal", "reinit", "--check", "cat dev.txt", "--direction", "max", "--target", "0.90"], { cwd: rMain, env });
+      writeFileSync(join(rMain, "dev.txt"), "0.55\n", "utf8");
+      execFileSync("python3", [climbPy, "try", "fresh step 1", "--name", "latency"], { cwd: rMain, env });
+      tracker.syncScannedClimbs("pat", scanProjectClimbs(rMain, { bypassCache: true }));
+      const linkRow = dbAt.prepare("SELECT last_synced_steps FROM hc_climb_links WHERE climb_name = 'latency'").get() as { last_synced_steps: number };
+      assert.equal(linkRow.last_synced_steps, 1, "Re-initialized climb after drop must reset sync watermark and sync step 1");
+      dbAt.close();
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("interrogate regressions (security, CI, studies, search, exports, insights, RigEditor)", async () => {
+    const work = tempDir("hc-int-sec-");
+    const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+    try {
+      const dataDir = join(work, "data");
+      mkdirSync(dataDir, { recursive: true });
+      const db = openDatabase(dataDir);
+      const repo = createRepository(db);
+      repo.act("default", { op: "create_goal", key: "G1", parentGoalKey: null, title: "Public Goal", brief: "Public", rank: 1 });
+      repo.act("default", { op: "create_goal", key: "G2", parentGoalKey: null, title: "Secret Goal", brief: "Secret", rank: 2 });
+      repo.act("default", { op: "create_outcome", key: "HC-1", goalKey: "G1", contract: { title: "Public Outcome", story: "S", criteria: [{ id: "C1", given: "A", when: "B", then: "C" }, { id: "C2", given: "D", when: "E", then: "F" }], dependsOn: [], rank: 1, recheckDays: null } });
+      repo.act("default", { op: "create_outcome", key: "SEC-1", goalKey: "G2", contract: { title: "CONFIDENTIAL_INTERNAL", story: "S", criteria: [{ id: "C1", given: "A", when: "B", then: "C" }], dependsOn: [], rank: 1, recheckDays: null } });
+      repo.act("default", { op: "add_evidence", key: "SEC-1", version: 1, kind: "denies", criterionIds: ["C1"], track: "main", source: "ci", text: "secret fail" });
+
+      // #5: locked artifact cannot be unlocked via saveArtifact without allowUnlock: true
+      repo.saveArtifact("default", { id: "locked-1", title: "Signoff", body: "HUMAN", locked: true });
+      assert.throws(() => repo.saveArtifact("default", { id: "locked-1", title: "Signoff", body: "HACK", locked: false }), /is locked/);
+      repo.saveArtifact("default", { id: "locked-1", title: "Signoff", body: "HUMAN", locked: false, allowUnlock: true });
+      assert.equal(repo.getArtifact("default", "locked-1")?.locked, false);
+
+      // #26 & #27: FTS search with types filter + HTTP invalid limit=abc returns 400
+      repo.saveArtifact("default", { id: "rep-2", title: "Security Report", body: "alpha section followed by beta section" });
+      for (let i = 1; i <= 4; i += 1) {
+        repo.act("default", { op: "create_goal", key: `GF${i}`, parentGoalKey: null, title: `alpha beta ${i}`, brief: "alpha beta", rank: i + 10 });
+      }
+      const typedHits = repo.search("default", "alpha beta", { types: ["artifact"], limit: 2 });
+      assert.ok(typedHits.some((h) => h.entityId === "rep-2"), "FTS types filter must apply in SQL before LIMIT");
+      assert.ok(repo.search("default", "alpha", { limit: Number.NaN }).length > 0, "NaN limit must fall back safely instead of returning []");
+
+      // #13 & #27 HTTP: requireApprovalForNewOutcomes + invalid limit=abc
+      repo.setSetting("default", "requireApprovalForNewOutcomes", "true");
+      const srv = await startLoopbackServer(repo, { port: 0, token: "tok" });
+      try {
+        const badLimit = await fetch(`${srv.url}/api/v1/projects/default/search?q=alpha&limit=abc`, { headers: { Authorization: "Bearer tok" } });
+        assert.equal(badLimit.status, 400, "Invalid search limit must return HTTP 400");
+        const unapproved = await fetch(`${srv.url}/api/v1/projects/default/act`, {
+          method: "POST",
+          headers: { Authorization: "Bearer tok", "Content-Type": "application/json" },
+          body: JSON.stringify({ op: "create_outcome", key: "O-REST", goalKey: "G1", contract: { title: "X", story: "S", criteria: [{ id: "C1", given: "g", when: "w", then: "t" }] } }),
+        });
+        assert.equal(unapproved.status, 403, "HTTP /act must enforce requireApprovalForNewOutcomes");
+      } finally {
+        await srv.close();
+      }
+      // #13 CLI act & import --apply must enforce requireApprovalForNewOutcomes
+      const cliEnv = { ...process.env, HOME: work, HILLCLIMB_DATA_DIR: dataDir, HILLCLIMB_DISABLE_CONVERSATION_SERVICE: "1" };
+      const cliAct = spawnSync(process.execPath, [join(PLUGIN_ROOT, "dist", "cli.mjs"), "act", '{"op":"create_outcome","key":"O-CLI","goalKey":"G1","contract":{"title":"X","story":"S","criteria":[{"id":"C1","given":"g","when":"w","then":"t"}]}}', "--project", "default"], { env: cliEnv, encoding: "utf8" });
+      assert.notEqual(cliAct.status, 0, "CLI act must refuse direct create_outcome when requireApprovalForNewOutcomes is true");
+      writeFileSync(join(work, "spec.md"), "# Imported\n\n## Imported Outcome\n- As a user, I want Z, so that W.\n- Given A, when B, then C.\n", "utf8");
+      execFileSync(process.execPath, [join(PLUGIN_ROOT, "dist", "cli.mjs"), "import", "--file", join(work, "spec.md"), "--project", "default", "--apply"], { env: cliEnv });
+      assert.equal(repo.read("default").outcomes.some((o) => o.key === "O-CLI" || o.key === "HC-Z"), false, "CLI import --apply must route new outcomes to proposals when requireApprovalForNewOutcomes is true");
+      assert.ok(repo.read("default").changes.length > 0, "CLI import --apply should record pending change proposals");
+
+      // #14 & #17: shell quoting in hillclimb-evidence.mjs --commands + single-quoted JUnit XML & CDATA system-out
+      const xmlPath = join(work, "junit.xml");
+      writeFileSync(xmlPath, `<testsuite tests="2">
+  <testcase name='HC-1@1#C1 single-quoted xml attr' time='0.1'/>
+  <testcase name="HC-1@1#C2 passing test logging xml snippet" time="0.2">
+    <system-out><![CDATA[Example: <failure message="mock">not real</failure>]]></system-out>
+  </testcase>
+</testsuite>\n`, "utf8");
+      const jIngest = ingestJunitReport(repo, { project: "default", report: xmlPath, format: "junit", apply: false });
+      const confirmedCriteria = jIngest.payload.records.items.flatMap((i) => i.criterionIds).sort();
+      assert.deepEqual(confirmedCriteria, ["C1", "C2"], "Both single-quoted (C1) and double-quoted (C2) JUnit testcases must parse");
+      assert.ok(jIngest.payload.records.items.every((i) => i.kind === "confirms"), "CDATA <failure> in <system-out> must not flip passing tests to denies");
+      const treeJson = join(work, "tree.json");
+      writeFileSync(treeJson, JSON.stringify({ outcomes: [{ key: "HC-1", version: 1, criteria: [{ id: "C1", given: "A", when: "B", then: "C" }, { id: "C2", given: "D", when: "E", then: "F" }] }] }), "utf8");
+      const cmdOut = execFileSync(process.execPath, [join(PLUGIN_ROOT, "assets", "ci", "hillclimb-evidence.mjs"), "--report", xmlPath, "--contract", treeJson, "--out", join(work, "b.json"), "--project", "demo; echo PWNED #", "--commands"], { encoding: "utf8" });
+      assert.match(cmdOut, /--project 'demo; echo PWNED #'/, "--project must be POSIX-single-quoted in --commands output");
+
+      // #16: postTestEvidenceBundle enforces bundle.contractFrozenAt
+      const bundlePath = join(work, "bundle.json");
+      writeFileSync(bundlePath, JSON.stringify({
+        version: 1, source: "ci:1", track: "main", created: new Date().toISOString(), contractFrozenAt: "2020-01-01T00:00:00.000Z",
+        evidence: [{ id: "ev_ci_freeze", key: "HC-1", version: 1, criterionIds: ["C1"], kind: "confirms", track: "main", text: "ok", source: "ci:1", created: new Date().toISOString() }],
+      }), "utf8");
+      const postRes = postTestEvidenceBundle(repo, { project: "default", bundle: bundlePath, apply: true });
+      assert.equal(postRes.exitCode, 2, "postTestEvidenceBundle must reject violated contractFrozenAt");
+      assert.equal(postRes.payload.applied, 0);
+
+      // #15 & #24: studies symlink escape blocked & mixed per-repeat budgets set sameBudget=false
+      mkdirSync(join(work, "studies", "experiments"), { recursive: true });
+      mkdirSync(join(work, "outside"), { recursive: true });
+      writeFileSync(join(work, "outside", "secret.yaml"), "name: leaked\nproblems: [p1]\nrepeats: 1\nexperiments:\n  a: { climber: greedy }\n", "utf8");
+      symlinkSync(join(work, "outside", "secret.yaml"), join(work, "studies", "experiments", "linked.yaml"));
+      await assert.rejects(() => runStudyPreview({ dir: join(work, "studies"), spec: "experiments/linked.yaml" }), /outside the selected directory/);
+      const studyDir = join(work, "study-budgets");
+      for (const [rn, sn, exp, rep, b] of [["r1", "s1", "ctrl", 1, 60], ["r1", "s2", "ctrl", 2, 3600], ["r1", "s3", "treat", 1, 3600], ["r1", "s4", "treat", 2, 3600]] as const) {
+        const sd = join(studyDir, "runs", rn, "searches", sn);
+        mkdirSync(sd, { recursive: true });
+        writeFileSync(join(studyDir, "runs", rn, "run.yaml"), `run_id: ${rn}\nname: s\n`, "utf8");
+        writeFileSync(join(sd, "search.yaml"), `study: s\nexperiment: ${exp}\nrepeat: ${rep}\nproblem_id: p1\nbudget_s: ${b}\n`, "utf8");
+        writeFileSync(join(sd, "status.json"), JSON.stringify({ state: "done", selected: { holdout_score: 0.5 } }), "utf8");
+        writeFileSync(join(sd, "journal.jsonl"), "", "utf8");
+      }
+      const studyRep = await buildStudyReport({ io: localStudyIO(), root: studyDir });
+      assert.equal(studyRep.matched.sameBudget, false, "Mixed budgets across repeats of the same arm must set sameBudget=false");
+
+      // #25: scoped Markdown export must not leak out-of-scope outcomes
+      const mdScoped = exportShareableReport(repo, "default", { format: "markdown", goalKey: "G1" });
+      assert.equal(mdScoped.outcomesIncluded, 1);
+      assert.equal(mdScoped.content.includes("SEC-1"), false, "Scoped Markdown export must not leak SEC-1");
+      assert.match(mdScoped.content, /0\/1 outcomes verified/);
+
+      // #28: computeInsights counts guard regressions from row.why and attributes climb.py:* evidence
+      const rIns = join(work, "r-ins");
+      mkdirSync(rIns, { recursive: true });
+      initGitRepo(rIns);
+      writeFileSync(join(rIns, "score.txt"), "10\n", "utf8");
+      writeFileSync(join(rIns, "guard.txt"), "PASS\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rIns });
+      execFileSync("git", ["commit", "-qm", "ins"], { cwd: rIns });
+      const insEnv = { ...process.env, HOME: join(work, "h-ins"), HILL_CLIMB_HOME: join(work, "hc-ins") };
+      mkdirSync(insEnv.HOME, { recursive: true });
+      mkdirSync(insEnv.HILL_CLIMB_HOME, { recursive: true });
+      execFileSync("python3", [climbPy, "init", "ins", "--goal", "g", "--check", "cat score.txt", "--guard", "grep -q PASS guard.txt", "--direction", "max", "--target", "20", "--here"], { cwd: rIns, env: insEnv });
+      writeFileSync(join(rIns, "score.txt"), "25\n", "utf8");
+      writeFileSync(join(rIns, "guard.txt"), "FAIL\n", "utf8");
+      execFileSync("python3", [climbPy, "try", "breaks guard"], { cwd: rIns, env: insEnv });
+      writeFileSync(join(rIns, "score.txt"), "25\n", "utf8");
+      writeFileSync(join(rIns, "guard.txt"), "PASS\n", "utf8");
+      execFileSync("python3", [climbPy, "try", "clean win"], { cwd: rIns, env: insEnv });
+      const insProj = repo.registerProject({ id: "pins", name: "Ins", directory: rIns });
+      const insScanned = scanProjectClimbs(rIns, { bypassCache: true });
+      createAutoTracker(repo).syncScannedClimbs(insProj.id, insScanned);
+      const ins = computeInsights(repo, insProj.id, { scannedClimbs: insScanned });
+      assert.equal(ins.climbs.guardRegressionsCaught, 1, "Guard rollback in row.why must increment guardRegressionsCaught");
+      assert.equal(ins.recentVerifications[0]?.actor, "climb-engine");
+      assert.equal(ins.recentVerifications[0]?.via, "auto-track");
+
+      // #29: RigEditor preflight forwards custom --holdout and count kits use count targets
+      const corr = kitById("correctness")!;
+      const oTest = repo.read("default").outcomes[0]!;
+      const dRig = draftForKit(emptyDraft("repo"), corr, oTest);
+      dRig.dataDir = ".hill-climb/custom-data";
+      dRig.holdoutPath = ".hill-climb/custom-holdout.json";
+      const rigBuilt = buildRig(dRig, oTest, null, corr).rig!;
+      assert.equal(rigBuilt.engine, "repo");
+      assert.ok(rigBuilt.preflight?.includes("--holdout .hill-climb/custom-holdout.json"), `preflight must include custom --holdout, got ${rigBuilt.preflight}`);
+      assert.ok(rigBuilt.target !== null && rigBuilt.target >= 5, `correctness count target must be >= sample baseline 5, got ${rigBuilt.target}`);
+
+      db.close();
+    } finally {
+      rmSync(work, { recursive: true, force: true });
     }
   });
 });

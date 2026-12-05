@@ -870,7 +870,11 @@ function repoRecipe(args: {
     track: args.track,
     command: verifier,
     argv,
-    scorePattern: "Holdout (-?[0-9.eE+-]+)",
+    // `climb.py holdout` prints either `Holdout 10, visible best 10.` (first holdout)
+    // or `Holdout 1 -> 10 (+9), visible 1 -> 10 (+9).` (a later holdout). The
+    // `baseline -> score` prefix is optional and non-capturing so group 1 is always
+    // the current holdout score — never the stale baseline on the left of the arrow.
+    scorePattern: "Holdout (?:(?:-?[0-9.eE+-]+)\\s*->\\s*)?(-?[0-9.eE+-]+)",
   });
   const files: RecipeFile[] = ENGINE_FILES.map(name => ({
     path: `.hill-climb/engine/${name}`, content: readEngineSource(name), executable: true,
@@ -1682,6 +1686,7 @@ async function readRepo(files: FilePort, root: string, marker: Marker): Promise<
 
   const trail: LiveData["rows"] = [];
   let bestStep = 0;
+  let keptCount = 0;
   for (const row of rows) {
     if (row.kind === "baseline") {
       trail.push({ id: "baseline", parent: null, score: finite(row.score), label: "baseline", at: at(row.time) });
@@ -1697,9 +1702,11 @@ async function readRepo(files: FilePort, root: string, marker: Marker): Promise<
       label: typeof row.idea === "string" && row.idea !== "" ? redactSecrets(row.idea) : String(row.result ?? "step"),
       at: at(row.time),
     });
-    if (row.result === "kept") bestStep = step;
+    if (row.result === "kept") {
+      bestStep = step;
+      keptCount += 1;
+    }
   }
-  const kept = trail.filter((row) => row.id.startsWith("step-"));
   const live: LiveData = {
     engine: "repo",
     baseline: card.baseline,
@@ -1708,7 +1715,7 @@ async function readRepo(files: FilePort, root: string, marker: Marker): Promise<
     rows: trim(trail),
     holdout: lastHoldout === null ? null : formatNumber(finite(lastHoldout.score) ?? 0),
   };
-  const identity = `climb ${card.name}${card.best.commit ? `@${card.best.commit.slice(0, 12)}` : ""}${card.branch ? ` (${card.branch})` : ""}, ${kept.length} steps kept`;
+  const identity = `climb ${card.name}${card.best.commit ? `@${card.best.commit.slice(0, 12)}` : ""}${card.branch ? ` (${card.branch})` : ""}, ${keptCount} ${keptCount === 1 ? "step" : "steps"} kept`;
   const lastVisible = finite(lastHoldout?.visible);
   // Exact IEEE-754 equality is intentional here: both values come directly from
   // Python json.dumps in card.json/log.jsonl (unlike stdout strings compared via agrees()),

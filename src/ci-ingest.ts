@@ -541,6 +541,36 @@ export function postTestEvidenceBundle(
   const allActions = toActions(bundle.evidence);
   assertTrackAgreement(trackName, bundle.track, allActions);
   const tree = repo.read(options.project);
+  // The hook records the instant it froze the contract. A run that started
+  // before a later contract edit cannot prove what is live now, so refuse it the
+  // same way `ingestJunitReport` refuses a stale report.
+  const frozenAt =
+    typeof bundle.contractFrozenAt === "string" && bundle.contractFrozenAt.trim() !== ""
+      ? bundle.contractFrozenAt
+      : null;
+  if (frozenAt !== null) {
+    const breaches = frozenBreaches(
+      tree,
+      frozenAt,
+      allActions.map((action) => action.key),
+    );
+    if (breaches.length > 0) {
+      return finishIngest(
+        repo,
+        options.project,
+        { actions: [], existing: [], stale: breaches, invalid: [] },
+        {
+          apply: options.apply === true,
+          label: "post-test-evidence",
+          source: bundle.source,
+          track: trackName,
+          limit,
+          skipped: [],
+          contractFrozenAt: frozenAt,
+        },
+      );
+    }
+  }
   const plan = planActions(tree, allActions);
   const skipped: Refusal[] = (Array.isArray(bundle.skipped) ? bundle.skipped : []).map((entry) => ({
     reason: "the CI hook skipped this",
@@ -556,7 +586,7 @@ export function postTestEvidenceBundle(
     track: trackName,
     limit,
     skipped,
-    contractFrozenAt: typeof bundle.contractFrozenAt === "string" ? bundle.contractFrozenAt : null,
+    contractFrozenAt: frozenAt,
   });
   if (!bundleRefused) return result;
   return {

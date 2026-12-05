@@ -25,8 +25,43 @@ interface LinkRow {
   auto_created: number;
   last_synced_steps: number;
   last_synced_verdict: string | null;
+  climb_started?: string | null;
   created: string;
   updated: string;
+}
+
+function climbStartedKey(climb: ScannedClimb): string | null {
+  return typeof climb.started === "number" && Number.isFinite(climb.started) ? String(climb.started) : null;
+}
+
+function resolveLinkProgress(
+  climb: ScannedClimb,
+  link: LinkRow,
+): {
+  climbStarted: string | null;
+  isNewInstance: boolean;
+  isStaleStep: boolean;
+  effectiveLink: LinkRow;
+} {
+  const climbStarted = climbStartedKey(climb);
+  const storedStarted = link.climb_started ?? null;
+  const isNewInstance =
+    climb.status === "active" &&
+    climbStarted !== null &&
+    ((storedStarted !== null && storedStarted !== climbStarted) ||
+      (storedStarted === null &&
+        link.last_synced_steps >= 0 &&
+        climb.steps < link.last_synced_steps &&
+        Number(climbStarted) * 1000 > Date.parse(link.updated)));
+  const effectiveLink: LinkRow = isNewInstance
+    ? { ...link, last_synced_steps: -1, last_synced_verdict: null, climb_started: climbStarted }
+    : link;
+  const isStaleStep =
+    !isNewInstance &&
+    climb.status === "active" &&
+    effectiveLink.last_synced_steps >= 0 &&
+    climb.steps < effectiveLink.last_synced_steps;
+  return { climbStarted, isNewInstance, isStaleStep, effectiveLink };
 }
 
 const DEFAULT_GOAL_KEY = "CLIMBS";
@@ -210,7 +245,9 @@ export function buildOutcomeContract(climb: ScannedClimb) {
 
 function climbMeetsTargetWithGain(climb: ScannedClimb): boolean {
   if (climb.status !== "active" || climb.verdict !== "bar-reached") return false;
+  // `climb.py audit --strict` fails on any of these; never auto-verify over them.
   if (climb.health?.overfitWarning || climb.health?.lowTransferWarning) return false;
+  if (climb.health?.holdoutPlateauWarning || climb.health?.gapWideningWarning) return false;
   if (climb.best === null) return false;
   const targetMet =
     climb.target === null
@@ -384,6 +421,7 @@ export function createAutoTracker(repo: Repository) {
       auto_created INTEGER NOT NULL DEFAULT 1,
       last_synced_steps INTEGER NOT NULL DEFAULT -1,
       last_synced_verdict TEXT,
+      climb_started TEXT,
       created TEXT NOT NULL,
       updated TEXT NOT NULL,
       PRIMARY KEY (project_id, climb_id)
@@ -455,6 +493,11 @@ export function createAutoTracker(repo: Repository) {
     CREATE INDEX IF NOT EXISTS hc_climb_links_project_name ON hc_climb_links(project_id, climb_name);
   `);
 
+  const linkInfoCols = db.prepare("PRAGMA table_info(hc_climb_links)").all() as Array<{ name: string }>;
+  if (!linkInfoCols.some((c) => c.name === "climb_started")) {
+    db.exec("ALTER TABLE hc_climb_links ADD COLUMN climb_started TEXT");
+  }
+
   const getSettingStmt = db.prepare("SELECT auto_track_climbs FROM hc_settings WHERE project_id = ?");
   const setSettingStmt = db.prepare(
     `INSERT INTO hc_settings(project_id, auto_track_climbs, updated) VALUES(?, ?, ?)
@@ -470,8 +513,8 @@ export function createAutoTracker(repo: Repository) {
   const upsertLinkStmt = db.prepare(
     `INSERT INTO hc_climb_links(
        project_id, climb_name, climb_id, outcome_key, directory, origin,
-       auto_created, last_synced_steps, last_synced_verdict, created, updated
-     ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       auto_created, last_synced_steps, last_synced_verdict, climb_started, created, updated
+     ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(project_id, climb_id) DO UPDATE SET
        climb_name = excluded.climb_name,
        outcome_key = excluded.outcome_key,
@@ -479,6 +522,7 @@ export function createAutoTracker(repo: Repository) {
        origin = excluded.origin,
        last_synced_steps = excluded.last_synced_steps,
        last_synced_verdict = excluded.last_synced_verdict,
+       climb_started = excluded.climb_started,
        updated = excluded.updated`,
   );
 
@@ -516,17 +560,15 @@ export function createAutoTracker(repo: Repository) {
     const outcome = tree.outcomes.find((o) => o.key === link.outcome_key);
     if (!outcome) return { treeWrite: false, linkWrite: false };
 
-    const isStaleStep =
-      climb.status === "active" &&
-      link.last_synced_steps >= 0 &&
-      climb.steps < link.last_synced_steps;
+    const { climbStarted, isStaleStep, effectiveLink } = resolveLinkProgress(climb, link);
 
     let treeWrite = false;
     let linkWrite =
       !isStaleStep &&
       (link.climb_name !== climb.name ||
         link.directory !== climb.directory ||
-        link.origin !== climb.origin);
+        link.origin !== climb.origin ||
+        (link.climb_started ?? null) !== climbStarted);
 
     const existingClaim = tree.claims.find((c) => c.key === outcome.key);
     if (existingClaim?.threadId === "main checkout") {
@@ -577,11 +619,13 @@ export function createAutoTracker(repo: Repository) {
       return { treeWrite, linkWrite };
     }
 
-    const changed = climb.steps !== link.last_synced_steps || climb.verdict !== link.last_synced_verdict;
+    const changed =
+      climb.steps !== effectiveLink.last_synced_steps ||
+      climb.verdict !== effectiveLink.last_synced_verdict;
     if (!changed) return { treeWrite, linkWrite };
 
     linkWrite = true;
-    if (shouldRecordAutoNote(tree, outcome, climb, link)) {
+    if (shouldRecordAutoNote(tree, outcome, climb, effectiveLink)) {
       treeWrite = true;
     }
     return { treeWrite, linkWrite };
@@ -599,12 +643,9 @@ export function createAutoTracker(repo: Repository) {
     const outcome = tree.outcomes.find((o) => o.key === link.outcome_key);
     if (!outcome) return;
 
-    const isStaleStep =
-      climb.status === "active" &&
-      link.last_synced_steps >= 0 &&
-      climb.steps < link.last_synced_steps;
+    const { climbStarted, isNewInstance, isStaleStep, effectiveLink } = resolveLinkProgress(climb, link);
 
-    if (!isStaleStep && canUpgradePreparedContract(link, climb, outcome, tree)) {
+    if (!isStaleStep && canUpgradePreparedContract(effectiveLink, climb, outcome, tree)) {
       const upgraded = buildOutcomeContract(climb);
       outcome.title = upgraded.title;
       outcome.story = upgraded.story;
@@ -667,7 +708,8 @@ export function createAutoTracker(repo: Repository) {
     const metaChanged =
       link.climb_name !== climb.name ||
       link.directory !== climb.directory ||
-      link.origin !== climb.origin;
+      link.origin !== climb.origin ||
+      (link.climb_started ?? null) !== climbStarted;
 
     if (climb.status !== "active") {
       if (link.last_synced_verdict !== climb.verdict || metaChanged) {
@@ -681,6 +723,7 @@ export function createAutoTracker(repo: Repository) {
           link.auto_created,
           link.last_synced_steps,
           climb.verdict,
+          climbStarted ?? link.climb_started ?? null,
           link.created,
           now,
         );
@@ -724,7 +767,10 @@ export function createAutoTracker(repo: Repository) {
       return;
     }
 
-    const changed = climb.steps !== link.last_synced_steps || climb.verdict !== link.last_synced_verdict;
+    const changed =
+      isNewInstance ||
+      climb.steps !== effectiveLink.last_synced_steps ||
+      climb.verdict !== effectiveLink.last_synced_verdict;
     if (!changed && !needsConfirms) {
       if (metaChanged) {
         upsertLinkStmt.run(
@@ -735,8 +781,9 @@ export function createAutoTracker(repo: Repository) {
           climb.directory,
           climb.origin,
           link.auto_created,
-          link.last_synced_steps,
-          link.last_synced_verdict,
+          effectiveLink.last_synced_steps,
+          effectiveLink.last_synced_verdict,
+          climbStarted ?? link.climb_started ?? null,
           link.created,
           now,
         );
@@ -760,9 +807,15 @@ export function createAutoTracker(repo: Repository) {
         },
         now,
       );
-    } else if (shouldRecordAutoNote(tree, outcome, climb, link)) {
+    } else if (shouldRecordAutoNote(tree, outcome, climb, effectiveLink)) {
       const targetPart = climb.target !== null ? ` (target ${climb.targetText ?? fmtNum(climb.target)})` : "";
-      const trustWarning = climb.health?.overfitWarning ?? climb.health?.lowTransferWarning ?? null;
+      // Any `audit --strict` failure withholds auto-verification; name the reason.
+      const trustWarning =
+        climb.health?.overfitWarning ??
+        climb.health?.lowTransferWarning ??
+        climb.health?.holdoutPlateauWarning ??
+        climb.health?.gapWideningWarning ??
+        null;
       const holdoutRows = climb.rows.filter((r) => r.kind === "holdout" && typeof r.score === "number" && Number.isFinite(r.score));
       const latestHoldout = holdoutRows.length > 0 ? holdoutRows[holdoutRows.length - 1]!.score! : null;
       const holdoutSuffix = latestHoldout !== null ? ` Blind holdout: ${fmtNum(latestHoldout)}.` : "";
@@ -789,7 +842,7 @@ export function createAutoTracker(repo: Repository) {
     }
 
     if (changed || metaChanged) {
-      const nextSteps = Math.max(link.last_synced_steps, climb.steps);
+      const nextSteps = isNewInstance ? climb.steps : Math.max(link.last_synced_steps, climb.steps);
       upsertLinkStmt.run(
         projectId,
         climb.name,
@@ -800,6 +853,7 @@ export function createAutoTracker(repo: Repository) {
         link.auto_created,
         nextSteps,
         climb.verdict,
+        climbStarted ?? link.climb_started ?? null,
         link.created,
         now,
       );
@@ -826,6 +880,9 @@ export function createAutoTracker(repo: Repository) {
     const takenOutcomeKeys = new Set<string>();
     for (const [oKey, cId] of linkedOutcomeToClimbId) {
       if (cId !== climb.id) takenOutcomeKeys.add(oKey);
+    }
+    for (const outcome of tree.outcomes) {
+      if (outcome.goalKey !== DEFAULT_GOAL_KEY) takenOutcomeKeys.add(outcome.key);
     }
     const outcomeKey = deriveOutcomeKey(climb.name, goalKeys, takenOutcomeKeys, climb.workerLabel);
     const existingOutcome = tree.outcomes.find((o) => o.key === outcomeKey);
@@ -867,6 +924,7 @@ export function createAutoTracker(repo: Repository) {
       auto_created: existingOutcome ? 0 : autoCreated ? 1 : 0,
       last_synced_steps: -1,
       last_synced_verdict: null,
+      climb_started: climbStartedKey(climb),
       created: now,
       updated: now,
     };
@@ -881,6 +939,7 @@ export function createAutoTracker(repo: Repository) {
       link.auto_created,
       link.last_synced_steps,
       link.last_synced_verdict,
+      link.climb_started ?? null,
       link.created,
       link.updated,
     );
@@ -958,16 +1017,15 @@ export function createAutoTracker(repo: Repository) {
       try {
         for (const { climb, link } of linkOnlyUpdates) {
           const current = (getLinkByIdStmt.get(projectId, climb.id) as LinkRow | undefined) ?? link;
-          if (
-            climb.status === "active" &&
-            current.last_synced_steps >= 0 &&
-            climb.steps < current.last_synced_steps
-          ) {
+          const { climbStarted, isNewInstance, isStaleStep } = resolveLinkProgress(climb, current);
+          if (isStaleStep) {
             continue;
           }
           const nextSteps =
             climb.status === "active"
-              ? Math.max(current.last_synced_steps, climb.steps)
+              ? isNewInstance
+                ? climb.steps
+                : Math.max(current.last_synced_steps, climb.steps)
               : current.last_synced_steps;
           upsertLinkStmt.run(
             projectId,
@@ -979,6 +1037,7 @@ export function createAutoTracker(repo: Repository) {
             current.auto_created,
             nextSteps,
             climb.verdict,
+            climbStarted ?? current.climb_started ?? null,
             current.created,
             now,
           );

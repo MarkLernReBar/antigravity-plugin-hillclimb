@@ -53,10 +53,11 @@ function unescapeXml(text) {
 
 function attributes(text) {
   const out = {};
-  const pattern = /([A-Za-z_:][\w.:-]*)\s*=\s*"([^"]*)"/g;
+  // XML allows both quote styles; Ant/JUnit emitters disagree on which they use.
+  const pattern = /([A-Za-z_:][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   let match;
   while ((match = pattern.exec(text)) !== null) {
-    out[match[1]] = unescapeXml(match[2]);
+    out[match[1]] = unescapeXml(match[2] ?? match[3] ?? "");
   }
   return out;
 }
@@ -119,17 +120,27 @@ export function parseJUnit(xml) {
     const attrs = attributes(match[1] ?? "");
     const body = match[3] ?? "";
     const name = attrs.name ?? attrs.classname ?? "(unnamed test)";
+    // A passing test can print a fixture or a stack trace that mentions
+    // "<failure>" inside <system-out>/<system-err> CDATA. Only the testcase's own
+    // child elements decide the status, so drop captured output, comments and
+    // CDATA payloads before looking for them.
+    const cleaned = body
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<system-out\b[^>]*>[\s\S]*?<\/system-out>/gi, "")
+      .replace(/<system-err\b[^>]*>[\s\S]*?<\/system-err>/gi, "");
+    const scan = cleaned.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
     let status = "passed";
     let message;
-    if (/<failure\b/.test(body)) {
+    if (/<failure\b/.test(scan)) {
       status = "failed";
-      const failure = /<failure\b([^>]*)>([\s\S]*?)(?:<\/failure>|$)/.exec(body);
+      // Read the message off `cleaned`: a <failure> body may legitimately be CDATA.
+      const failure = /<failure\b([^>]*)>([\s\S]*?)(?:<\/failure>|$)/.exec(cleaned);
       message = failure === null ? undefined : (attributes(failure[1] ?? "").message ?? failure[2]?.trim());
-    } else if (/<error\b/.test(body)) {
+    } else if (/<error\b/.test(scan)) {
       status = "failed";
-      const error = /<error\b([^>]*)>([\s\S]*?)(?:<\/error>|$)/.exec(body);
+      const error = /<error\b([^>]*)>([\s\S]*?)(?:<\/error>|$)/.exec(cleaned);
       message = error === null ? undefined : (attributes(error[1] ?? "").message ?? error[2]?.trim());
-    } else if (/<skipped\b/.test(body)) {
+    } else if (/<skipped\b/.test(scan)) {
       status = "skipped";
     }
     results.push({ name, status, message });
@@ -524,11 +535,14 @@ export function toActions(evidence) {
 }
 
 export function renderActCommands(actionList, project) {
+  // POSIX single-quote escaping: the printed line is meant to be pasted into a
+  // shell, so every interpolated value has to survive as one argument.
+  const quote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
   return actionList.map((action) => {
-    const json = JSON.stringify(action).replace(/'/g, "'\\''");
+    const json = quote(JSON.stringify(action));
     return project === null || project === undefined || project === ""
-      ? `hillclimb act '${json}'`
-      : `hillclimb act '${json}' --project ${project}`;
+      ? `hillclimb act ${json}`
+      : `hillclimb act ${json} --project ${quote(project)}`;
   });
 }
 
