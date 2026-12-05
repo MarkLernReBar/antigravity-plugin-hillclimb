@@ -32,6 +32,7 @@ sys.dont_write_bytecode = True
 _ENGINE_DIR = str(Path(__file__).resolve().parent)
 if _ENGINE_DIR not in sys.path:
     sys.path.insert(0, _ENGINE_DIR)
+from hc import adversarial as hc_adversarial  # noqa: E402
 from hc import archive as hc_archive  # noqa: E402
 from hc import pareto as hc_pareto  # noqa: E402
 from hc import sandbox as hc_sandbox  # noqa: E402
@@ -4188,6 +4189,48 @@ def cmd_archive(args):
         return
 
 
+def cmd_preflight_adversarial(args):
+    report = hc_adversarial.run_adversarial_preflight(
+        args.check,
+        baseline=float(args.baseline),
+        direction=args.direction,
+        timeout=int(args.timeout),
+        cwd=Path.cwd(),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        status = "HARDENED" if report["hardened"] else f"VULNERABLE ({len(report['exploits_found'])} exploit(s))"
+        print(f"Adversarial preflight: {status} ({report['probes_run']} probes vs baseline {number(report['baseline'])})")
+        for exp in report["exploits_found"]:
+            print(f"  EXPLOIT [{exp['probe']}]: {exp['reason']}")
+    if not report["hardened"]:
+        sys.exit(1)
+
+
+def cmd_check_invariance(args):
+    report = hc_adversarial.run_metamorphic_invariance(
+        args.cases,
+        cmd=args.cmd,
+        max_drop=float(args.max_drop),
+        timeout=int(args.timeout),
+        cwd=Path.cwd(),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        status = "INVARIANT" if report["invariant"] else "BRITTLE"
+        print(
+            f"Metamorphic invariance: {status} "
+            f"(base={report['base_accuracy']:.3f}, perturbed={report['perturbed_accuracy']:.3f}, "
+            f"drop={report['drop']:.3f} <= max_drop={report['max_drop']:.3f})"
+        )
+        for f in report["failures"][:8]:
+            print(f"  FAIL {f['case']} [{f['variant']}]: expected={f['expected']!r}, got={f['perturbed_pred']!r}")
+    if not report["invariant"]:
+        sys.exit(1)
+
+
 def cmd_pareto(args):
     folder = resolve(args.name)
     card = load(folder)
@@ -4457,6 +4500,20 @@ def parse(argv):
     p_sel = pareto_sub.add_parser("select", help="restore a frontier operating point by step number or commit prefix")
     p_sel.add_argument("point", help="frontier step number or commit SHA prefix")
     p_sel.add_argument("--name", help="climb name")
+
+    adv = sub.add_parser("preflight-adversarial", help="red-team a check command with deterministic exploit payloads before locking it")
+    adv.add_argument("--check", required=True, help="check command to test (reads candidate output on stdin, prints score)")
+    adv.add_argument("--baseline", type=float, required=True, help="baseline score that no exploit payload may meet or beat")
+    adv.add_argument("--direction", choices=["max", "min"], default="max")
+    adv.add_argument("--timeout", type=int, default=30)
+    adv.add_argument("--json", action="store_true", help="print structured JSON report")
+
+    inv = sub.add_parser("check-invariance", help="test candidate accuracy under semantic-preserving metamorphic perturbations")
+    inv.add_argument("--cases", required=True, help="JSON file of benchmark cases [{id, text, options?, expected}]")
+    inv.add_argument("--cmd", required=True, help="candidate command receiving one case JSON on stdin and printing predicted label")
+    inv.add_argument("--max-drop", type=float, default=0.1, help="maximum allowed accuracy drop under perturbation (default: 0.1)")
+    inv.add_argument("--timeout", type=int, default=30)
+    inv.add_argument("--json", action="store_true", help="print structured JSON report")
     return parser.parse_args(argv)
 
 
@@ -4475,11 +4532,13 @@ def main(argv=None):
                 prev_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _on_signal)
         try:
-            os.chdir(repo())
-            home = Path(".hill-climb/home")
-            if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
-                os.chdir(home.read_text().strip())
-            needs_global_lock = args.command not in ("status", "list", "kits", "audit") and not (
+            standalone = args.command in ("preflight-adversarial", "check-invariance")
+            if not standalone:
+                os.chdir(repo())
+                home = Path(".hill-climb/home")
+                if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
+                    os.chdir(home.read_text().strip())
+            needs_global_lock = args.command not in ("status", "list", "kits", "audit", "preflight-adversarial", "check-invariance") and not (
                 args.command == "race" and getattr(args, "race_action", None) in ("check", "status", "graft")
             ) and not (
                 args.command == "archive" and getattr(args, "archive_action", None) == "list"
@@ -4495,6 +4554,7 @@ def main(argv=None):
             "raise": cmd_raise, "relock": cmd_relock, "review": cmd_review, "budget": cmd_budget, "drop": cmd_drop, "list": cmd_list,
             "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse, "check-noise": cmd_check_noise, "audit": cmd_audit, "race": cmd_race,
             "archive": cmd_archive, "pareto": cmd_pareto,
+            "preflight-adversarial": cmd_preflight_adversarial, "check-invariance": cmd_check_invariance,
         }
         try:
             handlers[args.command](args)
