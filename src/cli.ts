@@ -27,6 +27,8 @@ import { computeInsights } from "./insights.js";
 import { exportShareableReport, generateArtifactFromTemplate, type ArtifactTemplateId } from "./artifacts.js";
 import { blueprintActions, listBlueprints, parseMarkdownImport } from "./templates.js";
 import { createAutomationEngine, ingestAlert } from "./hooks.js";
+import { createTelemetryStore } from "./telemetry-store.js";
+import { ingestProductionFailure } from "./production-feedback.js";
 import { startLoopbackServer } from "./http-server.js";
 import { HillClimbError } from "./errors.js";
 
@@ -106,6 +108,8 @@ Contract tree commands:
   hillclimb export [--project <id>] [--format html|markdown] [--release <name>] [--out <file>]
   hillclimb import [--blueprint <id> | --file <md>] [--project <id>] [--propose] [--apply]
   hillclimb ingest-alert --key <K> --message <msg> --source <src> [--severity error|warning|info] [--project <id>]
+  hillclimb ingest-failure --outcome <K> --trace <id> --title <t> --expected <e> --actual <a> [--input '<json>'] [--source <src>] [--project <id>]
+  hillclimb memory [query] [--project <id>] [--json]
   hillclimb serve [--port 4318] [--token <secret>] [--data-dir <dir>]
 
 CI evidence & equal-budget studies:
@@ -554,6 +558,65 @@ async function main(): Promise<number> {
         });
         console.log(bool(options.json) ? res.jsonText : res.text);
         return 0;
+      }
+      case "ingest-failure": {
+        const outcomeKey = str(options.outcome) ?? str(options.key);
+        const traceId = str(options.trace) ?? `trace-${Date.now()}`;
+        const title = str(options.title);
+        const expectedBehavior = str(options.expected) ?? "";
+        const actualError = str(options.actual) ?? "";
+        if (!outcomeKey || !title) {
+          throw new HillClimbError("Pass --outcome <key> and --title <title>.", { code: "missing_failure_args" });
+        }
+        const activeRepo = ensureRepo();
+        const project = activeRepo.resolveProjectId(str(options.project), str(options.dir));
+        let parsedInput: unknown = null;
+        const rawInput = str(options.input);
+        if (rawInput) {
+          try {
+            parsedInput = JSON.parse(rawInput);
+          } catch {
+            parsedInput = rawInput;
+          }
+        }
+        const result = ingestProductionFailure(activeRepo, {
+          project,
+          outcomeKey,
+          criterionIds: str(options.criteria)?.split(",").map((s) => s.trim()).filter(Boolean),
+          traceId,
+          title,
+          input: parsedInput,
+          expectedBehavior,
+          actualError,
+          source: str(options.source) ?? "cli:prod",
+          track: str(options.track),
+          actor: "cli",
+        });
+        console.log(JSON.stringify(result, null, 2));
+        return 0;
+      }
+      case "memory": {
+        const dataDir = str(options["data-dir"]) ?? defaultDataDir();
+        const activeRepo = ensureRepo();
+        const project = str(options.project) === "*" ? "*" : activeRepo.resolveProjectId(str(options.project), str(options.dir));
+        const db = openDatabase(dataDir);
+        try {
+          const store = createTelemetryStore(db);
+          const entries = store.queryTransferMemory(project, positionals.join(" ") || str(options.query));
+          if (bool(options.json)) {
+            console.log(JSON.stringify({ project, entries }, null, 2));
+          } else if (entries.length === 0) {
+            console.log("No transfer memory entries found.");
+          } else {
+            for (const e of entries) {
+              const badge = e.transferredWell ? "GOOD" : "OVERFIT";
+              console.log(`[${badge} ${(e.transferRatio * 100).toFixed(0)}%] ${e.climbName}#${e.step}: ${e.idea} (dev=${e.devDelta}, ho=${e.holdoutDelta})`);
+            }
+          }
+          return 0;
+        } finally {
+          db.close();
+        }
       }
       case "study-report": {
         const res = await runStudyReport({

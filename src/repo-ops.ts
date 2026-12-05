@@ -601,6 +601,40 @@ export interface ParetoFrontierPoint {
   values: Record<string, number>;
 }
 
+export interface ScannedArchiveCell {
+  cell: string;
+  score: number;
+  step: number;
+  lines: number | null;
+  regexes: number | null;
+  idea: string | null;
+}
+
+export interface ScannedArchiveSummary {
+  cellCount: number;
+  cells: ScannedArchiveCell[];
+}
+
+export interface ScannedTelemetrySummary {
+  totalCases: number;
+  flakyCases: string[];
+  failureClusters: Array<{ errorClass: string; count: number; cases: string[] }>;
+}
+
+export interface ScannedVaultStatus {
+  enabled: boolean;
+  budget: number | null;
+  remaining: number | null;
+  thresholdout: boolean;
+}
+
+export interface ScannedAttestationSummary {
+  commitSha: string | null;
+  strictAuditClean: boolean;
+  holdoutScore: number | null;
+  issuedAt: number | null;
+}
+
 export interface ScannedParetoFront {
   objectives: ParetoObjectiveSpec[];
   reference: Record<string, number>;
@@ -669,6 +703,10 @@ export interface ScannedClimb {
   health?: ScannedClimbHealth;
   breakdown?: ClimbBreakdown | null;
   paretoFront?: ScannedParetoFront | null;
+  archiveSummary?: ScannedArchiveSummary | null;
+  telemetrySummary?: ScannedTelemetrySummary | null;
+  vaultStatus?: ScannedVaultStatus | null;
+  attestation?: ScannedAttestationSummary | null;
   hasBestOutput?: boolean;
   hasLastOutput?: boolean;
 }
@@ -682,6 +720,132 @@ export interface ScannedProjectClimbs {
   archivedCount: number;
   climbs: ScannedClimb[];
   warnings: string[];
+}
+
+function readArchiveSummary(climbDir: string): ScannedArchiveSummary | null {
+  try {
+    const raw = JSON.parse(readFileSync(joinPath(climbDir, "archive.json"), "utf8")) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object" || !raw.cells || typeof raw.cells !== "object") return null;
+    const cells: ScannedArchiveCell[] = Object.entries(raw.cells as Record<string, unknown>)
+      .filter(([, v]) => Boolean(v && typeof v === "object"))
+      .map(([cell, v]) => {
+        const entry = v as Record<string, unknown>;
+        const comp = entry.complexity && typeof entry.complexity === "object" ? (entry.complexity as Record<string, unknown>) : {};
+        return {
+          cell,
+          score: typeof entry.score === "number" && Number.isFinite(entry.score) ? entry.score : 0,
+          step: typeof entry.step === "number" ? entry.step : 0,
+          lines: typeof comp.lines === "number" ? comp.lines : null,
+          regexes: typeof comp.regexes === "number" ? comp.regexes : null,
+          idea: typeof entry.idea === "string" ? redactSecrets(entry.idea) : null,
+        };
+      })
+      .sort((a, b) => b.score - a.score || a.cell.localeCompare(b.cell));
+    return cells.length > 0 ? { cellCount: cells.length, cells } : null;
+  } catch {
+    return null;
+  }
+}
+
+function readTelemetrySummary(climbDir: string): ScannedTelemetrySummary | null {
+  try {
+    const lines = readFileSync(joinPath(climbDir, "cases.jsonl"), "utf8").split(/\r?\n/);
+    const rows: Array<{ step: number; caseId: string; passed: boolean; score: number; errorClass: string | null }> = [];
+    for (const ln of lines) {
+      const t = ln.trim();
+      if (!t) continue;
+      try {
+        const obj = JSON.parse(t) as Record<string, unknown>;
+        const cid = typeof obj.case_id === "string" ? obj.case_id : typeof obj.case === "string" ? obj.case : "";
+        if (!cid) continue;
+        rows.push({
+          step: typeof obj.step === "number" ? obj.step : 0,
+          caseId: cid,
+          passed: obj.passed === true || obj.passed === 1,
+          score: typeof obj.score === "number" && Number.isFinite(obj.score) ? obj.score : obj.passed ? 1 : 0,
+          errorClass: typeof obj.error_class === "string" && obj.error_class.trim() ? obj.error_class.trim() : null,
+        });
+      } catch {
+        continue;
+      }
+    }
+    if (rows.length === 0) return null;
+    const caseIds = new Set<string>();
+    const byStepCase = new Map<string, Array<{ passed: boolean; score: number; caseId: string }>>();
+    let latestStep = -1;
+    for (const r of rows) {
+      caseIds.add(r.caseId);
+      if (r.step > latestStep) latestStep = r.step;
+      const k = `${r.step}::${r.caseId}`;
+      const list = byStepCase.get(k);
+      if (list) list.push(r);
+      else byStepCase.set(k, [r]);
+    }
+    const flaky = new Set<string>();
+    for (const grp of byStepCase.values()) {
+      if (grp.length < 2) continue;
+      const first = grp[0]!;
+      if (grp.some((g) => g.passed !== first.passed || Math.abs(g.score - first.score) > 1e-9)) {
+        flaky.add(first.caseId);
+      }
+    }
+    const cCases = new Map<string, Set<string>>();
+    const cCounts = new Map<string, number>();
+    for (const r of rows.filter((x) => x.step === latestStep)) {
+      if (!r.passed || r.errorClass) {
+        const label = r.errorClass ?? "failed";
+        const s = cCases.get(label) ?? new Set<string>();
+        s.add(r.caseId);
+        cCases.set(label, s);
+        cCounts.set(label, (cCounts.get(label) ?? 0) + 1);
+      }
+    }
+    const failureClusters = [...cCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 8)
+      .map(([errorClass, count]) => ({
+        errorClass,
+        count,
+        cases: [...(cCases.get(errorClass) ?? [])].sort(),
+      }));
+    return {
+      totalCases: caseIds.size,
+      flakyCases: [...flaky].sort(),
+      failureClusters,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readAttestationSummary(climbDir: string): ScannedAttestationSummary | null {
+  try {
+    const raw = JSON.parse(readFileSync(joinPath(climbDir, "attestation.json"), "utf8")) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object" || raw.schema !== "hc-attest/1") return null;
+    return {
+      commitSha: typeof raw.commit_sha === "string" ? raw.commit_sha : null,
+      strictAuditClean: raw.strict_audit_clean === true,
+      holdoutScore: typeof raw.holdout_score === "number" && Number.isFinite(raw.holdout_score) ? raw.holdout_score : null,
+      issuedAt: typeof raw.issued_at === "number" && Number.isFinite(raw.issued_at) ? raw.issued_at : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readVaultStatus(card: Record<string, unknown>, rawRows: Array<Record<string, unknown>>): ScannedVaultStatus | null {
+  const vault = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0;
+  const budget = typeof card.holdout_budget === "number" && Number.isFinite(card.holdout_budget) ? card.holdout_budget : null;
+  const thresholdout = card.thresholdout === true;
+  if (!vault && budget === null && !thresholdout) return null;
+  let remaining: number | null = budget;
+  for (const r of rawRows) {
+    if (r.kind === "holdout" && r.receipt && typeof r.receipt === "object") {
+      const rem = (r.receipt as Record<string, unknown>).budget_remaining;
+      if (typeof rem === "number" && Number.isFinite(rem)) remaining = rem;
+    }
+  }
+  return { enabled: vault, budget, remaining, thresholdout };
 }
 
 function readParetoFront(climbDir: string): ScannedParetoFront | null {
@@ -1494,6 +1658,10 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         },
         breakdown,
         paretoFront: readParetoFront(climbDir),
+        archiveSummary: readArchiveSummary(climbDir),
+        telemetrySummary: readTelemetrySummary(climbDir),
+        vaultStatus: readVaultStatus(card as unknown as Record<string, unknown>, allRows as unknown as Array<Record<string, unknown>>),
+        attestation: readAttestationSummary(climbDir),
         hasBestOutput,
         hasLastOutput,
       });

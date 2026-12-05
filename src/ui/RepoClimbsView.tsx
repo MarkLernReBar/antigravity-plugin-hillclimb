@@ -79,6 +79,51 @@ export interface ScannedClimbBreakdown {
   metrics: ScannedClimbBreakdownMetric[];
 }
 
+export interface ScannedParetoFront {
+  objectives: Array<{ name: string; direction: "min" | "max" }>;
+  reference: Record<string, number>;
+  hypervolume: number;
+  frontier: Array<{
+    step: number;
+    commit: string | null;
+    tree: string | null;
+    idea: string | null;
+    values: Record<string, number>;
+  }>;
+}
+
+export interface ScannedArchiveSummary {
+  cellCount: number;
+  cells: Array<{
+    cell: string;
+    score: number;
+    step: number;
+    lines: number | null;
+    regexes: number | null;
+    idea: string | null;
+  }>;
+}
+
+export interface ScannedTelemetrySummary {
+  totalCases: number;
+  flakyCases: string[];
+  failureClusters: Array<{ errorClass: string; count: number; cases: string[] }>;
+}
+
+export interface ScannedVaultStatus {
+  enabled: boolean;
+  budget: number | null;
+  remaining: number | null;
+  thresholdout: boolean;
+}
+
+export interface ScannedAttestationSummary {
+  commitSha: string | null;
+  strictAuditClean: boolean;
+  holdoutScore: number | null;
+  issuedAt: number | null;
+}
+
 export interface ScannedClimb {
   id: string;
   name: string;
@@ -138,6 +183,11 @@ export interface ScannedClimb {
   transferRatio?: number | null;
   health?: ScannedClimbHealth;
   breakdown?: ScannedClimbBreakdown | null;
+  paretoFront?: ScannedParetoFront | null;
+  archiveSummary?: ScannedArchiveSummary | null;
+  telemetrySummary?: ScannedTelemetrySummary | null;
+  vaultStatus?: ScannedVaultStatus | null;
+  attestation?: ScannedAttestationSummary | null;
   hasBestOutput?: boolean;
   hasLastOutput?: boolean;
 }
@@ -781,6 +831,117 @@ interface HealthItem {
   label: string;
   value: string;
   tone: "ok" | "warn" | "bad" | "info" | "muted";
+}
+
+function SotaInsightsPanel({ climb }: { climb: ScannedClimb }) {
+  const pf = climb.paretoFront;
+  const arch = climb.archiveSummary;
+  const tel = climb.telemetrySummary;
+  const vault = climb.vaultStatus;
+  const att = climb.attestation;
+  if (!pf && !arch && !tel && !vault && !att) return null;
+
+  const canPlot2D = Boolean(pf && pf.objectives.length >= 2 && pf.frontier.length >= 1);
+  let svgPlot: React.ReactNode = null;
+  if (canPlot2D && pf) {
+    const ox = pf.objectives[0]!;
+    const oy = pf.objectives[1]!;
+    const xs = pf.frontier.map((p) => p.values[ox.name] ?? 0);
+    const ys = pf.frontier.map((p) => p.values[oy.name] ?? 0);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    const spanX = maxX - minX || 1;
+    const spanY = maxY - minY || 1;
+    const W = 280;
+    const H = 110;
+    const pad = 16;
+    const pts = pf.frontier
+      .map((p) => ({
+        step: p.step,
+        xVal: p.values[ox.name] ?? 0,
+        yVal: p.values[oy.name] ?? 0,
+        cx: pad + (((p.values[ox.name] ?? 0) - minX) / spanX) * (W - 2 * pad),
+        cy: H - pad - (((p.values[oy.name] ?? 0) - minY) / spanY) * (H - 2 * pad),
+      }))
+      .sort((a, b) => a.cx - b.cx);
+    const linePath = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p.cx.toFixed(1)},${p.cy.toFixed(1)}`).join(" ");
+    svgPlot = (
+      <div style={{ marginTop: 6 }}>
+        <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} role="img" aria-label="Pareto frontier scatter">
+          <line x1={pad} y1={H - pad} x2={W - pad} y2={H - pad} stroke="currentColor" strokeOpacity={0.2} />
+          <line x1={pad} y1={pad} x2={pad} y2={H - pad} stroke="currentColor" strokeOpacity={0.2} />
+          {pts.length >= 2 ? <path d={linePath} fill="none" stroke="var(--hc-accent, #4f8cff)" strokeWidth={1.75} /> : null}
+          {pts.map((p) => (
+            <g key={p.step}>
+              <circle cx={p.cx} cy={p.cy} r={4} fill="var(--hc-accent, #4f8cff)" />
+              <title>{`step ${p.step}: ${ox.name}=${fmtNum(p.xVal)}, ${oy.name}=${fmtNum(p.yVal)}`}</title>
+            </g>
+          ))}
+        </svg>
+        <div className="cl-muted cl-small" style={{ display: "flex", justifyContent: "space-between" }}>
+          <span>X: {ox.name} ({ox.direction})</span>
+          <span>Y: {oy.name} ({oy.direction})</span>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="cl-section">
+      <div className="cl-section-label">Verification, Frontier &amp; Archive</div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+        {vault ? (
+          <span className="hc-pill">
+            Vault{vault.enabled ? " isolated" : ""}{vault.budget !== null ? ` · budget ${vault.remaining ?? vault.budget}/${vault.budget}` : ""}
+            {vault.thresholdout ? " · Thresholdout" : ""}
+          </span>
+        ) : null}
+        {att ? (
+          <span className="hc-pill">
+            Attestation {att.strictAuditClean ? "signed/clean" : "signed/findings"}
+            {att.commitSha ? ` (${att.commitSha.slice(0, 7)})` : ""}
+          </span>
+        ) : null}
+        {tel ? (
+          <span className="hc-pill">
+            Telemetry: {tel.totalCases} cases
+            {tel.flakyCases.length > 0 ? ` · ${tel.flakyCases.length} flaky` : ""}
+            {tel.failureClusters.length > 0 ? ` · ${tel.failureClusters.length} clusters` : ""}
+          </span>
+        ) : null}
+        {arch ? (
+          <span className="hc-pill">
+            MAP-Elites: {arch.cellCount} niche{arch.cellCount === 1 ? "" : "s"}
+          </span>
+        ) : null}
+      </div>
+      {pf ? (
+        <div style={{ marginTop: 6 }}>
+          <div className="cl-small">
+            <strong>Pareto Frontier</strong> ({pf.frontier.length} point{pf.frontier.length === 1 ? "" : "s"}, HV {fmtNum(pf.hypervolume)})
+          </div>
+          {svgPlot}
+        </div>
+      ) : null}
+      {arch && arch.cells.length > 0 ? (
+        <div className="cl-small cl-muted" style={{ marginTop: 6 }}>
+          Archive niches:{" "}
+          {arch.cells.slice(0, 6).map((c) => `${c.cell}=${fmtNum(c.score)}${c.lines !== null ? ` (${c.lines}L)` : ""}`).join(" · ")}
+        </div>
+      ) : null}
+      {tel && (tel.flakyCases.length > 0 || tel.failureClusters.length > 0) ? (
+        <div className="cl-small cl-muted" style={{ marginTop: 4 }}>
+          {tel.flakyCases.length > 0 ? `Quarantined flaky: ${tel.flakyCases.slice(0, 6).join(", ")}` : null}
+          {tel.flakyCases.length > 0 && tel.failureClusters.length > 0 ? " · " : null}
+          {tel.failureClusters.length > 0
+            ? `Top clusters: ${tel.failureClusters.slice(0, 4).map((c) => `${c.errorClass}(${c.count})`).join(", ")}`
+            : null}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function HealthStrip({ climb }: { climb: ScannedClimb }) {
@@ -1927,6 +2088,8 @@ export function RepoClimbsView({
                 ) : (
                   <>
                     <HealthStrip climb={chosen} />
+
+                    <SotaInsightsPanel climb={chosen} />
 
                     <div className="cl-stats">
                       <div className="cl-stat">

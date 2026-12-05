@@ -42228,7 +42228,6 @@ import { dirname, isAbsolute, join as join2, normalize } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 var STATE_DIR = ".hill-climb";
 var ENGINE_SUBDIR = "engine";
-var ENGINE_FILES = ["climb.py", "judge.py"];
 var IGNORE_RULE = "/.hill-climb/";
 function joinPath(base, ...parts) {
   const trimmed = base.replace(/\/+$/, "");
@@ -42292,6 +42291,20 @@ function readEngineSource(name) {
     }
   }
   throw new Error(`the bundled engine is missing ${name}; reinstall the plugin`);
+}
+function bundledEngineFiles() {
+  readEngineSource("climb.py");
+  const root = cachedRoot;
+  function collect(relative3) {
+    const entries = readdirSync2(join2(root, relative3), { withFileTypes: true });
+    return entries.sort((a, b2) => a.name.localeCompare(b2.name)).flatMap((entry) => {
+      const path = relative3 ? `${relative3}/${entry.name}` : entry.name;
+      if (entry.isDirectory() && entry.name !== "__pycache__" && !entry.name.startsWith(".")) return collect(path);
+      if (!entry.isFile() || entry.name.startsWith(".") || !entry.name.endsWith(".py")) return [];
+      return [{ path, content: readFileSync2(join2(root, path), "utf8") }];
+    });
+  }
+  return collect("");
 }
 function bundledKitFiles() {
   readEngineSource("climb.py");
@@ -42518,9 +42531,10 @@ function installEngine(repoPath) {
       warning = `could not write ${layout.excludePath}: ${error62 instanceof Error ? error62.message : String(error62)}`;
     }
   }
-  for (const name of ENGINE_FILES) {
-    writeLocalFile(engineFile(repoPath, name), readEngineSource(name));
-    wrote.push(engineFile(repoPath, name));
+  for (const file2 of bundledEngineFiles()) {
+    const path = joinPath(target, file2.path);
+    writeLocalFile(path, file2.content);
+    wrote.push(path);
   }
   for (const kit of bundledKitFiles()) {
     const path = joinPath(repoPath, ".hill-climb", "kits", kit.path);
@@ -42731,6 +42745,157 @@ function getClimbVerdict(repoPath, name) {
   const summary = summarize(state, 0);
   const line = verdictLine(summary);
   return line === "" ? "CLIMBING" : line;
+}
+function readArchiveSummary(climbDir) {
+  try {
+    const raw = JSON.parse(readFileSync3(joinPath(climbDir, "archive.json"), "utf8"));
+    if (!raw || typeof raw !== "object" || !raw.cells || typeof raw.cells !== "object") return null;
+    const cells = Object.entries(raw.cells).filter(([, v2]) => Boolean(v2 && typeof v2 === "object")).map(([cell, v2]) => {
+      const entry = v2;
+      const comp = entry.complexity && typeof entry.complexity === "object" ? entry.complexity : {};
+      return {
+        cell,
+        score: typeof entry.score === "number" && Number.isFinite(entry.score) ? entry.score : 0,
+        step: typeof entry.step === "number" ? entry.step : 0,
+        lines: typeof comp.lines === "number" ? comp.lines : null,
+        regexes: typeof comp.regexes === "number" ? comp.regexes : null,
+        idea: typeof entry.idea === "string" ? redactSecrets(entry.idea) : null
+      };
+    }).sort((a, b2) => b2.score - a.score || a.cell.localeCompare(b2.cell));
+    return cells.length > 0 ? { cellCount: cells.length, cells } : null;
+  } catch {
+    return null;
+  }
+}
+function readTelemetrySummary(climbDir) {
+  try {
+    const lines = readFileSync3(joinPath(climbDir, "cases.jsonl"), "utf8").split(/\r?\n/);
+    const rows = [];
+    for (const ln of lines) {
+      const t = ln.trim();
+      if (!t) continue;
+      try {
+        const obj = JSON.parse(t);
+        const cid = typeof obj.case_id === "string" ? obj.case_id : typeof obj.case === "string" ? obj.case : "";
+        if (!cid) continue;
+        rows.push({
+          step: typeof obj.step === "number" ? obj.step : 0,
+          caseId: cid,
+          passed: obj.passed === true || obj.passed === 1,
+          score: typeof obj.score === "number" && Number.isFinite(obj.score) ? obj.score : obj.passed ? 1 : 0,
+          errorClass: typeof obj.error_class === "string" && obj.error_class.trim() ? obj.error_class.trim() : null
+        });
+      } catch {
+        continue;
+      }
+    }
+    if (rows.length === 0) return null;
+    const caseIds = /* @__PURE__ */ new Set();
+    const byStepCase = /* @__PURE__ */ new Map();
+    let latestStep = -1;
+    for (const r2 of rows) {
+      caseIds.add(r2.caseId);
+      if (r2.step > latestStep) latestStep = r2.step;
+      const k2 = `${r2.step}::${r2.caseId}`;
+      const list = byStepCase.get(k2);
+      if (list) list.push(r2);
+      else byStepCase.set(k2, [r2]);
+    }
+    const flaky = /* @__PURE__ */ new Set();
+    for (const grp of byStepCase.values()) {
+      if (grp.length < 2) continue;
+      const first = grp[0];
+      if (grp.some((g) => g.passed !== first.passed || Math.abs(g.score - first.score) > 1e-9)) {
+        flaky.add(first.caseId);
+      }
+    }
+    const cCases = /* @__PURE__ */ new Map();
+    const cCounts = /* @__PURE__ */ new Map();
+    for (const r2 of rows.filter((x) => x.step === latestStep)) {
+      if (!r2.passed || r2.errorClass) {
+        const label = r2.errorClass ?? "failed";
+        const s2 = cCases.get(label) ?? /* @__PURE__ */ new Set();
+        s2.add(r2.caseId);
+        cCases.set(label, s2);
+        cCounts.set(label, (cCounts.get(label) ?? 0) + 1);
+      }
+    }
+    const failureClusters = [...cCounts.entries()].sort((a, b2) => b2[1] - a[1] || a[0].localeCompare(b2[0])).slice(0, 8).map(([errorClass, count]) => ({
+      errorClass,
+      count,
+      cases: [...cCases.get(errorClass) ?? []].sort()
+    }));
+    return {
+      totalCases: caseIds.size,
+      flakyCases: [...flaky].sort(),
+      failureClusters
+    };
+  } catch {
+    return null;
+  }
+}
+function readAttestationSummary(climbDir) {
+  try {
+    const raw = JSON.parse(readFileSync3(joinPath(climbDir, "attestation.json"), "utf8"));
+    if (!raw || typeof raw !== "object" || raw.schema !== "hc-attest/1") return null;
+    return {
+      commitSha: typeof raw.commit_sha === "string" ? raw.commit_sha : null,
+      strictAuditClean: raw.strict_audit_clean === true,
+      holdoutScore: typeof raw.holdout_score === "number" && Number.isFinite(raw.holdout_score) ? raw.holdout_score : null,
+      issuedAt: typeof raw.issued_at === "number" && Number.isFinite(raw.issued_at) ? raw.issued_at : null
+    };
+  } catch {
+    return null;
+  }
+}
+function readVaultStatus(card, rawRows) {
+  const vault = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0;
+  const budget = typeof card.holdout_budget === "number" && Number.isFinite(card.holdout_budget) ? card.holdout_budget : null;
+  const thresholdout = card.thresholdout === true;
+  if (!vault && budget === null && !thresholdout) return null;
+  let remaining = budget;
+  for (const r2 of rawRows) {
+    if (r2.kind === "holdout" && r2.receipt && typeof r2.receipt === "object") {
+      const rem = r2.receipt.budget_remaining;
+      if (typeof rem === "number" && Number.isFinite(rem)) remaining = rem;
+    }
+  }
+  return { enabled: vault, budget, remaining, thresholdout };
+}
+function readParetoFront(climbDir) {
+  try {
+    const raw = JSON.parse(readFileSync3(joinPath(climbDir, "pareto.json"), "utf8"));
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.frontier)) return null;
+    const objectives = Array.isArray(raw.objectives) ? raw.objectives.filter((o) => Boolean(o && typeof o === "object")).map((o) => ({
+      name: String(o.name ?? ""),
+      direction: o.direction === "min" ? "min" : "max"
+    })).filter((o) => o.name.length > 0) : [];
+    const frontier = raw.frontier.filter((pt) => Boolean(pt && typeof pt === "object")).map((pt) => {
+      const vals = {};
+      if (pt.values && typeof pt.values === "object") {
+        for (const [k2, v2] of Object.entries(pt.values)) {
+          if (typeof v2 === "number" && Number.isFinite(v2)) vals[k2] = v2;
+        }
+      }
+      return {
+        step: typeof pt.step === "number" ? pt.step : 0,
+        commit: typeof pt.commit === "string" ? pt.commit : null,
+        tree: typeof pt.tree === "string" ? pt.tree : null,
+        idea: typeof pt.idea === "string" ? redactSecrets(pt.idea) : null,
+        values: vals
+      };
+    });
+    const reference = {};
+    if (raw.reference && typeof raw.reference === "object") {
+      for (const [k2, v2] of Object.entries(raw.reference)) {
+        if (typeof v2 === "number" && Number.isFinite(v2)) reference[k2] = v2;
+      }
+    }
+    const hypervolume = typeof raw.hypervolume === "number" && Number.isFinite(raw.hypervolume) ? raw.hypervolume : 0;
+    return { objectives, reference, hypervolume, frontier };
+  } catch {
+    return null;
+  }
 }
 function statMtimeMs(path) {
   try {
@@ -43384,6 +43549,11 @@ function scanProjectClimbs(repoPath, opts) {
           branchWarning
         },
         breakdown,
+        paretoFront: readParetoFront(climbDir),
+        archiveSummary: readArchiveSummary(climbDir),
+        telemetrySummary: readTelemetrySummary(climbDir),
+        vaultStatus: readVaultStatus(card, allRows),
+        attestation: readAttestationSummary(climbDir),
         hasBestOutput,
         hasLastOutput
       });
@@ -43811,10 +43981,10 @@ function repoRecipe(args) {
     // the current holdout score — never the stale baseline on the left of the arrow.
     scorePattern: "Holdout (?:(?:-?[0-9.eE+-]+)\\s*->\\s*)?(-?[0-9.eE+-]+)"
   });
-  const files = ENGINE_FILES.map((name2) => ({
-    path: `.hill-climb/engine/${name2}`,
-    content: readEngineSource(name2),
-    executable: true
+  const files = bundledEngineFiles().map((file2) => ({
+    path: `.hill-climb/engine/${file2.path}`,
+    content: file2.content,
+    executable: file2.path === "climb.py" || file2.path === "judge.py"
   }));
   const commands2 = [rig.preflight, ...rig.check, ...rig.guard, rig.holdout];
   if (commands2.some((command2) => command2?.includes(".hill-climb/kits/"))) {
@@ -51811,7 +51981,7 @@ function createHillClimbServer(repo, runtime) {
     return projects[0]?.id ?? repo.resolveProjectId();
   };
   const server = new McpServer(
-    { name: "hillclimb", version: "0.12.1" },
+    { name: "hillclimb", version: "0.13.0" },
     {
       capabilities: {
         tools: {},
