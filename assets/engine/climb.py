@@ -32,6 +32,7 @@ sys.dont_write_bytecode = True
 _ENGINE_DIR = str(Path(__file__).resolve().parent)
 if _ENGINE_DIR not in sys.path:
     sys.path.insert(0, _ENGINE_DIR)
+from hc import archive as hc_archive  # noqa: E402
 from hc import sandbox as hc_sandbox  # noqa: E402
 from hc import stats as hc_stats  # noqa: E402
 
@@ -53,7 +54,7 @@ FILE_LIMIT = 512_000
 KIT_LIMIT = 2_000_000
 COMMIT_LIMIT = 10_000_000
 STATE_WARN = 200_000_000
-KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "holdout_vault", "holdout_budget", "stat_test", "alpha", "race_early_stop", "auto_min_gain", "thresholdout", "thresholdout_tol", "thresholdout_noise", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
+KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "holdout_vault", "holdout_budget", "stat_test", "alpha", "race_early_stop", "auto_min_gain", "thresholdout", "thresholdout_tol", "thresholdout_noise", "prefer_simpler", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
 LEGACY_SCORE_MODE = "failure-count"
 SCORE_MODES = ("numeric", LEGACY_SCORE_MODE)
 SELECT_MODES = ("dev", "val", "min")
@@ -1182,6 +1183,7 @@ def cmd_init(args):
         "thresholdout": bool(getattr(args, "thresholdout", False)),
         "thresholdout_tol": float(getattr(args, "thresholdout_tol", 0.02) if getattr(args, "thresholdout_tol", None) is not None else 0.02),
         "thresholdout_noise": float(getattr(args, "thresholdout_noise", 0.01) if getattr(args, "thresholdout_noise", None) is not None else 0.01),
+        "prefer_simpler": bool(getattr(args, "prefer_simpler", False)),
         "timeout": args.timeout,
         "holdout": args.holdout,
         "holdout_once": bool(args.holdout_once),
@@ -1234,6 +1236,13 @@ def cmd_init(args):
         base_row["dev_score"] = dev_score
         base_row["val_score"] = val_score
     append(folder, base_row)
+    try:
+        base_out = (folder / "best.txt").read_text(encoding="utf-8", errors="replace") if (folder / "best.txt").is_file() else ""
+        hc_archive.record_archive_candidate(
+            folder, roots[0], card, score=score, step=0, idea=f"baseline: {args.goal[:80]}", output_text=base_out, from_head=True,
+        )
+    except Exception:
+        pass
     holdout = None
     holdout_error = None
     if card["holdout"] and not card["holdout_once"]:
@@ -1426,6 +1435,21 @@ def cmd_try(args):
         accept_drop = bool(getattr(args, "accept_drop", False))
         if accept_drop and not args.fix:
             raise Fail("--accept-drop requires --fix (reserved for human-approved anti-exploit / correctness fixes).")
+        simpler_keep = False
+        simpler_delta = None
+        if card.get("prefer_simpler") and not args.fix and held and not better(card, score, best):
+            before_comp = hc_archive.measure_complexity(
+                roots[0], locked=card.get("lock") or [], git_ref="HEAD", start_commit=card.get("start_commit")
+            )
+            after_comp = hc_archive.measure_complexity(
+                roots[0], locked=card.get("lock") or [], git_ref=None, start_commit=card.get("start_commit")
+            )
+            if hc_archive.is_strictly_simpler(before_comp, after_comp):
+                simpler_keep = True
+                simpler_delta = {
+                    "lines": after_comp["lines"] - before_comp["lines"],
+                    "regexes": after_comp["regexes"] - before_comp["regexes"],
+                }
         stat_rejected = None
         if (
             not args.fix
@@ -1452,7 +1476,21 @@ def cmd_try(args):
                     f"stat test ({stat_res['method']}) not significant "
                     f"(p={stat_res['p_value']:.4f} > alpha={card.get('alpha', 0.05)}{ci_part}, n={stat_res['n']})"
                 )
-        if stat_rejected or not (better(card, score, best) or (args.fix and (held or accept_drop))):
+        if stat_rejected or not (better(card, score, best) or simpler_keep or (args.fix and (held or accept_drop))):
+            # Record non-incumbent stepping stone into MAP-Elites archive BEFORE undo() resets the working tree.
+            arch_note = ""
+            try:
+                lock_ok = not card["lock"] or fingerprint(card["lock"]) == card["fingerprint"]
+                if lock_ok and len(roots) == 1:
+                    last_txt = (folder / "last.txt").read_text(encoding="utf-8", errors="replace") if (folder / "last.txt").is_file() else ""
+                    arch_res = hc_archive.record_archive_candidate(
+                        folder, roots[0], card, score=score, step=step, idea=args.idea, output_text=last_txt, from_head=False,
+                    )
+                    if arch_res.get("stored"):
+                        row["archive_cell"] = arch_res["cell"]
+                        arch_note = f"  [archived niche: {arch_res['cell']}]"
+            except Exception:
+                pass
             delta_block, delta_summary = diff_check_outputs(folder / "best.txt", folder / "last.txt", card["direction"])
             if delta_summary:
                 row["delta_summary"] = delta_summary
@@ -1470,7 +1508,7 @@ def cmd_try(args):
             logged = append(folder, {**row, "result": "undone", "why": reason})
             extra = f"  [{reason}]" if (stat_rejected or (strictly_better and not args.fix)) else ""
             split_info = _split_tag(card, dev_score, val_score)
-            print(f"step {step} undone  {number(score)} (best {number(best)}){split_info}  {args.idea}{extra}\nOutput: {folder / 'last.txt'}")
+            print(f"step {step} undone  {number(score)} (best {number(best)}){split_info}  {args.idea}{extra}{arch_note}\nOutput: {folder / 'last.txt'}")
             if delta_block:
                 print(delta_block)
             if diff_lines >= BUNDLED_DIFF_LINES and (step - card["best"]["step"]) >= 2:
@@ -1528,12 +1566,30 @@ def cmd_try(args):
     card["best"] = best_obj
     save(folder, card)
     kept_entry = {**row, "result": "kept", "gain": better(card, score, best)}
+    if simpler_keep:
+        kept_entry["simpler"] = True
+        kept_entry["complexity_delta"] = simpler_delta
     if accept_drop and not held:
         kept_entry["accepted_drop"] = True
+    try:
+        if len(roots) == 1:
+            kept_out = (folder / "best.txt").read_text(encoding="utf-8", errors="replace") if (folder / "best.txt").is_file() else ""
+            arch_res = hc_archive.record_archive_candidate(
+                folder, roots[0], card, score=score, step=step, idea=args.idea, output_text=kept_out, from_head=True,
+            )
+            if arch_res.get("stored"):
+                kept_entry["archive_cell"] = arch_res["cell"]
+    except Exception:
+        pass
     append(folder, kept_entry)
     drop_note = " [human-approved anti-exploit drop]" if (accept_drop and not held) else ""
+    simpler_note = (
+        f" [simpler: {simpler_delta['lines']:+d} lines, {simpler_delta['regexes']:+d} regexes]"
+        if simpler_keep and simpler_delta
+        else ""
+    )
     split_info = _split_tag(card, dev_score, val_score)
-    print(f"step {step} kept    {number(score)} (was {number(best)}, start {number(card['baseline'])}){split_info}  {args.idea}{drop_note}")
+    print(f"step {step} kept    {number(score)} (was {number(best)}, start {number(card['baseline'])}){split_info}  {args.idea}{drop_note}{simpler_note}")
     if diff_lines >= MEGA_DIFF_LINES:
         print(
             f"BUNDLED DIFF WARNING: kept step touched {diff_lines} lines across {len(files_changed)} file(s) — "
@@ -3914,6 +3970,145 @@ def cmd_race_clean(args):
     print(f"Cleaned {len(removed)} race lane(s)" + (f": {', '.join(removed)}" if removed else "."))
 
 
+def cmd_race_graft(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    if card.get("repos"):
+        raise Fail("climb.py race graft currently supports single-repo climbs only.")
+    main_root = repo()
+    lane_a = _validate_lane_name(args.lane_a)
+    lane_b = _validate_lane_name(args.lane_b)
+    if lane_a == lane_b:
+        raise Fail("Pass two distinct lane names to race graft.")
+    dir_a = _lanes_meta_dir(folder) / lane_a
+    dir_b = _lanes_meta_dir(folder) / lane_b
+    meta_a = _read_lane_meta(dir_a)
+    meta_b = _read_lane_meta(dir_b)
+    if meta_a is None:
+        raise Fail(f"No race lane named {lane_a!r} for climb {card['name']}.")
+    if meta_b is None:
+        raise Fail(f"No race lane named {lane_b!r} for climb {card['name']}.")
+
+    for lane_name, ldir, lmeta in ((lane_a, dir_a, meta_a), (lane_b, dir_b, meta_b)):
+        wt = Path(lmeta["worktree"])
+        pp = ldir / "patch.diff"
+        if wt.is_dir() and dirty([wt]):
+            if card["lock"] and fingerprint(card["lock"], root=wt) != card["fingerprint"]:
+                raise Fail(f"Locked files changed inside lane {lane_name!r}; refusing to graft.")
+            _export_worktree_patch(wt, pp)
+        if not pp.is_file() or pp.stat().st_size == 0:
+            raise Fail(f"Lane {lane_name!r} has an empty patch — nothing to graft.")
+
+    base_txt = (folder / "best.txt").read_text(encoding="utf-8", errors="replace") if (folder / "best.txt").is_file() else ""
+    txt_a = (dir_a / "last.txt").read_text(encoding="utf-8", errors="replace") if (dir_a / "last.txt").is_file() else ""
+    txt_b = (dir_b / "last.txt").read_text(encoding="utf-8", errors="replace") if (dir_b / "last.txt").is_file() else ""
+    comp = hc_archive.analyze_complementarity(base_txt, txt_a, txt_b, card["direction"])
+
+    base_commit = meta_a.get("base_commit") or git("rev-parse", "HEAD", cwd=main_root)
+    wt_root = _lanes_worktrees_root(card)
+    wt_root.mkdir(parents=True, exist_ok=True)
+    graft_wt = wt_root / f"_graft_{lane_a}_{lane_b}_{uuid.uuid4().hex[:6]}"
+    graft_out = _lanes_meta_dir(folder) / f"_graft_{lane_a}_{lane_b}.last.txt"
+    graft_patch = _lanes_meta_dir(folder) / f"_graft_{lane_a}_{lane_b}.diff"
+    git("worktree", "add", "--detach", str(graft_wt), base_commit, cwd=main_root)
+    try:
+        _hydrate_lane_worktree(
+            main_root, card, graft_wt,
+            card.get("race_clone") or [], card.get("race_link") or [], card.get("race_exclude") or [],
+        )
+        for lane_name, patch_file in ((lane_a, dir_a / "patch.diff"), (lane_b, dir_b / "patch.diff")):
+            ap = subprocess.run(
+                ["git", "apply", "--3way", "--whitespace=nowarn", str(patch_file)],
+                cwd=graft_wt, capture_output=True, text=True,
+            )
+            unmerged = subprocess.run(["git", "ls-files", "-u"], cwd=graft_wt, capture_output=True, text=True).stdout.strip()
+            if ap.returncode != 0 or unmerged:
+                raise Fail(
+                    f"Graft conflict applying {lane_name!r} onto {lane_a}+{lane_b}: "
+                    f"{(ap.stderr or ap.stdout or 'merge conflict').strip()}"
+                )
+            git("reset", "-q", cwd=graft_wt)
+        if card["lock"] and fingerprint(card["lock"], root=graft_wt) != card["fingerprint"]:
+            raise Fail("Grafted patches modified locked files.")
+        _export_worktree_patch(graft_wt, graft_patch)
+        graft_env = {"PYTHONDONTWRITEBYTECODE": "1", "HILLCLIMB_LANE": f"graft-{lane_a}-{lane_b}"}
+        score, _, seconds = measure(
+            card["check"], 1, card["timeout"], graft_out, card["score"], score_mode(card),
+            env=graft_env, cwd=graft_wt,
+        )
+        failed = failing_guards(card["guards"], card["timeout"], env=graft_env, cwd=graft_wt)
+        if failed:
+            raise Fail(f"Grafted candidate failed guard: {failed[0]}\n{failed[1]}")
+    finally:
+        _remove_lane_worktree(main_root, graft_wt)
+
+    best = card["best"]["score"]
+    delta = score - best
+    result = {
+        "lane_a": lane_a,
+        "lane_b": lane_b,
+        "score": score,
+        "best": best,
+        "delta": delta,
+        "seconds": round(seconds, 2),
+        "patch": str(graft_patch),
+        "complementarity": comp,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"Graft {lane_a} + {lane_b}: score {number(score)} ({_signed_delta(delta)} vs best {number(best)}, {seconds:.1f}s) "
+            f"| complementary: only_a={len(comp['only_a'])}, only_b={len(comp['only_b'])}, both={len(comp['both'])}"
+        )
+        print(f"Combined patch saved: {graft_patch}")
+
+
+def cmd_archive(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    main_root = repo()
+    archive = hc_archive.load_archive(folder)
+    cells = archive.get("cells") or {}
+    if args.archive_action == "list":
+        if getattr(args, "json", False):
+            print(json.dumps(archive, indent=2))
+            return
+        if not cells:
+            print(f"Archive for {card['name']} is empty.")
+            return
+        print(f"MAP-Elites archive for {card['name']} ({len(cells)} cell(s), direction={card['direction']}):")
+        ordered = sorted(
+            cells.items(),
+            key=lambda kv: (-float(kv[1].get("score", 0.0)) if card["direction"] == "max" else float(kv[1].get("score", 0.0))),
+        )
+        for key, entry in ordered:
+            comp = entry.get("complexity") or {}
+            lines = comp.get("lines", "?")
+            regexes = comp.get("regexes", "?")
+            idea = (entry.get("idea") or "")[:60]
+            print(f"  {key:<24} score={number(entry['score']):>8}  step={entry.get('step', 0):<4}  {lines}L/{regexes}re  {idea}")
+        return
+    if args.archive_action == "checkout":
+        cell = args.cell
+        if cell not in cells:
+            raise Fail(f"Archive cell {cell!r} not found. Available: {', '.join(sorted(cells)) or '(none)'}")
+        if card.get("repos"):
+            raise Fail("archive checkout currently supports single-repo climbs only.")
+        entry = cells[cell]
+        tree_sha = entry.get("tree")
+        if not tree_sha:
+            raise Fail(f"Archive cell {cell!r} is missing a git tree reference.")
+        git("clean", "-fdq", cwd=main_root)
+        git("read-tree", "-u", "--reset", tree_sha, cwd=main_root)
+        git("reset", "-q", cwd=main_root)
+        if card["lock"] and fingerprint(card["lock"], root=main_root) != card["fingerprint"]:
+            undo(card)
+            raise Fail(f"Archive cell {cell!r} conflicts with current locked files; checkout reverted.")
+        print(f"Checked out archive cell {cell!r} (score {number(entry['score'])}, step {entry.get('step', 0)}) into working tree.")
+        return
+
+
 def cmd_race(args):
     dispatch = {
         "start": cmd_race_start,
@@ -3921,6 +4116,7 @@ def cmd_race(args):
         "status": cmd_race_status,
         "promote": cmd_race_promote,
         "clean": cmd_race_clean,
+        "graft": cmd_race_graft,
     }
     dispatch[args.race_action](args)
 
@@ -3976,6 +4172,8 @@ def parse(argv):
                       help="Thresholdout dev-vs-holdout agreement tolerance (default: 0.02)")
     init.add_argument("--thresholdout-noise", type=float, default=0.01,
                       help="Thresholdout Laplace noise scale sigma (default: 0.01)")
+    init.add_argument("--prefer-simpler", action="store_true",
+                      help="keep score-tying refactors that strictly reduce production LOC or regex count")
     init.add_argument("--lock", action="append", help="file or folder the climber may not edit")
     init.add_argument("--max-steps", type=int, help="soft limit: past it, steps go on while they still gain")
     init.add_argument("--max-hours", type=float, help="soft limit in hours since init, like --max-steps")
@@ -4103,6 +4301,21 @@ def parse(argv):
     r_clean.add_argument("--all", action="store_true", help="clean all lanes")
     r_clean.add_argument("--worktrees-only", action="store_true", help="remove worktrees but retain lanes/<lane>/ metadata and patches")
     r_clean.add_argument("--force", action="store_true", help="also clean lanes marked running")
+
+    r_graft = race_sub.add_parser("graft", help="crossover-merge two complementary race lanes in an isolated worktree and score the union")
+    r_graft.add_argument("lane_a", help="first race lane name")
+    r_graft.add_argument("lane_b", help="second race lane name")
+    r_graft.add_argument("--name", help="climb name")
+    r_graft.add_argument("--json", action="store_true", help="print structured JSON graft summary")
+
+    arch = sub.add_parser("archive", help="inspect or checkout stepping stones from the MAP-Elites behavioral archive")
+    arch_sub = arch.add_subparsers(dest="archive_action", required=True)
+    arch_list = arch_sub.add_parser("list", help="list archived niche elites")
+    arch_list.add_argument("--name", help="climb name")
+    arch_list.add_argument("--json", action="store_true", help="print JSON archive")
+    arch_co = arch_sub.add_parser("checkout", help="restore an archived stepping-stone cell into the working tree")
+    arch_co.add_argument("cell", help="archive cell key to checkout")
+    arch_co.add_argument("--name", help="climb name")
     return parser.parse_args(argv)
 
 
@@ -4126,7 +4339,9 @@ def main(argv=None):
             if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
                 os.chdir(home.read_text().strip())
             needs_global_lock = args.command not in ("status", "list", "kits", "audit") and not (
-                args.command == "race" and getattr(args, "race_action", None) in ("check", "status")
+                args.command == "race" and getattr(args, "race_action", None) in ("check", "status", "graft")
+            ) and not (
+                args.command == "archive" and getattr(args, "archive_action", None) == "list"
             )
             held = hold_lock() if needs_global_lock else None
         except Fail as error:
@@ -4136,6 +4351,7 @@ def main(argv=None):
             "init": cmd_init, "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
             "raise": cmd_raise, "relock": cmd_relock, "review": cmd_review, "budget": cmd_budget, "drop": cmd_drop, "list": cmd_list,
             "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse, "check-noise": cmd_check_noise, "audit": cmd_audit, "race": cmd_race,
+            "archive": cmd_archive,
         }
         try:
             handlers[args.command](args)
