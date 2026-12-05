@@ -37,6 +37,7 @@ from hc import archive as hc_archive  # noqa: E402
 from hc import pareto as hc_pareto  # noqa: E402
 from hc import sandbox as hc_sandbox  # noqa: E402
 from hc import stats as hc_stats  # noqa: E402
+from hc import telemetry as hc_telemetry  # noqa: E402
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 NUMBER = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
@@ -467,7 +468,7 @@ def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE
     if len(patterns) not in (1, len(checks)):
         raise Fail(f"Give one --score for all checks, or one per check: {len(patterns)} for {len(checks)} checks.")
     patterns = patterns * len(checks) if len(patterns) == 1 else patterns
-    scores, seconds, obj_samples = [], [], []
+    scores, seconds, obj_samples, run_outputs = [], [], [], []
     use_early_stop = early_stop is not None and runs >= 3
     total_attempts = runs if use_early_stop else (runs + (runs > 1))
     early_stopped = False
@@ -476,16 +477,18 @@ def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE
         outcomes = _together(checks, timeout, env=env, cwd=cwd, log_path=log_path, log_prefix=log_prefix)
         seconds.append(time.monotonic() - start)
         results = [result for result, _, _ in outcomes]
+        attempt_chunks = []
+        for command, (result, out, err) in zip(checks, outcomes):
+            if result is not None:
+                attempt_chunks.append(f"$ {command}\n{result.stdout}{result.stderr}")
+            else:
+                attempt_chunks.append(f"$ {command}\n[timed out after {timeout}s]\n{out}{err}")
+        attempt_text = "\n".join(attempt_chunks)
         if output:
-            chunks = []
-            for command, (result, out, err) in zip(checks, outcomes):
-                if result is not None:
-                    chunks.append(f"$ {command}\n{result.stdout}{result.stderr}")
-                else:
-                    chunks.append(f"$ {command}\n[timed out after {timeout}s]\n{out}{err}")
-            output.write_text("\n".join(chunks))
+            output.write_text(attempt_text)
         if None in results:
             raise Fail(f"check timed out after {timeout}s: {checks[results.index(None)]}")
+        run_outputs.append(attempt_text)
         if objectives:
             for r in results:
                 if r.returncode:
@@ -518,6 +521,7 @@ def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE
                 break
     if isinstance(meta_out, dict):
         meta_out["samples"] = list(scores)
+        meta_out["run_outputs"] = list(run_outputs)
         meta_out["early_stopped"] = early_stopped
         meta_out["runs_completed"] = len(scores)
         meta_out["runs_saved"] = max(0, runs - len(scores)) if early_stopped else 0
@@ -1285,6 +1289,12 @@ def cmd_init(args):
         base_row["val_score"] = val_score
     append(folder, base_row)
     try:
+        hc_telemetry.record_run_outputs(
+            folder, init_meta.get("run_outputs") or [], step=0, commit=card["start_commit"],
+        )
+    except Exception:
+        pass
+    try:
         base_out = (folder / "best.txt").read_text(encoding="utf-8", errors="replace") if (folder / "best.txt").is_file() else ""
         hc_archive.record_archive_candidate(
             folder, roots[0], card, score=score, step=0, idea=f"baseline: {args.goal[:80]}", output_text=base_out, from_head=True,
@@ -1461,6 +1471,12 @@ def cmd_try(args):
             if measure_meta.get("early_stopped"):
                 row["early_stopped"] = True
                 row["runs_saved"] = measure_meta.get("runs_saved", 0)
+            try:
+                hc_telemetry.record_run_outputs(
+                    folder, measure_meta.get("run_outputs") or [], step=step, commit=git("rev-parse", "HEAD"),
+                )
+            except Exception:
+                pass
             _append_run_log(run_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
             val_seconds = 0.0
             if card.get("val"):
@@ -3747,6 +3763,7 @@ def cmd_race_check(args):
         _append_run_log(lane_log, "● dev check running...")
         last_out = lane_dir / "last.txt"
         val_score = None
+        lane_measure_meta = {}
         try:
             if card.get("paired"):
                 dev_score, _, dev_seconds = paired(
@@ -3757,8 +3774,15 @@ def cmd_race_check(args):
                 dev_score, _, dev_seconds = measure(
                     card["check"], card["runs"], card["timeout"], last_out,
                     card["score"], score_mode(card), env=lane_env, cwd=worktree,
-                    log_path=lane_log, log_prefix="dev    ",
+                    log_path=lane_log, log_prefix="dev    ", meta_out=lane_measure_meta,
                 )
+            try:
+                hc_telemetry.record_run_outputs(
+                    lane_dir, lane_measure_meta.get("run_outputs") or [],
+                    step=0, commit=meta.get("base_commit"), lane=lane,
+                )
+            except Exception:
+                pass
             _append_run_log(lane_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
             val_seconds = 0.0
             if card.get("val"):
@@ -4189,6 +4213,29 @@ def cmd_archive(args):
         return
 
 
+def cmd_telemetry(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    report = hc_telemetry.analyze_telemetry(folder)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return
+    print(f"Telemetry for {card['name']}: {report['total_cases']} case(s), {report['total_records']} record(s)")
+    if report["flaky_cases"]:
+        print("  Flaky (quarantined): " + ", ".join(report["flaky_cases"]))
+    if report["failure_clusters"]:
+        print("  Failure clusters:")
+        for c in report["failure_clusters"]:
+            print(f"    - {c['error_class']}: {c['count']} ({', '.join(c['cases'][:6])})")
+    if report["complementary_lanes"]:
+        print("  Complementary race lanes:")
+        for cl in report["complementary_lanes"]:
+            print(
+                f"    - {cl['lanes'][0]} + {cl['lanes'][1]}: "
+                f"only_a={len(cl['only_a'])}, only_b={len(cl['only_b'])}, combined_fixed={cl['combined_fixed']}"
+            )
+
+
 def cmd_preflight_adversarial(args):
     report = hc_adversarial.run_adversarial_preflight(
         args.check,
@@ -4514,6 +4561,10 @@ def parse(argv):
     inv.add_argument("--max-drop", type=float, default=0.1, help="maximum allowed accuracy drop under perturbation (default: 0.1)")
     inv.add_argument("--timeout", type=int, default=30)
     inv.add_argument("--json", action="store_true", help="print structured JSON report")
+
+    tel = sub.add_parser("telemetry", help="inspect structured per-case telemetry, flaky quarantine, failure clusters, and complementary lanes")
+    tel.add_argument("name", nargs="?")
+    tel.add_argument("--json", action="store_true", help="print structured JSON telemetry summary")
     return parser.parse_args(argv)
 
 
@@ -4538,7 +4589,7 @@ def main(argv=None):
                 home = Path(".hill-climb/home")
                 if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
                     os.chdir(home.read_text().strip())
-            needs_global_lock = args.command not in ("status", "list", "kits", "audit", "preflight-adversarial", "check-invariance") and not (
+            needs_global_lock = args.command not in ("status", "list", "kits", "audit", "telemetry", "preflight-adversarial", "check-invariance") and not (
                 args.command == "race" and getattr(args, "race_action", None) in ("check", "status", "graft")
             ) and not (
                 args.command == "archive" and getattr(args, "archive_action", None) == "list"
@@ -4553,7 +4604,7 @@ def main(argv=None):
             "init": cmd_init, "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
             "raise": cmd_raise, "relock": cmd_relock, "review": cmd_review, "budget": cmd_budget, "drop": cmd_drop, "list": cmd_list,
             "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse, "check-noise": cmd_check_noise, "audit": cmd_audit, "race": cmd_race,
-            "archive": cmd_archive, "pareto": cmd_pareto,
+            "archive": cmd_archive, "pareto": cmd_pareto, "telemetry": cmd_telemetry,
             "preflight-adversarial": cmd_preflight_adversarial, "check-invariance": cmd_check_invariance,
         }
         try:
