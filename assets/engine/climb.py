@@ -4228,7 +4228,7 @@ def cmd_attest(args):
     overfit_warn = holdout_transfer_warning(card, holdouts)
     low_tr_warn = low_transfer_warning(card, holdouts, min_ratio=LOW_TRANSFER_RATIO)
     gen_stats = audit_diff_generalization(card)
-    trajectory = holdout_transfer_trajectory(card, holdouts)
+    trajectory = holdout_trajectory_introspection(card, holdouts)
     plateau_warn = trajectory["plateau_warning"]
     h_gain = (
         ((holdouts[-1]["score"] - holdouts[0]["score"]) if card["direction"] == "max" else (holdouts[0]["score"] - holdouts[-1]["score"]))
