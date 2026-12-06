@@ -437,9 +437,22 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
     threshold = float(args.disagreement_threshold)
     escalate = (len(unbiased) == 0) or (spread > threshold + 1e-12)
 
+    if args.score_metric == "margin":
+        if mean_a is not None and mean_b is not None:
+            out_score = round(mean_b - mean_a, 4)
+        else:
+            out_score = 1.0 if winner == "B" else (-1.0 if winner == "A" else 0.0)
+    else:
+        if mean_b is not None:
+            out_score = mean_b
+        else:
+            out_score = 1.0 if winner == "B" else (0.5 if winner == "tie" else 0.0)
+
     payload = {
         "mode": "pairwise",
         "winner": winner,
+        "score_metric": args.score_metric,
+        "printed_score": out_score if len(unbiased) > 0 else None,
         "weighted_votes": {k: round(v, 4) for k, v in votes.items()},
         "weighted_scores": {"A": mean_a, "B": mean_b},
         "position_biased_judges": position_biased,
@@ -455,7 +468,13 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
         out_path = Path(args.out_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    out_score = mean_b if winner == "B" and mean_b is not None else (mean_a if mean_a is not None else (1.0 if winner == "B" else 0.0))
+    if len(unbiased) == 0:
+        print(
+            f"Pairwise judge panel invalid: 0/{len(panel)} unbiased judge(s) "
+            f"(position_biased={position_biased}); escalating to human.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     print(f"{out_score:g}")
     return payload
 
@@ -497,6 +516,8 @@ def main(argv=None):
     parser.add_argument("--anchors", help="optional JSON file of human-scored anchor artifacts for judge MAE calibration weighting")
     parser.add_argument("--disagreement-threshold", type=float, default=2.0,
                         help="inter-rater score spread above which escalate_to_human is flagged (default: 2.0)")
+    parser.add_argument("--score-metric", choices=["candidate_b", "margin"], default="candidate_b",
+                        help="scalar printed on stdout in --mode pairwise: candidate_b (Candidate B weighted mean, default) or margin (B - A)")
     parser.add_argument("--rounds", type=int, default=1, help="votes per judge, more votes cut noise")
     parser.add_argument("--model", action="append", default=[], help="judge=model, like codex=gpt-5.5")
     parser.add_argument("--notes", default=".hill-climb/judge-notes.md", help="where the panel feedback goes")

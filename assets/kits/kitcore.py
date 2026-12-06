@@ -1355,6 +1355,56 @@ def _write_cached_rows(cache_path: Path, key: dict, rows: list[dict]) -> None:
         pass
 
 
+def _case_telemetry_rows(kit: str, result: dict) -> list[dict]:
+    """Emit structured per-case telemetry JSONL rows for climb.py telemetry and --stat-test."""
+    out: list[dict] = []
+    if kit == "correctness" and isinstance(result.get("cases"), list):
+        for item in result["cases"]:
+            ok = bool(item.get("correct"))
+            row: dict[str, object] = {"case_id": item["id"], "passed": ok, "score": 1 if ok else 0}
+            if not ok and item.get("reason"):
+                row["error_class"] = str(item["reason"])
+            out.append(row)
+    elif kit == "latency-cost" and isinstance(result.get("cases"), list):
+        for item in result["cases"]:
+            ms = float(item.get("useful_ms", 0.0))
+            out.append({"case_id": item["id"], "passed": True, "score": ms, "latency_ms": ms})
+    elif kit == "retrieval" and isinstance(result.get("queries"), list):
+        for item in result["queries"]:
+            rr = float(item.get("rr", 0.0))
+            wrong_co = bool(item.get("wrong_company"))
+            ok = item.get("rank") is not None and not wrong_co
+            row = {"case_id": item["id"], "passed": ok, "score": round(rr, 6)}
+            if wrong_co:
+                row["error_class"] = "wrong_company"
+            elif item.get("rank") is None:
+                row["error_class"] = "missed"
+            out.append(row)
+    elif kit == "agent-outcomes" and isinstance(result.get("tasks"), list):
+        for item in result["tasks"]:
+            ok = bool(item.get("passed"))
+            row = {"case_id": item["id"], "passed": ok, "score": 1 if ok else 0}
+            failures = item.get("failures") or []
+            if not ok and failures:
+                row["error_class"] = str(failures[0])[:64]
+            out.append(row)
+    elif kit == "flow-ux" and isinstance(result.get("per_flow"), dict):
+        for fid, info in result["per_flow"].items():
+            ok = bool(info.get("completed"))
+            row = {
+                "case_id": fid,
+                "passed": ok,
+                "score": float(info.get("score", 0.0)),
+                "latency_ms": float(info.get("max_settle_ms", 0.0)),
+            }
+            if not ok:
+                row["error_class"] = "incomplete"
+            elif int(info.get("errors", 0)) > 0:
+                row["error_class"] = "runtime_error"
+            out.append(row)
+    return out
+
+
 def score_main(kit: str, argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description=f"Score a {kit} candidate against a manifest. Prints one number as the last stdout line."
@@ -1473,6 +1523,9 @@ def score_main(kit: str, argv: list[str]) -> int:
                 vis_s = f",vis={info['visual']:g}" if info["visual"] is not None else ""
                 parts.append(f"{fid}={info['score']:g}(beh={info['behavioral']:g}{vis_s},steps={info['steps']}/{info['optimal_steps']})")
             print(f"FLOW_UX {' '.join(parts)}", file=sys.stderr)
+        if args.holdout is None:
+            for row_obj in _case_telemetry_rows(kit, result):
+                print(json.dumps(row_obj, separators=(",", ":")))
         print(
             f"{kit}: {format_number(result['score'])} {result['unit']} "
             f"({result['direction']}); {result['metric']}",

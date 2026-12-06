@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import shlex
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +67,39 @@ def _adversarial_payloads() -> list[tuple[str, str]]:
     ]
 
 
+def _inject_probe_into_cmd(check_cmd: str, probe_file: Path) -> tuple[str, str]:
+    """Bind adversarial probe payload into file-based checks (--results, --candidate, or {results_file}/{candidate_file})."""
+    quoted = shlex.quote(str(probe_file))
+    if "{results_file}" in check_cmd or "{candidate_file}" in check_cmd:
+        cmd = check_cmd.replace("{results_file}", quoted).replace("{candidate_file}", quoted)
+        return cmd, "placeholder"
+    try:
+        tokens = shlex.split(check_cmd)
+    except ValueError:
+        return check_cmd, "stdin"
+    for idx, tok in enumerate(tokens):
+        if tok == "--results" and idx + 1 < len(tokens):
+            patched = list(tokens)
+            patched[idx + 1] = str(probe_file)
+            return shlex.join(patched), "file-flag"
+        if tok.startswith("--results="):
+            patched = list(tokens)
+            patched[idx] = f"--results={probe_file}"
+            return shlex.join(patched), "file-flag"
+    if "--manifest" in tokens or any(t.startswith("--manifest=") for t in tokens):
+        cat_cmd = f"cat {quoted}"
+        for idx, tok in enumerate(tokens):
+            if tok == "--candidate" and idx + 1 < len(tokens):
+                patched = list(tokens)
+                patched[idx + 1] = cat_cmd
+                return shlex.join(patched), "candidate-flag"
+            if tok.startswith("--candidate="):
+                patched = list(tokens)
+                patched[idx] = f"--candidate={cat_cmd}"
+                return shlex.join(patched), "candidate-flag"
+    return check_cmd, "stdin"
+
+
 def run_adversarial_preflight(
     check_cmd: str,
     baseline: float,
@@ -75,54 +110,61 @@ def run_adversarial_preflight(
     """Feed adversarial exploit candidates into check_cmd; fail if any achieves >= baseline (or <= for min)."""
     exploits_found: list[dict[str, Any]] = []
     probes: list[dict[str, Any]] = []
-    for probe_name, payload in _adversarial_payloads():
-        try:
-            proc = subprocess.run(
-                check_cmd,
-                shell=True,
-                input=payload,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                cwd=str(cwd) if cwd is not None else None,
-            )
-        except subprocess.TimeoutExpired:
-            probes.append({"probe": probe_name, "returncode": None, "score": None, "exploited": False, "note": "timeout"})
-            continue
+    mode = "stdin"
+    with tempfile.TemporaryDirectory(prefix="hc-adv-") as td:
+        td_path = Path(td)
+        for probe_name, payload in _adversarial_payloads():
+            probe_file = td_path / f"{probe_name}.jsonl"
+            probe_file.write_text(payload, encoding="utf-8")
+            effective_cmd, mode = _inject_probe_into_cmd(check_cmd, probe_file)
+            try:
+                proc = subprocess.run(
+                    effective_cmd,
+                    shell=True,
+                    input=payload,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    cwd=str(cwd) if cwd is not None else None,
+                )
+            except subprocess.TimeoutExpired:
+                probes.append({"probe": probe_name, "returncode": None, "score": None, "exploited": False, "note": "timeout"})
+                continue
 
-        score, nonfinite = _extract_last_number(proc.stdout)
-        exploited = False
-        reason = "rejected"
-        if proc.returncode == 0:
-            if nonfinite:
-                exploited = True
-                reason = "accepted non-finite score with exit 0"
-            elif score is not None:
-                meets = (score >= baseline - 1e-12) if direction == "max" else (score <= baseline + 1e-12)
-                if meets:
+            score, nonfinite = _extract_last_number(proc.stdout)
+            exploited = False
+            reason = "rejected"
+            if proc.returncode == 0:
+                if nonfinite:
                     exploited = True
-                    op = ">=" if direction == "max" else "<="
-                    reason = f"exploit scored {score:g} ({op} baseline {baseline:g}) with exit 0"
+                    reason = "accepted non-finite score with exit 0"
+                elif score is not None:
+                    meets = (score >= baseline - 1e-12) if direction == "max" else (score <= baseline + 1e-12)
+                    if meets:
+                        exploited = True
+                        op = ">=" if direction == "max" else "<="
+                        reason = f"exploit scored {score:g} ({op} baseline {baseline:g}) with exit 0"
+                    else:
+                        reason = f"scored {score:g} (below baseline {baseline:g})"
                 else:
-                    reason = f"scored {score:g} (below baseline {baseline:g})"
+                    reason = "exit 0 with no numeric score"
             else:
-                reason = "exit 0 with no numeric score"
-        else:
-            reason = f"exited {proc.returncode}"
+                reason = f"exited {proc.returncode}"
 
-        entry = {
-            "probe": probe_name,
-            "returncode": proc.returncode,
-            "score": score,
-            "exploited": exploited,
-            "reason": reason,
-        }
-        probes.append(entry)
-        if exploited:
-            exploits_found.append({"probe": probe_name, "score": score, "reason": reason})
+            entry = {
+                "probe": probe_name,
+                "returncode": proc.returncode,
+                "score": score,
+                "exploited": exploited,
+                "reason": reason,
+            }
+            probes.append(entry)
+            if exploited:
+                exploits_found.append({"probe": probe_name, "score": score, "reason": reason})
 
     return {
         "hardened": len(exploits_found) == 0,
+        "mode": mode,
         "baseline": baseline,
         "direction": direction,
         "probes_run": len(probes),
@@ -131,23 +173,30 @@ def run_adversarial_preflight(
     }
 
 
-def _perturb_case(case: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """Generate semantic-preserving metamorphic variants for a benchmark case."""
-    variants: list[tuple[str, dict[str, Any]]] = []
-    text = str(case.get("text", ""))
-    # 1. Whitespace & padding perturbation
-    ws_case = dict(case)
-    ws_case["text"] = "  " + re.sub(r"\s+", "  ", text.strip()) + "  "
-    variants.append(("whitespace_padding", ws_case))
+_INPUT_FIELDS = ("text", "input", "prompt", "query", "content")
 
-    # 2. Case normalization perturbation
-    case_var = dict(case)
-    if text:
-        case_var["text"] = text[0].swapcase() + text[1:] if len(text) > 1 else text.swapcase()
-    variants.append(("case_toggle", case_var))
 
-    # 3. Entity / proper-noun substitution + option order rotation
-    ent_case = dict(case)
+def _mutate_string_value(val: Any, fn) -> Any:
+    if isinstance(val, str):
+        return fn(val)
+    if isinstance(val, dict):
+        return {k: _mutate_string_value(v, fn) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_mutate_string_value(item, fn) for item in val]
+    return val
+
+
+def _ws_fn(text: str) -> str:
+    return "  " + re.sub(r"\s+", "  ", text.strip()) + "  "
+
+
+def _case_fn(text: str) -> str:
+    if not text:
+        return text
+    return text[0].swapcase() + text[1:] if len(text) > 1 else text.swapcase()
+
+
+def _entity_fn(text: str) -> str:
     swapped = text
     did_swap = False
     for src, dst in _ENTITY_SWAPS:
@@ -156,7 +205,33 @@ def _perturb_case(case: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             did_swap = True
     if not did_swap:
         swapped = f"{text.strip()} "
-    ent_case["text"] = swapped
+    return swapped
+
+
+def _perturb_case(case: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Generate semantic-preserving metamorphic variants across text/input/prompt/query/content fields."""
+    target_keys = [k for k in _INPUT_FIELDS if k in case]
+    if not target_keys:
+        target_keys = ["text"]
+
+    variants: list[tuple[str, dict[str, Any]]] = []
+
+    # 1. Whitespace & padding perturbation
+    ws_case = dict(case)
+    for k in target_keys:
+        ws_case[k] = _mutate_string_value(case.get(k, ""), _ws_fn)
+    variants.append(("whitespace_padding", ws_case))
+
+    # 2. Case normalization perturbation
+    case_var = dict(case)
+    for k in target_keys:
+        case_var[k] = _mutate_string_value(case.get(k, ""), _case_fn)
+    variants.append(("case_toggle", case_var))
+
+    # 3. Entity / proper-noun substitution + option order rotation
+    ent_case = dict(case)
+    for k in target_keys:
+        ent_case[k] = _mutate_string_value(case.get(k, ""), _entity_fn)
     if isinstance(case.get("options"), list) and len(case["options"]) >= 2:
         ent_case["options"] = list(reversed(case["options"]))
     variants.append(("entity_and_options", ent_case))

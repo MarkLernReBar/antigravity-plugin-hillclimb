@@ -8,6 +8,7 @@ import json
 import math
 import os
 import secrets
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -110,6 +111,74 @@ def load_vault_key(vault_dir: Path) -> bytes:
     return raw.encode("utf-8")
 
 
+def _stage_locked_paths(repo_root: Path, snap_dir: Path, extra_locked_paths: list[str] | None) -> list[Path]:
+    """Copy locked non-git-tracked paths (e.g. .hill-climb/<name>/holdout/) read-only into snap_dir."""
+    if not extra_locked_paths:
+        return []
+    root_res = repo_root.resolve()
+    snap_res = snap_dir.resolve()
+    staged_files: list[Path] = []
+    for raw in extra_locked_paths:
+        rel = str(raw).replace("\\", "/").strip().lstrip("./")
+        if not rel or rel.startswith(".."):
+            continue
+        src = (root_res / rel).resolve()
+        try:
+            src.relative_to(root_res)
+        except ValueError:
+            continue
+        if not src.exists():
+            continue
+        dst = (snap_res / rel).resolve()
+        try:
+            dst.relative_to(snap_res)
+        except ValueError:
+            continue
+        if dst.exists():
+            continue
+        if src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            try:
+                os.chmod(dst, 0o444)
+            except OSError:
+                pass
+            staged_files.append(dst)
+        elif src.is_dir():
+            for child in src.rglob("*"):
+                if "__pycache__" in child.parts or child.name.endswith(".pyc"):
+                    continue
+                if child.is_symlink():
+                    try:
+                        child.resolve().relative_to(root_res)
+                    except ValueError:
+                        continue
+                if not child.is_file():
+                    continue
+                sub_rel = child.relative_to(src)
+                target = dst / sub_rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(child, target)
+                try:
+                    os.chmod(target, 0o444)
+                except OSError:
+                    pass
+                staged_files.append(target)
+    return staged_files
+
+
+def _sanitize_stderr_tail(stderr_text: str | None) -> str:
+    if not stderr_text:
+        return ""
+    lines = [ln.strip() for ln in stderr_text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    tail = " | ".join(lines[-3:])
+    if len(tail) > 300:
+        tail = tail[-300:]
+    return tail
+
+
 def run_sandboxed_holdout(
     *,
     repo_root: Path,
@@ -122,6 +191,7 @@ def run_sandboxed_holdout(
     parse_score: Callable[[str], float],
     charge_budget: bool = True,
     thresholdout_fn: Callable[[float, float | None], tuple[float, bool, float]] | None = None,
+    extra_locked_paths: list[str] | None = None,
 ) -> tuple[float, dict, bool | None]:
     """Execute holdout_cmd inside an isolated snapshot dir, enforce query budget, and return (released_score, signed_receipt, thresholdout_triggered)."""
     key_bytes, state_path = ensure_vault(vault_dir)
@@ -136,6 +206,7 @@ def run_sandboxed_holdout(
     with tempfile.TemporaryDirectory(prefix="hc-sandbox-") as snap_s:
         snap_dir = Path(snap_s)
         export_commit_snapshot(repo_root, commit_sha, snap_dir)
+        staged_files = _stage_locked_paths(repo_root, snap_dir, extra_locked_paths)
         scrubbed_env = {
             k: v
             for k, v in os.environ.items()
@@ -144,20 +215,29 @@ def run_sandboxed_holdout(
         scrubbed_env["PYTHONDONTWRITEBYTECODE"] = "1"
         scrubbed_env["HILLCLIMB_SANDBOX"] = "1"
         try:
-            proc = subprocess.run(
-                holdout_cmd,
-                shell=True,
-                cwd=str(snap_dir),
-                env=scrubbed_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            raise SandboxError(f"Sandboxed holdout timed out after {timeout}s") from None
-        if proc.returncode != 0:
-            raise SandboxError(f"Sandboxed holdout exited {proc.returncode}")
-        raw_score = float(parse_score(proc.stdout))
+            try:
+                proc = subprocess.run(
+                    holdout_cmd,
+                    shell=True,
+                    cwd=str(snap_dir),
+                    env=scrubbed_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                raise SandboxError(f"Sandboxed holdout timed out after {timeout}s") from None
+            if proc.returncode != 0:
+                diag = _sanitize_stderr_tail(proc.stderr)
+                suffix = f": {diag}" if diag else ""
+                raise SandboxError(f"Sandboxed holdout exited {proc.returncode}{suffix}")
+            raw_score = float(parse_score(proc.stdout))
+        finally:
+            for sf in staged_files:
+                try:
+                    os.chmod(sf, 0o644)
+                except OSError:
+                    pass
 
     triggered: bool | None = None
     if thresholdout_fn is not None:

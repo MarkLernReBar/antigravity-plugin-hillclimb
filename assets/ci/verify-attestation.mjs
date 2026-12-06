@@ -3,16 +3,22 @@
  * Zero-dependency CI gate verifying Hill Climb HMAC-SHA256 signed attestations (hc-attest/1).
  *
  * Usage:
- *   node assets/ci/verify-attestation.mjs --attestation <file> --commit <sha> [--key-env HILLCLIMB_ATTEST_KEY] [--require-holdout] [--json]
+ *   node verify-attestation.mjs --attestation <file> --commit <sha> [--key-env HILLCLIMB_ATTEST_KEY] [--require-holdout] [--json]
+ *   node verify-attestation.mjs --attestation <file> --verify-tree [--repo <dir>] [--commit <ref>] [--key-env HILLCLIMB_ATTEST_KEY] [--require-holdout] [--json]
  */
 
+import { execFileSync } from "node:child_process";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative, resolve, sep } from "node:path";
 
 function parseArgs(argv) {
   const out = {
     attestation: null,
     commit: null,
+    verifyTree: false,
+    repo: process.cwd(),
     keyEnv: "HILLCLIMB_ATTEST_KEY",
     requireHoldout: false,
     json: false,
@@ -21,11 +27,34 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--attestation" && argv[i + 1]) out.attestation = argv[++i];
     else if (a === "--commit" && argv[i + 1]) out.commit = argv[++i];
+    else if (a === "--verify-tree") out.verifyTree = true;
+    else if (a === "--repo" && argv[i + 1]) out.repo = argv[++i];
     else if (a === "--key-env" && argv[i + 1]) out.keyEnv = argv[++i];
     else if (a === "--require-holdout") out.requireHoldout = true;
     else if (a === "--json") out.json = true;
   }
   return out;
+}
+
+function computeContentTreeSha(repoDir, attestationPath, ref = "HEAD") {
+  const realRepo = realpathSync(resolve(repoDir));
+  const realAtt = realpathSync(resolve(attestationPath));
+  const rel = relative(realRepo, realAtt).split(sep).join("/");
+  const tmp = mkdtempSync(join(tmpdir(), "hc-verify-tree-"));
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: join(tmp, "index") };
+    execFileSync("git", ["read-tree", ref], { cwd: realRepo, env, stdio: ["ignore", "pipe", "pipe"] });
+    if (rel && !rel.startsWith("..") && !rel.startsWith(".git/") && !rel.startsWith(".hill-climb/")) {
+      execFileSync("git", ["update-index", "--force-remove", "--", rel], {
+        cwd: realRepo,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    }
+    return execFileSync("git", ["write-tree"], { cwd: realRepo, env, encoding: "utf8" }).trim();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 function canonicalValue(val) {
@@ -58,8 +87,8 @@ function fail(reasons, asJson) {
 }
 
 const args = parseArgs(process.argv.slice(2));
-if (!args.attestation || !args.commit) {
-  fail(["--attestation <file> and --commit <sha> are required"], args.json);
+if (!args.attestation || (!args.commit && !args.verifyTree)) {
+  fail(["--attestation <file> and either --commit <sha> or --verify-tree are required"], args.json);
 }
 
 const key = process.env[args.keyEnv];
@@ -93,7 +122,23 @@ if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
       reasons.push("HMAC-SHA256 signature mismatch (payload tampered or wrong signing key)");
     }
   }
-  if (doc.commit_sha !== args.commit) {
+  if (args.verifyTree) {
+    if (typeof doc.content_tree_sha !== "string" || !/^[0-9a-f]{40}$/i.test(doc.content_tree_sha)) {
+      reasons.push("Attestation missing signed content_tree_sha required for --verify-tree");
+    } else {
+      try {
+        const ref = args.commit || "HEAD";
+        const actualTree = computeContentTreeSha(args.repo, args.attestation, ref);
+        if (actualTree.toLowerCase() !== doc.content_tree_sha.toLowerCase()) {
+          reasons.push(
+            `Content tree mismatch: signed content_tree_sha=${doc.content_tree_sha.slice(0, 12)} != actual ${actualTree.slice(0, 12)} (code changed after signing)`,
+          );
+        }
+      } catch (err) {
+        reasons.push(`Failed to compute repository content tree: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  } else if (doc.commit_sha !== args.commit) {
     reasons.push(`Commit mismatch: attestation is for ${String(doc.commit_sha)}, expected ${args.commit}`);
   }
   if (doc.strict_audit_clean !== true) {
@@ -121,6 +166,8 @@ const okReport = {
   schema: doc.schema,
   climb: doc.climb,
   commit_sha: doc.commit_sha,
+  content_tree_sha: doc.content_tree_sha ?? null,
+  verified_mode: args.verifyTree ? "content-tree" : "commit",
   best_score: doc.best_score,
   holdout_score: doc.holdout_score ?? null,
   strict_audit_clean: doc.strict_audit_clean,
@@ -129,7 +176,7 @@ if (args.json) {
   console.log(JSON.stringify(okReport, null, 2));
 } else {
   console.log(
-    `Attestation VERIFIED: climb=${doc.climb} commit=${String(doc.commit_sha).slice(0, 8)} ` +
+    `Attestation VERIFIED (${okReport.verified_mode}): climb=${doc.climb} commit=${String(doc.commit_sha).slice(0, 8)} ` +
       `best=${doc.best_score} holdout=${doc.holdout_score ?? "n/a"} audit=clean`,
   );
 }
