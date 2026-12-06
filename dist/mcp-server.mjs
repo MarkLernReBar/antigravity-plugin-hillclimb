@@ -52965,6 +52965,36 @@ function createHillClimbServer(repo, runtime) {
     }
   );
   const INLINE_DECISION_META = { ui: { resourceUri: APP_URI } };
+  const ANNOT_READ = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false
+  };
+  const ANNOT_WRITE_IDEM = {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false
+  };
+  const ANNOT_WRITE_ADD = {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false
+  };
+  const ANNOT_WRITE_DESTRUCTIVE = {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false
+  };
+  const ANNOT_WRITE_OPEN = {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true
+  };
   N3(
     server,
     "Hill Climb Workspace",
@@ -52989,6 +53019,7 @@ function createHillClimbServer(repo, runtime) {
     server,
     "hillclimb_open",
     {
+      annotations: ANNOT_READ,
       title: "Hill Climb",
       description: "Open Hill Climb UI.",
       inputSchema: {
@@ -53040,6 +53071,7 @@ function createHillClimbServer(repo, runtime) {
   server.registerTool(
     "hillclimb_setup",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "Install climb.py, judge.py, and 6 kits.",
       inputSchema: {
         directory: external_exports.string().min(1).max(1024).optional()
@@ -53058,6 +53090,7 @@ function createHillClimbServer(repo, runtime) {
   server.registerTool(
     "hillclimb_status",
     {
+      annotations: ANNOT_READ,
       description: "Read climb score, telemetry, Pareto, and verdict.",
       inputSchema: {
         name: external_exports.string().min(1).max(64).optional(),
@@ -53123,6 +53156,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_card",
     {
+      annotations: ANNOT_READ,
       description: "Read climb card.json rig and locks.",
       inputSchema: {
         name: external_exports.string().min(1).max(64).optional(),
@@ -53142,6 +53176,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_list",
     {
+      annotations: ANNOT_READ,
       description: "List climbs across repo and linked worktrees.",
       inputSchema: {
         directory: external_exports.string().min(1).max(1024).optional(),
@@ -53177,6 +53212,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_log",
     {
+      annotations: ANNOT_READ,
       description: "Read log.jsonl, notes.md, or verdict for a repo climb.",
       inputSchema: {
         mode: external_exports.enum(["log", "notes", "verdict"]).default("log"),
@@ -53200,6 +53236,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_projects",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "List or register Hill Climb projects.",
       inputSchema: {
         registerDirectory: external_exports.string().optional(),
@@ -53222,6 +53259,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_tree",
     {
+      annotations: ANNOT_READ,
       description: "Read outcomes, next work, and inbox (or one `key`).",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -53312,6 +53350,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_next_outcomes",
     {
+      annotations: ANNOT_READ,
       description: "Ranked `next` queue plus inbox counts.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -53383,6 +53422,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_outcome",
     {
+      annotations: ANNOT_READ,
       description: "Read one outcome contract, evidence, plans, and flows.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -53545,6 +53585,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_act",
     {
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
       description: "Apply tree action(s) (`op` JSON); decisions need UI.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -53617,6 +53658,7 @@ ${drift.hint}` : "";
     server,
     "hillclimb_propose_change",
     {
+      annotations: ANNOT_WRITE_ADD,
       description: "Propose contract edit or new outcome (`goalKey`) inline.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -53701,6 +53743,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_lint_tree",
     {
+      annotations: ANNOT_READ,
       description: "Run 22-rule contract writing linter (read-only).",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -53754,6 +53797,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_claim",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "Take a time-boxed outcome lease.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -53780,6 +53824,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_release",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "Release this session's lease on an outcome.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -53824,6 +53869,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_plan_write",
     {
+      annotations: ANNOT_WRITE_ADD,
       description: "Write or revise an outcome implementation plan.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -53864,6 +53910,7 @@ ${drift.hint}` : "";
     server,
     "hillclimb_comment",
     {
+      annotations: ANNOT_WRITE_ADD,
       description: "Post comment, inline question (`options`), or answer.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -53947,6 +53994,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_inbox",
     {
+      annotations: ANNOT_READ,
       description: "Read pending contract/flow proposals and open questions.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54012,6 +54060,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_add_evidence",
     {
+      annotations: ANNOT_WRITE_ADD,
       description: "Record version-scoped confirms/denies/note evidence.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54094,6 +54143,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_set_status",
     {
+      annotations: ANNOT_WRITE_ADD,
       description: "Record `verified` (with evidenceIds) or `broken`.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54197,6 +54247,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_sync",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "Export read-only `.hillclimb/` Markdown/JSON mirror.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54223,6 +54274,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_rig",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "Read or save version-bound `repo` or `search` verifier rig.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54256,6 +54308,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_search_start",
     {
+      annotations: ANNOT_WRITE_OPEN,
       description: "Dispatch a repo climb or search worker.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54286,6 +54339,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_search_status",
     {
+      annotations: ANNOT_READ,
       description: "Read live climb/search score, cells, and status.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54330,6 +54384,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_search_summit",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "Reconcile runs, verify receipt, and confirm evidence.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54392,6 +54447,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_ingest_junit",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "Parse JUnit/JSON/text report for outcome tags.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54430,6 +54486,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_post_test_evidence",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "Validate/apply ci-evidence.json bundle.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54460,6 +54517,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_ingest_failure",
     {
+      annotations: ANNOT_WRITE_ADD,
       description: "Ingest failure fixture and denies evidence.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54505,6 +54563,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_study_preview",
     {
+      annotations: ANNOT_READ,
       description: "Expand study matrix and budget.",
       inputSchema: {
         spec: external_exports.string().optional(),
@@ -54536,6 +54595,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_study_report",
     {
+      annotations: ANNOT_READ,
       description: "Read equal-budget study comparison.",
       inputSchema: {
         directory: external_exports.string().optional(),
@@ -54567,6 +54627,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_search",
     {
+      annotations: ANNOT_READ,
       description: "FTS5 search across outcomes, plans, evidence, climbs.",
       inputSchema: {
         query: external_exports.string().trim().min(1),
@@ -54590,6 +54651,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_insights",
     {
+      annotations: ANNOT_READ,
       description: "Verifications, streak, transfer memory, and analytics.",
       inputSchema: {
         projectId: external_exports.string().optional(),
@@ -54627,6 +54689,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_artifact",
     {
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
       description: "Manage or export HTML/MD artifacts.",
       inputSchema: {
         mode: external_exports.enum(["list", "get", "save", "generate", "export", "delete"]).default("list"),
@@ -54709,6 +54772,7 @@ ${drift.hint}` : "";
   server.registerTool(
     "hillclimb_import",
     {
+      annotations: ANNOT_WRITE_ADD,
       description: "List or import blueprint/MD spec.",
       inputSchema: {
         mode: external_exports.enum(["blueprints", "blueprint", "markdown"]).default("blueprints"),
@@ -54775,6 +54839,7 @@ ${drift.hint}` : "";
     server,
     "hillclimb_design",
     {
+      annotations: ANNOT_WRITE_ADD,
       description: "UI `kit`, inline `propose`, `inspect`/`resolve_pin`, `sync_filmstrip`.",
       inputSchema: {
         mode: external_exports.enum(["kit", "propose", "inspect", "resolve_pin", "sync_filmstrip"]).default("kit"),
@@ -55182,7 +55247,7 @@ ${drift.hint}` : "";
   K3(
     server,
     "app_projects",
-    { description: "UI projects", _meta: APP_ONLY },
+    { description: "UI projects", annotations: ANNOT_READ, _meta: APP_ONLY },
     async () => {
       try {
         const projects = repo.listProjects();
@@ -55200,6 +55265,7 @@ ${drift.hint}` : "";
     server,
     "app_register_project",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "UI register",
       inputSchema: {
         id: external_exports.string().optional(),
@@ -55221,6 +55287,7 @@ ${drift.hint}` : "";
     server,
     "app_tree",
     {
+      annotations: ANNOT_READ,
       description: "UI tree",
       inputSchema: { projectId: external_exports.string(), track: external_exports.string().optional(), force: external_exports.boolean().optional() },
       _meta: APP_ONLY
@@ -55251,6 +55318,7 @@ ${drift.hint}` : "";
     server,
     "app_repo_climbs",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "UI climbs",
       inputSchema: {
         projectId: external_exports.string(),
@@ -55280,6 +55348,7 @@ ${drift.hint}` : "";
     server,
     "app_set_auto_track",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "UI auto-track",
       inputSchema: { projectId: external_exports.string(), enabled: external_exports.boolean(), track: external_exports.string().optional() },
       _meta: APP_ONLY
@@ -55303,6 +55372,7 @@ ${drift.hint}` : "";
     server,
     "app_track_climb",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "UI track climb",
       inputSchema: { projectId: external_exports.string(), climbId: external_exports.string(), track: external_exports.string().optional() },
       _meta: APP_ONLY
@@ -55332,6 +55402,7 @@ ${drift.hint}` : "";
     server,
     "app_act",
     {
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
       description: "UI act",
       inputSchema: {
         projectId: external_exports.string(),
@@ -55363,6 +55434,7 @@ ${drift.hint}` : "";
     server,
     "app_preview",
     {
+      annotations: ANNOT_READ,
       description: "UI preview",
       inputSchema: { projectId: external_exports.string(), name: external_exports.string(), keys: external_exports.array(external_exports.string()) },
       _meta: APP_ONLY
@@ -55389,6 +55461,7 @@ ${drift.hint}` : "";
     server,
     "app_get_rig",
     {
+      annotations: ANNOT_READ,
       description: "UI rig",
       inputSchema: { projectId: external_exports.string(), key: external_exports.string(), engine: external_exports.enum(["repo", "search"]) },
       _meta: APP_ONLY
@@ -55406,6 +55479,7 @@ ${drift.hint}` : "";
     server,
     "app_save_rig",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "UI save rig",
       inputSchema: {
         projectId: external_exports.string(),
@@ -55429,6 +55503,7 @@ ${drift.hint}` : "";
     server,
     "app_dispatch",
     {
+      annotations: ANNOT_WRITE_OPEN,
       description: "UI dispatch",
       inputSchema: {
         projectId: external_exports.string(),
@@ -55452,6 +55527,7 @@ ${drift.hint}` : "";
     server,
     "app_attach_worker",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "UI attach worker",
       inputSchema: { runId: external_exports.string(), conversationId: external_exports.string() },
       _meta: APP_ONLY
@@ -55469,6 +55545,7 @@ ${drift.hint}` : "";
     server,
     "app_live",
     {
+      annotations: ANNOT_READ,
       description: "UI live",
       inputSchema: { projectId: external_exports.string(), key: external_exports.string(), track: external_exports.string().default("main") },
       _meta: APP_ONLY
@@ -55493,6 +55570,7 @@ ${drift.hint}` : "";
     server,
     "app_reconcile",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "UI reconcile",
       inputSchema: { projectId: external_exports.string().optional() },
       _meta: APP_ONLY
@@ -55513,6 +55591,7 @@ ${drift.hint}` : "";
     server,
     "app_sync",
     {
+      annotations: ANNOT_WRITE_IDEM,
       description: "UI sync",
       inputSchema: { projectId: external_exports.string() },
       _meta: APP_ONLY
@@ -55535,6 +55614,7 @@ ${drift.hint}` : "";
     server,
     "app_lint",
     {
+      annotations: ANNOT_READ,
       description: "UI lint",
       inputSchema: { projectId: external_exports.string() },
       _meta: APP_ONLY
@@ -55555,6 +55635,7 @@ ${drift.hint}` : "";
     server,
     "app_search",
     {
+      annotations: ANNOT_READ,
       description: "UI search",
       inputSchema: { projectId: external_exports.string().optional(), query: external_exports.string(), limit: external_exports.number().optional() },
       _meta: APP_ONLY
@@ -55572,6 +55653,7 @@ ${drift.hint}` : "";
     server,
     "app_insights",
     {
+      annotations: ANNOT_READ,
       description: "UI insights",
       inputSchema: {
         projectId: external_exports.string(),
@@ -55601,6 +55683,7 @@ ${drift.hint}` : "";
     server,
     "app_artifacts",
     {
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
       description: "UI artifacts",
       inputSchema: {
         projectId: external_exports.string(),
@@ -55663,6 +55746,7 @@ ${drift.hint}` : "";
     server,
     "app_views_scopes",
     {
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
       description: "UI settings",
       inputSchema: {
         projectId: external_exports.string(),
@@ -55726,6 +55810,7 @@ ${drift.hint}` : "";
     server,
     "app_import",
     {
+      annotations: ANNOT_WRITE_ADD,
       description: "UI import",
       inputSchema: {
         projectId: external_exports.string(),
@@ -55779,6 +55864,7 @@ ${drift.hint}` : "";
     server,
     "app_decision_state",
     {
+      annotations: ANNOT_READ,
       description: "UI state",
       inputSchema: {
         projectId: external_exports.string(),
@@ -55831,6 +55917,7 @@ ${drift.hint}` : "";
     server,
     "app_read_image",
     {
+      annotations: ANNOT_READ,
       description: "UI image",
       inputSchema: {
         projectId: external_exports.string(),
@@ -55852,6 +55939,7 @@ ${drift.hint}` : "";
     server,
     "app_climb_steer",
     {
+      annotations: ANNOT_WRITE_OPEN,
       description: "UI steer",
       inputSchema: {
         projectId: external_exports.string(),

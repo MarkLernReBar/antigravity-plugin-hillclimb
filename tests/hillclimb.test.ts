@@ -779,8 +779,13 @@ experiments:
       try {
         // 1. tools/list schema size significantly reduced from v0.3.1 baseline (39,566 B)
         const tools = await client.listTools();
+        const strippedBytes = Buffer.byteLength(
+          JSON.stringify(tools.tools.map(({ annotations: _a, ...rest }) => rest)),
+          "utf8",
+        );
         const toolsBytes = Buffer.byteLength(JSON.stringify(tools.tools), "utf8");
-        assert.ok(toolsBytes < 30_000, `Expected slimmed tools/list < 30KB, got ${toolsBytes} bytes`);
+        assert.ok(strippedBytes < 30_000, `Expected slimmed tools/list (excl. annotations) < 30KB, got ${strippedBytes} bytes`);
+        assert.ok(toolsBytes < 38_000, `Expected full annotated tools/list < 38KB (vs 39.6KB v0.3.1 baseline), got ${toolsBytes} bytes`);
 
         // 2. Compact hillclimb_list omits rows/notes by default, includeRows restores them
         const compactList = await client.callTool({ name: "hillclimb_list", arguments: { directory: repoDir } });
@@ -5305,10 +5310,392 @@ assert not ok2, "boolean receipt score must fail verification"
       await client.connect(transport);
       try {
         const listed = await client.listTools();
+        const strippedBytes = Buffer.byteLength(
+          JSON.stringify({ ...listed, tools: listed.tools.map(({ annotations: _a, ...rest }) => rest) }),
+          "utf8",
+        );
         const bytes = Buffer.byteLength(JSON.stringify(listed), "utf8");
-        assert.ok(bytes < 30_000, `MCP tools/list must stay < 30,000 bytes (got ${bytes})`);
+        assert.ok(strippedBytes < 30_000, `MCP tools/list (excl. annotations) must stay < 30,000 bytes (got ${strippedBytes})`);
+        assert.ok(bytes < 38_000, `MCP full annotated tools/list must stay < 38,000 bytes (got ${bytes})`);
         assert.ok(listed.tools.some((t) => t.name === "hillclimb_ingest_failure"));
         assert.ok(listed.tools.some((t) => t.name === "app_climb_steer"));
+      } finally {
+        await client.close();
+      }
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("MCP directory quality: explicit 4-hint ToolAnnotations and 100% tool coverage across all 59 tools", async () => {
+    const work = tempDir("hc-mcp-quality-");
+    const repoDir = join(work, "repo");
+    const dataDir = join(work, "data");
+    const studyDir = join(work, "study");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(studyDir, { recursive: true });
+    const mcpJs = join(PLUGIN_ROOT, "dist", "mcp-server.mjs");
+
+    try {
+      initGitRepo(repoDir);
+      // Small workspace fixture image (1x1 PNG), JUnit XML, CI bundle, study spec + run
+      const png1x1 = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=",
+        "base64",
+      );
+      writeFileSync(join(repoDir, "shot.png"), png1x1);
+      writeFileSync(
+        join(repoDir, "junit.xml"),
+        `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite tests="1"><testcase name="HC-1@1#C1 passes" time="0.01"/></testsuite>\n`,
+        "utf8",
+      );
+      writeFileSync(
+        join(repoDir, "ci-bundle.json"),
+        JSON.stringify({
+          version: 1,
+          source: "ci://cov/1",
+          track: "main",
+          created: new Date().toISOString(),
+          evidence: [
+            {
+              id: "ev_cov_bundle",
+              key: "HC-1",
+              version: 1,
+              criterionIds: ["C1"],
+              kind: "confirms",
+              track: "main",
+              text: "Bundle confirmed C1",
+              source: "ci://cov/1",
+              created: new Date().toISOString(),
+            },
+          ],
+        }),
+        "utf8",
+      );
+      execFileSync("git", ["add", "shot.png", "junit.xml", "ci-bundle.json"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "add test fixtures"], { cwd: repoDir });
+      writeFileSync(
+        join(studyDir, "study.yaml"),
+        "name: cov-study\nbudget: 5m\nrepeats: 1\nproblems:\n  - toy\nexperiments:\n  ctrl:\n    climber: greedy\n  treat:\n    climber: openevolve\n",
+        "utf8",
+      );
+      for (const [sn, exp, score] of [
+        ["s1", "ctrl", 0.5],
+        ["s2", "treat", 0.7],
+      ] as const) {
+        const sd = join(studyDir, "runs", "r1", "searches", sn);
+        mkdirSync(sd, { recursive: true });
+        writeFileSync(join(studyDir, "runs", "r1", "run.yaml"), "run_id: r1\nname: cov-study\n", "utf8");
+        writeFileSync(join(sd, "search.yaml"), `study: cov-study\nexperiment: ${exp}\nrepeat: 1\nproblem_id: toy\nbudget_s: 300\n`, "utf8");
+        writeFileSync(join(sd, "status.json"), JSON.stringify({ state: "done", selected: { holdout_score: score } }), "utf8");
+        writeFileSync(join(sd, "journal.jsonl"), "", "utf8");
+      }
+
+      const transport = new StdioClientTransport({
+        command: "node",
+        args: [mcpJs, "--data-dir", dataDir],
+        env: {
+          ...process.env,
+          PYTHONDONTWRITEBYTECODE: "1",
+          ANTIGRAVITY_LS_ADDRESS: "",
+          ANTIGRAVITY_CSRF_TOKEN: "",
+          HILLCLIMB_HTTP_PORT: "0",
+          HILLCLIMB_DISABLE_CONVERSATION_SERVICE: "1",
+        },
+      });
+      const client = new Client({ name: "hillclimb-quality-test", version: "1.0.0" });
+      await client.connect(transport);
+
+      try {
+        // 1. Verify ALL registered tools declare all 4 explicit boolean ToolAnnotations truthfully
+        const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+        const WRITE_IDEM = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+        const WRITE_ADD = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+        const WRITE_DEST = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
+        const WRITE_OPEN = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
+
+        const expectedAnnotations: Record<string, typeof READ> = {
+          hillclimb_open: READ,
+          hillclimb_setup: WRITE_IDEM,
+          hillclimb_status: READ,
+          hillclimb_card: READ,
+          hillclimb_list: READ,
+          hillclimb_log: READ,
+          hillclimb_projects: WRITE_IDEM,
+          hillclimb_tree: READ,
+          hillclimb_next_outcomes: READ,
+          hillclimb_outcome: READ,
+          hillclimb_act: WRITE_DEST,
+          hillclimb_propose_change: WRITE_ADD,
+          hillclimb_lint_tree: READ,
+          hillclimb_claim: WRITE_IDEM,
+          hillclimb_release: WRITE_IDEM,
+          hillclimb_plan_write: WRITE_ADD,
+          hillclimb_comment: WRITE_ADD,
+          hillclimb_inbox: READ,
+          hillclimb_add_evidence: WRITE_ADD,
+          hillclimb_set_status: WRITE_ADD,
+          hillclimb_sync: WRITE_IDEM,
+          hillclimb_rig: WRITE_IDEM,
+          hillclimb_search_start: WRITE_OPEN,
+          hillclimb_search_status: READ,
+          hillclimb_search_summit: WRITE_IDEM,
+          hillclimb_ingest_junit: WRITE_IDEM,
+          hillclimb_post_test_evidence: WRITE_IDEM,
+          hillclimb_ingest_failure: WRITE_ADD,
+          hillclimb_study_preview: READ,
+          hillclimb_study_report: READ,
+          hillclimb_search: READ,
+          hillclimb_insights: READ,
+          hillclimb_artifact: WRITE_DEST,
+          hillclimb_import: WRITE_ADD,
+          hillclimb_design: WRITE_ADD,
+          app_projects: READ,
+          app_register_project: WRITE_IDEM,
+          app_tree: READ,
+          app_repo_climbs: WRITE_IDEM,
+          app_set_auto_track: WRITE_IDEM,
+          app_track_climb: WRITE_IDEM,
+          app_act: WRITE_DEST,
+          app_preview: READ,
+          app_get_rig: READ,
+          app_save_rig: WRITE_IDEM,
+          app_dispatch: WRITE_OPEN,
+          app_attach_worker: WRITE_IDEM,
+          app_live: READ,
+          app_reconcile: WRITE_IDEM,
+          app_sync: WRITE_IDEM,
+          app_lint: READ,
+          app_search: READ,
+          app_insights: READ,
+          app_artifacts: WRITE_DEST,
+          app_views_scopes: WRITE_DEST,
+          app_import: WRITE_ADD,
+          app_decision_state: READ,
+          app_read_image: READ,
+          app_climb_steer: WRITE_OPEN,
+        };
+
+        const listed = await client.listTools();
+        const listedNames = listed.tools.map((t) => t.name).sort();
+        const expectedNames = Object.keys(expectedAnnotations).sort();
+        assert.deepEqual(listedNames, expectedNames, "Registered MCP tools must exactly match the 59-tool inventory");
+        for (const tool of listed.tools) {
+          const ann = tool.annotations;
+          assert.ok(ann, `Tool ${tool.name} must declare annotations`);
+          for (const hint of ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] as const) {
+            assert.equal(typeof ann[hint], "boolean", `Tool ${tool.name} must declare boolean ${hint}`);
+          }
+          assert.deepEqual(
+            {
+              readOnlyHint: ann.readOnlyHint,
+              destructiveHint: ann.destructiveHint,
+              idempotentHint: ann.idempotentHint,
+              openWorldHint: ann.openWorldHint,
+            },
+            expectedAnnotations[tool.name],
+            `Tool ${tool.name} annotations must match handler behavior`,
+          );
+        }
+
+        // 2. Exercise EVERY SINGLE ONE of the 59 registered tools by explicit name
+        const called = new Set<string>();
+        const invoke = async (name: string, args: Record<string, unknown>, opts?: { allowError?: boolean }) => {
+          called.add(name);
+          const res = await client.callTool({ name, arguments: args });
+          if (!opts?.allowError) {
+            assert.ok(!res.isError, `${name} returned error: ${JSON.stringify(res.content)}`);
+          }
+          return res;
+        };
+
+        const pid = "cov-proj";
+        // Setup engine & initialize a real 1-step climb in repoDir
+        await invoke("hillclimb_setup", { directory: repoDir });
+        execFileSync(
+          "python3",
+          [
+            "-B",
+            join(repoDir, ".hill-climb", "engine", "climb.py"),
+            "init",
+            "demo",
+            "--goal",
+            "Raise score",
+            "--check",
+            "python3 -c 'print(1.0)'",
+            "--direction",
+            "max",
+            "--target",
+            "2.0",
+          ],
+          { cwd: repoDir, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }, encoding: "utf8" },
+        );
+
+        // Register project + open UI + read repo climb tools
+        await invoke("hillclimb_projects", { registerDirectory: repoDir, id: pid, name: "Coverage Project" });
+        await invoke("hillclimb_open", { projectId: pid });
+        await invoke("hillclimb_status", { directory: repoDir, name: "demo" });
+        await invoke("hillclimb_card", { directory: repoDir, name: "demo" });
+        await invoke("hillclimb_list", { directory: repoDir });
+        await invoke("hillclimb_log", { directory: repoDir, name: "demo" });
+
+        // Contract tree write/read/lint/claim/release/plan/comment/inbox/evidence/status/sync
+        await invoke("hillclimb_act", {
+          projectId: pid,
+          actions: [
+            { op: "create_goal", key: "G1", parentGoalKey: null, title: "Goal 1", brief: "Coverage goal", rank: 1 },
+            {
+              op: "create_outcome",
+              goalKey: "G1",
+              key: "HC-1",
+              contract: {
+                title: "Outcome 1",
+                story: "Verify outcome 1",
+                criteria: [{ id: "C1", given: "repo exists", when: "checked", then: "score passes" }],
+                dependsOn: [],
+                rank: 1,
+                recheckDays: null,
+              },
+            },
+            {
+              op: "create_outcome",
+              goalKey: "G1",
+              key: "HC-2",
+              contract: {
+                title: "Outcome 2",
+                story: "Verify outcome 2",
+                criteria: [{ id: "C2", given: "repo exists", when: "dispatched", then: "worker runs" }],
+                dependsOn: [],
+                rank: 2,
+                recheckDays: null,
+              },
+            },
+          ],
+        });
+        await invoke("hillclimb_tree", { projectId: pid });
+        await invoke("hillclimb_next_outcomes", { projectId: pid });
+        await invoke("hillclimb_outcome", { projectId: pid, key: "HC-1" });
+        const propRes = await invoke("hillclimb_propose_change", {
+          projectId: pid,
+          key: "HC-1",
+          contract: {
+            title: "Outcome 1 refined",
+            story: "Verify outcome 1 refined",
+            criteria: [{ id: "C1", given: "repo exists", when: "checked", then: "score passes cleanly" }],
+          },
+        });
+        const changeId = String((propRes.structuredContent as { proposed?: string | null })?.proposed ?? "");
+        assert.ok(changeId.length > 0, "hillclimb_propose_change must return proposed change id");
+        await invoke("hillclimb_lint_tree", { projectId: pid });
+        await invoke("hillclimb_claim", { projectId: pid, key: "HC-1" });
+        await invoke("hillclimb_release", { projectId: pid, key: "HC-1" });
+        await invoke("hillclimb_plan_write", { projectId: pid, key: "HC-1", body: "Step 1: implement and verify." });
+        await invoke("hillclimb_comment", { projectId: pid, key: "HC-1", text: "Ready to review?" });
+        await invoke("hillclimb_inbox", { projectId: pid });
+        await invoke("hillclimb_sync", { projectId: pid });
+
+        // Rig, dispatch, search status, search summit (while HC-1 is unverified)
+        const validRig = {
+          engine: "repo" as const,
+          check: ["python3", "-c", "print(1.0)"],
+          direction: "max" as const,
+          target: 2.0,
+          guard: ["true"],
+          holdout: "python3 -c 'print(1.0)'",
+          lock: ["app.py"],
+        };
+        await invoke("hillclimb_rig", { projectId: pid, key: "HC-1", engine: "repo", rig: validRig });
+        await invoke("hillclimb_search_start", { projectId: pid, key: "HC-1", engine: "repo", directory: repoDir });
+        await invoke("hillclimb_search_status", { projectId: pid, key: "HC-1" });
+        const summitRes = await invoke("hillclimb_search_summit", { projectId: pid, key: "HC-1" }, { allowError: true });
+        assert.match(JSON.stringify(summitRes.content), /no verified receipt yet/i);
+
+        // App save_rig + dispatch + attach worker on HC-2 (independent lease from HC-1)
+        await invoke("app_save_rig", { projectId: pid, key: "HC-2", version: 1, rig: validRig });
+        const dispRes = await invoke("app_dispatch", {
+          projectId: pid,
+          key: "HC-2",
+          engine: "repo",
+          track: "main",
+          deferWorkerLaunch: true,
+        });
+        const runId = String((dispRes.structuredContent as { runId?: string })?.runId ?? "");
+        assert.ok(runId.length > 0, "app_dispatch must return runId");
+        await invoke("app_attach_worker", { runId, conversationId: "worker-cov-1" });
+
+        // Add evidence & mark verified
+        const evRes = await invoke("hillclimb_add_evidence", {
+          projectId: pid,
+          key: "HC-1",
+          kind: "confirms",
+          criterionIds: ["C1"],
+          text: "Observed passing baseline",
+          source: "test://obs",
+        });
+        const evId = String((evRes.structuredContent as { evidence?: string | null })?.evidence ?? "");
+        assert.ok(evId.length > 0, "hillclimb_add_evidence must return evidence id");
+        await invoke("hillclimb_set_status", {
+          projectId: pid,
+          key: "HC-1",
+          status: "verified",
+          evidenceIds: [evId],
+          criterionIds: ["C1"],
+          text: "Verified via coverage test",
+        });
+
+        // CI ingest, production failure ingest, studies, search, insights, artifacts, import, design
+        await invoke("hillclimb_ingest_junit", { projectId: pid, directory: repoDir, report: "junit.xml", apply: false });
+        await invoke("hillclimb_post_test_evidence", { projectId: pid, directory: repoDir, bundle: "ci-bundle.json", apply: false });
+        await invoke("hillclimb_ingest_failure", {
+          projectId: pid,
+          directory: repoDir,
+          outcomeKey: "HC-1",
+          traceId: "tr-cov-1",
+          title: "Coverage failure",
+          expectedBehavior: "Should pass",
+          actualError: "Timed out",
+        });
+        await invoke("hillclimb_study_preview", { directory: studyDir, spec: "study.yaml" });
+        await invoke("hillclimb_study_report", { directory: studyDir });
+        await invoke("hillclimb_search", { projectId: pid, query: "Outcome" });
+        await invoke("hillclimb_insights", { projectId: pid, directory: repoDir });
+        await invoke("hillclimb_artifact", { projectId: pid, mode: "list" });
+        await invoke("hillclimb_import", { projectId: pid, mode: "blueprints" });
+        await invoke("hillclimb_design", { projectId: pid, directory: repoDir, mode: "kit" });
+
+        // Remaining app-only UI RPC tools
+        await invoke("app_projects", {});
+        await invoke("app_register_project", { id: pid, name: "Coverage Project", directory: repoDir });
+        await invoke("app_tree", { projectId: pid });
+        const climbsRes = await invoke("app_repo_climbs", { projectId: pid, force: true });
+        const climbId = String(((climbsRes.structuredContent as { climbs?: Array<{ id?: string }> })?.climbs?.[0]?.id) ?? "demo");
+        await invoke("app_set_auto_track", { projectId: pid, enabled: false });
+        await invoke("app_track_climb", { projectId: pid, climbId });
+        await invoke("app_act", {
+          projectId: pid,
+          action: { op: "create_track", name: "exp", description: "Experimental track" },
+        });
+        await invoke("app_preview", { projectId: pid, name: "exp", keys: ["HC-1"] });
+        await invoke("app_get_rig", { projectId: pid, key: "HC-1", engine: "repo" });
+        await invoke("app_save_rig", { projectId: pid, key: "HC-1", version: 1, rig: validRig });
+        await invoke("app_live", { projectId: pid, key: "HC-1", track: "main" });
+        await invoke("app_reconcile", { projectId: pid });
+        await invoke("app_sync", { projectId: pid });
+        await invoke("app_lint", { projectId: pid });
+        await invoke("app_search", { projectId: pid, query: "Outcome" });
+        await invoke("app_insights", { projectId: pid });
+        await invoke("app_artifacts", { projectId: pid, mode: "list" });
+        await invoke("app_views_scopes", { projectId: pid, mode: "list" });
+        await invoke("app_import", { projectId: pid, mode: "blueprints" });
+        await invoke("app_decision_state", { projectId: pid, kind: "change", id: changeId });
+        const imgRes = await invoke("app_read_image", { projectId: pid, path: "shot.png" });
+        assert.match(String((imgRes.structuredContent as { dataUri?: string })?.dataUri ?? ""), /^data:image\/png;base64,/);
+        await invoke("app_climb_steer", { projectId: pid, action: "verify_invariants" });
+
+        // 3. Guarantee 100% coverage (59/59) with zero uncalled tools
+        const uncovered = listedNames.filter((n) => !called.has(n));
+        assert.deepEqual(uncovered, [], `Every registered MCP tool must be exercised in tests; uncovered: ${uncovered.join(", ")}`);
       } finally {
         await client.close();
       }
