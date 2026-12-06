@@ -668,11 +668,8 @@ export function validateDraft(draft: Draft, outcome: Outcome, kit: KitMeta | nul
     if (draft.objectives.trim() !== '' && draft.direction === 'min') {
       need('objectives', 'Multi-objective Pareto mode always maximizes hypervolume; set direction to max.')
     }
-    if (draft.objectives.trim() !== '' && (draft.paired || draft.val.trim() !== '' || draft.statTest !== '')) {
-      need('objectives', 'Multi-objective Pareto mode cannot combine with paired measurement, a separate validation split, or single-scalar stat-test.')
-    }
-    if (draft.statTest !== '' && (draft.selectOn === 'val' || draft.selectOn === 'min')) {
-      need('statTest', 'Statistical significance testing runs on Dev and cannot combine with select-on val or min.')
+    if (draft.objectives.trim() !== '' && draft.statTest !== '') {
+      need('objectives', 'Multi-objective Pareto mode cannot combine with single-scalar stat-test.')
     }
   } else {
     if (!PROBLEM_ID.test(draft.problemId.trim())) need('problemId', 'Problem id is lowercase letters, digits, dot, dash or underscore.')

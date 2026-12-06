@@ -8,14 +8,15 @@ export interface InsightsViewProps {
   loadInsights: (days: number) => Promise<InsightsDto>;
   onSelectOutcome: (key: string) => void;
   onOpenClimbs: () => void;
+  initialData?: InsightsDto | null;
 }
 
 const DAY_OPTIONS = [7, 14, 30, 90] as const;
 
 export function InsightsView(props: InsightsViewProps): JSX.Element {
-  const { projectId, track, loadInsights, onSelectOutcome, onOpenClimbs } = props;
+  const { projectId, track, loadInsights, onSelectOutcome, onOpenClimbs, initialData = null } = props;
   const [days, setDays] = useState<number>(30);
-  const [data, setData] = useState<InsightsDto | null>(null);
+  const [data, setData] = useState<InsightsDto | null>(initialData);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedDay, setSelectedDay] = useState<string | null>(null);

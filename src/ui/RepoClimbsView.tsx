@@ -25,6 +25,8 @@ export interface ScannedClimbRow {
     sufficient?: boolean;
     significant?: boolean;
     n?: number | null;
+    ciLow?: number | null;
+    ciHigh?: number | null;
   } | null;
   earlyStopped?: boolean;
   runsSaved?: number | null;
@@ -39,7 +41,15 @@ export interface ScannedClimbRow {
 export interface ClimbSteerRequest {
   climbName: string;
   directory: string;
-  action: "pareto_select" | "archive_checkout" | "race_graft" | "attest" | "verify_invariants";
+  action:
+    | "pareto_select"
+    | "archive_checkout"
+    | "race_graft"
+    | "race_promote"
+    | "attest"
+    | "verify_invariants"
+    | "preflight_adversarial"
+    | "check_invariance";
   target?: string;
   secondary?: string;
 }
@@ -625,7 +635,7 @@ function ParallelRaceTrack({
         ) : null}
       </div>
 
-      {onSteerClimb && checkedLanes.length >= 2 ? (
+      {checkedLanes.length >= 2 ? (
         <div className="cl-small" style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", marginBottom: 8 }}>
           <span className="cl-muted">Graft lanes:</span>
           <select aria-label="Graft lane A" value={laneA} onChange={(e) => setGraftA(e.target.value)}>
@@ -642,7 +652,7 @@ function ParallelRaceTrack({
           <button
             type="button"
             className="hill-action-btn"
-            disabled={graftBusy || !laneA || !laneB || laneA === laneB}
+            disabled={!onSteerClimb || graftBusy || !laneA || !laneB || laneA === laneB}
             onClick={() => void handleGraft()}
           >
             {graftBusy ? "Grafting…" : "Graft lanes"}
@@ -775,14 +785,39 @@ function ParallelRaceTrack({
               <div className="cl-lane-foot">
                 <span>
                   {lane.diffLines !== null
-                    ? `${lane.diffLines} line${lane.diffLines === 1 ? "" : "s"}${lane.files.length > 0 ? ` · ${lane.files.length} file${lane.files.length === 1 ? "" : "s"}` : ""}`
+                    ? `${lane.diffLines} line${lane.diffLines === 1 ? "" : "s"}${(lane.files?.length ?? 0) > 0 ? ` · ${lane.files.length} file${lane.files.length === 1 ? "" : "s"}` : ""}`
                     : isRunning && lane.pid
                       ? `PID ${lane.pid}`
-                      : lane.files.length > 0
+                      : (lane.files?.length ?? 0) > 0
                         ? `${lane.files.length} file${lane.files.length === 1 ? "" : "s"}`
                         : "worktree isolated"}
                 </span>
-                <span>
+                <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                  {lane.beatsBest && lane.status !== "promoted" && !isRunning ? (
+                    <span
+                      role="button"
+                      tabIndex={onSteerClimb ? 0 : -1}
+                      className="hill-action-btn"
+                      aria-disabled={!onSteerClimb || graftBusy}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!onSteerClimb || graftBusy) return;
+                        setGraftBusy(true);
+                        setGraftMsg(null);
+                        void onSteerClimb({
+                          climbName: climb.name,
+                          directory: climb.directory,
+                          action: "race_promote",
+                          target: lane.lane,
+                        })
+                          .then((res) => setGraftMsg({ ok: res.ok, text: res.message }))
+                          .catch((err) => setGraftMsg({ ok: false, text: err instanceof Error ? err.message : String(err) }))
+                          .finally(() => setGraftBusy(false));
+                      }}
+                    >
+                      Promote
+                    </span>
+                  ) : null}
                   {lane.seconds !== null
                     ? fmtDuration(lane.seconds)
                     : isRunning && liveElapsed !== null
@@ -1001,7 +1036,15 @@ function SotaInsightsPanel({
         <div className="cl-small" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}>
           <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             <span className="cl-muted">X</span>
-            <select aria-label="Pareto X objective" value={safeX} onChange={(e) => setXAxisIdx(Number(e.target.value))}>
+            <select
+              aria-label="Pareto X objective"
+              value={safeX}
+              onChange={(e) => {
+                const nextX = Number(e.target.value);
+                if (nextX === safeY) setYAxisIdx(safeX);
+                setXAxisIdx(nextX);
+              }}
+            >
               {pf.objectives.map((o, idx) => (
                 <option key={o.name} value={idx}>{o.name} ({o.direction})</option>
               ))}
@@ -1009,7 +1052,15 @@ function SotaInsightsPanel({
           </label>
           <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             <span className="cl-muted">Y</span>
-            <select aria-label="Pareto Y objective" value={safeY} onChange={(e) => setYAxisIdx(Number(e.target.value))}>
+            <select
+              aria-label="Pareto Y objective"
+              value={safeY}
+              onChange={(e) => {
+                const nextY = Number(e.target.value);
+                if (nextY === safeX) setXAxisIdx(safeY);
+                setYAxisIdx(nextY);
+              }}
+            >
               {pf.objectives.map((o, idx) => (
                 <option key={o.name} value={idx}>{o.name} ({o.direction})</option>
               ))}
@@ -1023,16 +1074,41 @@ function SotaInsightsPanel({
           <rect x={padL} y={padT} width={innerW} height={innerH} rx={4} fill="none" stroke="currentColor" strokeOpacity={0.12} />
           <line x1={padL} y1={H - padB} x2={W - padR} y2={H - padB} stroke="currentColor" strokeOpacity={0.25} />
           <line x1={padL} y1={padT} x2={padL} y2={H - padB} stroke="currentColor" strokeOpacity={0.25} />
-          <text className="cl-axis" x={padL - 5} y={padT + 8} textAnchor="end" fontSize={9}>{fmtNum(maxY)}</text>
-          <text className="cl-axis" x={padL - 5} y={H - padB} textAnchor="end" fontSize={9}>{fmtNum(minY)}</text>
-          <text className="cl-axis" x={padL} y={H - 8} textAnchor="start" fontSize={9}>{fmtNum(minX)}</text>
-          <text className="cl-axis" x={W - padR} y={H - 8} textAnchor="end" fontSize={9}>{fmtNum(maxX)}</text>
+          {rawSpanY === 0 ? (
+            <text className="cl-axis" x={padL - 5} y={padT + innerH / 2 + 3} textAnchor="end" fontSize={9}>{fmtNum(minY)}</text>
+          ) : (
+            <>
+              <text className="cl-axis" x={padL - 5} y={padT + 8} textAnchor="end" fontSize={9}>{fmtNum(maxY)}</text>
+              <text className="cl-axis" x={padL - 5} y={H - padB} textAnchor="end" fontSize={9}>{fmtNum(minY)}</text>
+            </>
+          )}
+          {rawSpanX === 0 ? (
+            <text className="cl-axis" x={padL + innerW / 2} y={H - 8} textAnchor="middle" fontSize={9}>{fmtNum(minX)}</text>
+          ) : (
+            <>
+              <text className="cl-axis" x={padL} y={H - 8} textAnchor="start" fontSize={9}>{fmtNum(minX)}</text>
+              <text className="cl-axis" x={W - padR} y={H - 8} textAnchor="end" fontSize={9}>{fmtNum(maxX)}</text>
+            </>
+          )}
           <text className="cl-axis" x={optX} y={optY} textAnchor={optAnchor} fontSize={9}>★ optimal</text>
           {pf.objectives.length === 2 && pts.length >= 2 ? (
             <path d={linePath} fill="none" stroke="var(--cl-accent, #4f8cff)" strokeWidth={1.75} />
           ) : null}
           {pts.map((p) => (
-            <g key={p.step}>
+            <g
+              key={p.step}
+              style={{ cursor: onSteerClimb ? "pointer" : "default" }}
+              onClick={() => {
+                if (onSteerClimb && steerBusy === null) {
+                  void runSteer(`pareto:${p.step}`, {
+                    climbName: climb.name,
+                    directory: climb.directory,
+                    action: "pareto_select",
+                    target: String(p.step),
+                  });
+                }
+              }}
+            >
               <circle cx={Number(p.cx.toFixed(1))} cy={Number(p.cy.toFixed(1))} r={4.5} fill="var(--cl-accent, #4f8cff)" />
               <title>{`step ${p.step}: ${ox.name}=${fmtNum(p.xVal)}, ${oy.name}=${fmtNum(p.yVal)}`}</title>
             </g>
@@ -1084,34 +1160,46 @@ function SotaInsightsPanel({
             MAP-Elites: {arch.cellCount} niche{arch.cellCount === 1 ? "" : "s"}
           </span>
         ) : null}
-        {onSteerClimb ? (
-          <span style={{ marginLeft: "auto", display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="hill-action-btn"
-              disabled={steerBusy !== null}
-              onClick={() =>
-                void runSteer("attest", { climbName: climb.name, directory: climb.directory, action: "attest" })
-              }
-            >
-              {steerBusy === "attest" ? "Signing…" : "Sign Attestation"}
-            </button>
-            <button
-              type="button"
-              className="hill-action-btn"
-              disabled={steerBusy !== null}
-              onClick={() =>
-                void runSteer("invariants", {
-                  climbName: climb.name,
-                  directory: climb.directory,
-                  action: "verify_invariants",
-                })
-              }
-            >
-              {steerBusy === "invariants" ? "Checking…" : "Verify Invariants"}
-            </button>
-          </span>
-        ) : null}
+        <span style={{ marginLeft: "auto", display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="hill-action-btn"
+            disabled={!onSteerClimb || steerBusy !== null}
+            onClick={() =>
+              void runSteer("preflight", {
+                climbName: climb.name,
+                directory: climb.directory,
+                action: "preflight_adversarial",
+              })
+            }
+          >
+            {steerBusy === "preflight" ? "Testing…" : "Preflight Adversarial"}
+          </button>
+          <button
+            type="button"
+            className="hill-action-btn"
+            disabled={!onSteerClimb || steerBusy !== null}
+            onClick={() =>
+              void runSteer("attest", { climbName: climb.name, directory: climb.directory, action: "attest" })
+            }
+          >
+            {steerBusy === "attest" ? "Signing…" : "Sign Attestation"}
+          </button>
+          <button
+            type="button"
+            className="hill-action-btn"
+            disabled={!onSteerClimb || steerBusy !== null}
+            onClick={() =>
+              void runSteer("invariants", {
+                climbName: climb.name,
+                directory: climb.directory,
+                action: "verify_invariants",
+              })
+            }
+          >
+            {steerBusy === "invariants" ? "Checking…" : "Verify Invariants"}
+          </button>
+        </span>
       </div>
       {steerNotice ? (
         <p className={`cl-small ${steerNotice.ok ? "cl-split-delta-ok" : "cl-split-delta-warn"}`} role="status" style={{ margin: "4px 0 6px" }}>
@@ -1135,7 +1223,7 @@ function SotaInsightsPanel({
                     ))}
                     <th scope="col">Idea</th>
                     <th scope="col">Commit</th>
-                    {onSteerClimb ? <th scope="col">Action</th> : null}
+                    <th scope="col">Action</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1147,25 +1235,23 @@ function SotaInsightsPanel({
                       ))}
                       <td>{pt.idea ?? "—"}</td>
                       <td>{pt.commit ? <code>{pt.commit.slice(0, 7)}</code> : "—"}</td>
-                      {onSteerClimb ? (
-                        <td>
-                          <button
-                            type="button"
-                            className="hill-action-btn"
-                            disabled={steerBusy !== null}
-                            onClick={() =>
-                              void runSteer(`pareto:${pt.step}`, {
-                                climbName: climb.name,
-                                directory: climb.directory,
-                                action: "pareto_select",
-                                target: String(pt.step),
-                              })
-                            }
-                          >
-                            {steerBusy === `pareto:${pt.step}` ? "Selecting…" : "Select"}
-                          </button>
-                        </td>
-                      ) : null}
+                      <td>
+                        <button
+                          type="button"
+                          className="hill-action-btn"
+                          disabled={!onSteerClimb || steerBusy !== null}
+                          onClick={() =>
+                            void runSteer(`pareto:${pt.step}`, {
+                              climbName: climb.name,
+                              directory: climb.directory,
+                              action: "pareto_select",
+                              target: String(pt.step),
+                            })
+                          }
+                        >
+                          {steerBusy === `pareto:${pt.step}` ? "Selecting…" : "Select"}
+                        </button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -1182,24 +1268,22 @@ function SotaInsightsPanel({
               <span>
                 {c.cell}={fmtNum(c.score)}{c.lines !== null ? ` (${c.lines}L)` : ""}
               </span>
-              {onSteerClimb ? (
-                <button
-                  type="button"
-                  className="hc-link"
-                  style={{ fontSize: 11 }}
-                  disabled={steerBusy !== null}
-                  onClick={() =>
-                    void runSteer(`arch:${c.cell}`, {
-                      climbName: climb.name,
-                      directory: climb.directory,
-                      action: "archive_checkout",
-                      target: c.cell,
-                    })
-                  }
-                >
-                  {steerBusy === `arch:${c.cell}` ? "…" : "Checkout"}
-                </button>
-              ) : null}
+              <button
+                type="button"
+                className="hc-link"
+                style={{ fontSize: 11 }}
+                disabled={!onSteerClimb || steerBusy !== null}
+                onClick={() =>
+                  void runSteer(`arch:${c.cell}`, {
+                    climbName: climb.name,
+                    directory: climb.directory,
+                    action: "archive_checkout",
+                    target: c.cell,
+                  })
+                }
+              >
+                {steerBusy === `arch:${c.cell}` ? "…" : "Checkout"}
+              </button>
             </span>
           ))}
         </div>
@@ -1809,6 +1893,9 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
           diffMeta: "",
           skeptic: null,
           time: relativeTime(row.time),
+          devScore: row.devScore ?? null,
+          valScore: row.valScore ?? null,
+          values: row.values ?? null,
           thresholdoutTriggered: row.thresholdoutTriggered ?? null,
         });
         continue;
@@ -1840,6 +1927,9 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
           diffMeta: "",
           skeptic: null,
           time: relativeTime(row.time),
+          devScore: row.devScore ?? null,
+          valScore: row.valScore ?? null,
+          values: row.values ?? null,
           thresholdoutTriggered: row.thresholdoutTriggered ?? null,
         });
         continue;
@@ -1950,7 +2040,11 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
                     {e.statTest.method ?? "stat"}
                     {e.statTest.sufficient === false
                       ? ` insufficient (n=${e.statTest.n ?? 0})`
-                      : `${typeof e.statTest.pValue === "number" ? ` p=${fmtNum(e.statTest.pValue)}` : ""}${typeof e.statTest.n === "number" ? ` (n=${e.statTest.n})` : ""}`}
+                      : `${typeof e.statTest.pValue === "number" ? ` p=${fmtNum(e.statTest.pValue)}` : ""}${
+                          typeof e.statTest.ciLow === "number" && typeof e.statTest.ciHigh === "number"
+                            ? ` [${fmtNum(e.statTest.ciLow)}, ${fmtNum(e.statTest.ciHigh)}]`
+                            : ""
+                        }${typeof e.statTest.n === "number" ? ` (n=${e.statTest.n})` : ""}`}
                   </span>
                 ) : null}
                 {e.thresholdoutTriggered ? <span className="cl-pill cl-pill-info">Thresholdout DP</span> : null}

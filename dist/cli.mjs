@@ -7,7 +7,7 @@ var __export = (target, all) => {
 };
 
 // src/cli.ts
-import { readFileSync as readFileSync8, realpathSync as realpathSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { readFileSync as readFileSync9, realpathSync as realpathSync4, writeFileSync as writeFileSync4 } from "node:fs";
 import { resolve as resolve7 } from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
@@ -22978,8 +22978,11 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
     if (rows[i]?.kind === "holdout") lastHoldoutRowIdx = i;
   }
   const keptSinceLastHoldout = lastHoldoutRowIdx < 0 ? kept.length + rows.filter((row) => row.kind === "relock").length : rows.slice(lastHoldoutRowIdx + 1).filter((row) => row.kind === "step" && row.result === "kept" || row.kind === "relock").length;
+  const relockAfterLastHoldout = lastHoldoutRowIdx >= 0 && rows.slice(lastHoldoutRowIdx + 1).some((row) => row.kind === "relock");
+  const hasHoldoutConfigured = typeof card.holdout === "string" && card.holdout !== "";
   const holdoutTargetMet = holdoutTarget === null ? null : holdouts.length > 0 && keptSinceLastHoldout === 0 && (card.direction === "max" ? holdouts[holdouts.length - 1].score >= holdoutTarget : holdouts[holdouts.length - 1].score <= holdoutTarget);
-  const reached = (card.target !== null || holdoutTarget !== null) && (card.target === null || devTargetReached) && (holdoutTarget === null || holdoutTargetMet === true);
+  const staleRelockBlocksBar = hasHoldoutConfigured && !card.holdout_once && relockAfterLastHoldout;
+  const reached = !staleRelockBlocksBar && (card.target !== null || holdoutTarget !== null) && (card.target === null || devTargetReached) && (holdoutTarget === null || holdoutTargetMet === true);
   const plateau = sinceGain >= PLATEAU && (lastReview === null || steps.length - lastReview >= PLATEAU);
   const verdict = reached ? "bar-reached" : stuck ? "stuck" : plateau ? "plateau" : "climbing";
   const recent = rows.slice(-recentLimit).map((row) => {
@@ -23035,7 +23038,7 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
     const isTargetNormalized = devDirSpan > 1e-9 && hoDirSpan > 1e-9 && Math.abs(devDirSpan - hoDirSpan) / Math.max(devDirSpan, hoDirSpan) > 0.15;
     const isIncommensurableHvScalar = !isTargetNormalized && Array.isArray(card.objectives) && card.objectives.length >= 2 && holdouts.some((h) => h.holdoutMode !== "hypervolume");
     const v0Base = v0 !== null ? v0 : card.baseline;
-    const isBaselineNormalized = !isTargetNormalized && !isIncommensurableHvScalar && holdoutTarget === null && Math.abs(v0Base) > 1e-9 && Math.abs(h0) > 1e-9 && v0Base * h0 > 0 && Math.max(Math.abs(v0Base), Math.abs(h0)) / Math.min(Math.abs(v0Base), Math.abs(h0)) >= 1.5;
+    const isBaselineNormalized = !isTargetNormalized && !isIncommensurableHvScalar && holdoutTarget === null && Math.abs(v0Base) > 1e-9 && Math.abs(h0) > 1e-9 && Math.max(Math.abs(v0Base), Math.abs(h0)) > 1 && v0Base * h0 > 0 && Math.max(Math.abs(v0Base), Math.abs(h0)) / Math.min(Math.abs(v0Base), Math.abs(h0)) >= 1.5;
     const isScaleNormalized = isTargetNormalized || isBaselineNormalized;
     const devSpan = isTargetNormalized ? devDirSpan : Math.abs(v0Base);
     const hoSpan = isTargetNormalized ? hoDirSpan : Math.abs(h0);
@@ -24504,6 +24507,7 @@ import { basename as basename3, dirname as dirname4, isAbsolute as isAbsolute2, 
 
 // src/repo-ops.ts
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync as mkdirSync2, readdirSync as readdirSync3, readFileSync as readFileSync3, realpathSync, statSync as statSync2, writeFileSync } from "node:fs";
 import { basename as basename2, dirname as dirname2, join as join3, resolve as resolve2, sep } from "node:path";
 import { homedir as homedir2 } from "node:os";
@@ -24954,7 +24958,8 @@ function getClimbStatus(repoPath, name, last = 15) {
   const telemetrySummary = readTelemetrySummary(climbDir);
   const vaultStatus = readVaultStatus(
     state.card,
-    state.rows
+    state.rows,
+    climbDir
   );
   const attestation = readAttestationSummary(climbDir);
   const enrichedSummary = {
@@ -25103,7 +25108,8 @@ ${extras.join("\n")}` : baseText;
       telemetrySummary: readTelemetrySummary(climbDir),
       vaultStatus: readVaultStatus(
         card,
-        state.rows
+        state.rows,
+        climbDir
       ),
       attestation: readAttestationSummary(climbDir)
     }
@@ -25266,13 +25272,20 @@ function readAttestationSummary(climbDir) {
     return null;
   }
 }
-function readVaultStatus(card, rawRows) {
-  const vaultPath = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0 ? card.holdout_vault.trim() : null;
-  const explicitVault = vaultPath !== null;
+function readVaultStatus(card, rawRows, climbDir) {
+  const explicitPath = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0 ? card.holdout_vault.trim() : null;
   const budget = typeof card.holdout_budget === "number" && Number.isFinite(card.holdout_budget) ? card.holdout_budget : null;
-  const enabled = explicitVault || budget !== null;
+  const enabled = explicitPath !== null || budget !== null;
   const thresholdout = card.thresholdout === true;
   if (!enabled && !thresholdout) return null;
+  let vaultPath = explicitPath;
+  if (!vaultPath && budget !== null && climbDir && typeof card.name === "string" && card.name.trim()) {
+    const repoRoot = dirname2(dirname2(climbDir));
+    const realRoot = safeRealpath(repoRoot) ?? resolve2(repoRoot);
+    const repoHash = createHash("sha256").update(realRoot, "utf8").digest("hex").slice(0, 12);
+    const vaultBase = process.env.HILL_CLIMB_VAULT?.trim() || join3(homedir2(), ".hill-climb-vault");
+    vaultPath = join3(vaultBase, repoHash, card.name.trim());
+  }
   let queriesUsed = null;
   if (vaultPath) {
     try {
@@ -25586,8 +25599,8 @@ function readRaceLanes(climbDir, card, nowMs) {
       const valScore = typeof raw.val_score === "number" && Number.isFinite(raw.val_score) ? raw.val_score : null;
       const delta = score !== null ? Math.round((score - best) * 1e6) / 1e6 : null;
       const guardsOk = typeof raw.guards_ok === "boolean" ? raw.guards_ok : null;
-      const isMultiObjective = Array.isArray(card.objectives) && card.objectives.length >= 2;
-      const beatsBest = isMultiObjective ? raw.beats_best === true && guardsOk !== false : score !== null && guardsOk !== false && (card.direction === "max" ? score > best + gain : score < best - gain);
+      const isMultiObjectiveDev = Array.isArray(card.objectives) && card.objectives.length >= 2 && (!card.select_on || card.select_on === "dev");
+      const beatsBest = isMultiObjectiveDev ? raw.beats_best === true && guardsOk !== false : score !== null && guardsOk !== false && (card.direction === "max" ? score > best + gain : score < best - gain);
       const effectiveStatus = beatsBest && status !== "promoted" && status !== "running" ? "winner" : status;
       out.push({
         lane: laneName,
@@ -25929,8 +25942,11 @@ function scanProjectClimbs(repoPath, opts) {
           alpha: typeof r.stat_test.alpha === "number" && Number.isFinite(r.stat_test.alpha) ? r.stat_test.alpha : null,
           sufficient: typeof r.stat_test.sufficient === "boolean" ? r.stat_test.sufficient : void 0,
           significant: typeof r.stat_test.significant === "boolean" ? r.stat_test.significant : void 0,
-          n: typeof r.stat_test.n === "number" && Number.isFinite(r.stat_test.n) ? r.stat_test.n : null
+          n: typeof r.stat_test.n === "number" && Number.isFinite(r.stat_test.n) ? r.stat_test.n : null,
+          ciLow: typeof r.stat_test.ci_low === "number" && Number.isFinite(r.stat_test.ci_low) ? r.stat_test.ci_low : null,
+          ciHigh: typeof r.stat_test.ci_high === "number" && Number.isFinite(r.stat_test.ci_high) ? r.stat_test.ci_high : null
         } : null,
+        holdoutMode: typeof r.holdout_mode === "string" ? r.holdout_mode : null,
         earlyStopped: r.early_stopped === true,
         runsSaved: typeof r.runs_saved === "number" && Number.isFinite(r.runs_saved) ? r.runs_saved : null,
         simpler: r.simpler === true,
@@ -26028,7 +26044,7 @@ function scanProjectClimbs(repoPath, opts) {
         paretoFront: readParetoFront(climbDir),
         archiveSummary: readArchiveSummary(climbDir, card.direction),
         telemetrySummary: readTelemetrySummary(climbDir),
-        vaultStatus: readVaultStatus(card, allRows),
+        vaultStatus: readVaultStatus(card, allRows, climbDir),
         attestation: readAttestationSummary(climbDir),
         statTest: typeof card.stat_test === "string" && card.stat_test.trim() ? card.stat_test.trim() : null,
         alpha: typeof card.alpha === "number" && Number.isFinite(card.alpha) ? card.alpha : null,
@@ -26118,7 +26134,7 @@ function scanProjectClimbs(repoPath, opts) {
 }
 
 // src/search-bridge.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 import { readFileSync as readFileSync4, readdirSync as readdirSync4 } from "node:fs";
 import { dirname as dirname3, join as join4, resolve as resolve3 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
@@ -26181,7 +26197,7 @@ function digestFor(outcome2, engine, criterionIds2, rig) {
       tuneBudget: rig.climber?.tuneBudget
     }
   };
-  return createHash("sha256").update(canonical(body)).digest("hex");
+  return createHash2("sha256").update(canonical(body)).digest("hex");
 }
 function canonical(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
@@ -26214,7 +26230,7 @@ function slug(text3) {
 function climbNameFor(runId) {
   const full = slug(runId);
   if (full.length <= 41) return full;
-  const suffix = createHash("sha256").update(full).digest("hex").slice(0, 8);
+  const suffix = createHash2("sha256").update(full).digest("hex").slice(0, 8);
   const head = full.slice(0, 41 - suffix.length - 1).replace(/-+$/, "");
   return `${head}-${suffix}`;
 }
@@ -26462,7 +26478,7 @@ function repoRecipe(args) {
     ...rig.preferSimpler === true ? ["--prefer-simpler"] : []
   ].join(" ");
   const runDir = `.hill-climb/${name}`;
-  const verifier = `python3 ${shellQuote(climb)} holdout --why ${shellQuote(`outcome ${outcome2.key} v${outcome2.version}`)}`;
+  const verifier = `python3 ${shellQuote(climb)} holdout ${shellQuote(name)} --why ${shellQuote(`outcome ${outcome2.key} v${outcome2.version}`)}`;
   const activation = [
     "set -eu",
     `# climb.py init for ${binding.id} (${binding.digest.slice(0, 12)})`,
@@ -26477,7 +26493,7 @@ function repoRecipe(args) {
     `  ${init}`,
     "fi"
   ].join("\n");
-  const argv = ["python3", climb, "holdout", "--why", `outcome ${outcome2.key} v${outcome2.version}`];
+  const argv = ["python3", climb, "holdout", name, "--why", `outcome ${outcome2.key} v${outcome2.version}`];
   const proof = receiptCommand({
     engine: "repo",
     runId: binding.id,
@@ -26862,7 +26878,7 @@ async function readWith(files, input2) {
   }
   const target = marker.rig.target;
   const holdoutTarget = marker.rig.engine === "repo" && marker.rig.holdoutTarget !== void 0 ? marker.rig.holdoutTarget : target;
-  const direction = marker.rig.engine === "repo" ? marker.rig.direction : marker.rig.higherIsBetter ? "max" : "min";
+  const direction = marker.rig.engine === "repo" ? marker.rig.objectives !== void 0 ? "max" : marker.rig.direction : marker.rig.higherIsBetter ? "max" : "min";
   const judged = marker.rig.engine === "repo" ? [
     ["visible best", state.live.best, target],
     ["holdout", state.holdout, holdoutTarget]
@@ -26966,7 +26982,7 @@ function sameIds(left, right) {
 }
 function reaches(best, target, rig) {
   if (best === null || !Number.isFinite(target)) return false;
-  const higher = rig.engine === "repo" ? rig.direction === "max" : rig.higherIsBetter;
+  const higher = rig.engine === "repo" ? rig.objectives !== void 0 ? true : rig.direction === "max" : rig.higherIsBetter;
   return higher ? best >= target : best <= target;
 }
 function derivedArgv(trusted, input2) {
@@ -33544,6 +33560,8 @@ function ingestAlert(repo, input2) {
 }
 
 // src/auto-track.ts
+import { existsSync as existsSync4, readFileSync as readFileSync8 } from "node:fs";
+import { join as join9 } from "node:path";
 function climbStartedKey(climb) {
   return typeof climb.started === "number" && Number.isFinite(climb.started) ? String(climb.started) : null;
 }
@@ -33672,6 +33690,9 @@ function climbMeetsTargetWithGain(climb) {
   if (climb.health?.overfitWarning || climb.health?.lowTransferWarning) return false;
   if (climb.health?.holdoutPlateauWarning || climb.health?.gapWideningWarning) return false;
   if (climb.vaultStatus?.enabled && (climb.keptSinceHoldout ?? 0) > 0) return false;
+  if (climb.holdout && (climb.relockCount ?? 0) > 0 && (climb.keptSinceHoldout ?? 0) > 0) {
+    return false;
+  }
   if (climb.best === null) return false;
   const targetMet = climb.target === null ? true : climb.direction === "min" ? climb.best <= climb.target : climb.best >= climb.target;
   if (!targetMet) return false;
@@ -34228,9 +34249,38 @@ function createAutoTracker(repo) {
         clusters = synced.failureClusters.map((c) => c.errorClass);
       } catch {
       }
+      let fullRows = climb.rows;
+      try {
+        const logPath = join9(climb.directory, ".hill-climb", climb.name, "log.jsonl");
+        if (existsSync4(logPath)) {
+          const parsed = [];
+          for (const line of readFileSync8(logPath, "utf8").split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              const obj = JSON.parse(trimmed);
+              parsed.push({
+                kind: String(obj.kind ?? ""),
+                step: typeof obj.step === "number" ? obj.step : null,
+                result: typeof obj.result === "string" ? obj.result : null,
+                score: typeof obj.score === "number" && Number.isFinite(obj.score) ? obj.score : null,
+                visible: typeof obj.visible === "number" && Number.isFinite(obj.visible) ? obj.visible : null,
+                idea: typeof obj.idea === "string" ? obj.idea : null,
+                why: typeof obj.why === "string" ? obj.why : null,
+                files: Array.isArray(obj.files) ? obj.files.filter((f) => typeof f === "string") : [],
+                holdoutMode: typeof obj.holdout_mode === "string" ? obj.holdout_mode : null,
+                values: obj.values && typeof obj.values === "object" ? obj.values : null
+              });
+            } catch {
+            }
+          }
+          if (parsed.length > 0) fullRows = parsed;
+        }
+      } catch {
+      }
       const holdoutIndices = [];
-      for (let i = 0; i < climb.rows.length; i += 1) {
-        const r = climb.rows[i];
+      for (let i = 0; i < fullRows.length; i += 1) {
+        const r = fullRows[i];
         if (r && r.kind === "holdout" && typeof r.score === "number" && Number.isFinite(r.score)) {
           holdoutIndices.push(i);
         }
@@ -34238,7 +34288,7 @@ function createAutoTracker(repo) {
       if (holdoutIndices.length < 2) continue;
       const isMin = climb.direction === "min";
       const gainOf = (next, prev) => isMin ? prev - next : next - prev;
-      const firstHoRow = climb.rows[holdoutIndices[0]];
+      const firstHoRow = fullRows[holdoutIndices[0]];
       const hBase = firstHoRow.score;
       const vBase = typeof firstHoRow.visible === "number" && Number.isFinite(firstHoRow.visible) ? firstHoRow.visible : typeof climb.baseline === "number" ? climb.baseline : null;
       let devSpan = null;
@@ -34250,27 +34300,31 @@ function createAutoTracker(repo) {
           devSpan = dSpan;
           hoSpan = hSpan;
         }
-      } else if (climb.holdoutTarget === null && vBase !== null && Math.abs(vBase) > 1e-9 && Math.abs(hBase) > 1e-9 && vBase * hBase > 0 && Math.max(Math.abs(vBase), Math.abs(hBase)) / Math.min(Math.abs(vBase), Math.abs(hBase)) >= 1.5) {
+      } else if (climb.holdoutTarget === null && vBase !== null && Math.abs(vBase) > 1e-9 && Math.abs(hBase) > 1e-9 && Math.max(Math.abs(vBase), Math.abs(hBase)) > 1 && vBase * hBase > 0 && Math.max(Math.abs(vBase), Math.abs(hBase)) / Math.min(Math.abs(vBase), Math.abs(hBase)) >= 1.5) {
         devSpan = Math.abs(vBase);
         hoSpan = Math.abs(hBase);
       }
       const isIncommensurableMo = Boolean(climb.objectives && climb.objectives.length > 0) && devSpan === null && holdoutIndices.some((idx) => {
-        const hr = climb.rows[idx];
-        return hr.holdout_mode !== "hypervolume" && !hr.values;
+        const hr = fullRows[idx];
+        return hr?.holdoutMode !== "hypervolume" && !hr?.values;
       });
       if (isIncommensurableMo) continue;
       for (let h = 1; h < holdoutIndices.length; h += 1) {
         const prevIdx = holdoutIndices[h - 1];
         const curIdx = holdoutIndices[h];
-        const prevHo = climb.rows[prevIdx];
-        const curHo = climb.rows[curIdx];
+        const windowRows = fullRows.slice(prevIdx + 1, curIdx);
+        if (windowRows.some((r) => r.kind === "relock")) {
+          continue;
+        }
+        const prevHo = fullRows[prevIdx];
+        const curHo = fullRows[curIdx];
         const h0 = prevHo.score;
         const h1 = curHo.score;
         const hoDelta = Number(gainOf(h1, h0).toFixed(6));
         const v0 = typeof prevHo.visible === "number" && Number.isFinite(prevHo.visible) ? prevHo.visible : h === 1 && typeof climb.baseline === "number" ? climb.baseline : null;
         const v1 = typeof curHo.visible === "number" && Number.isFinite(curHo.visible) ? curHo.visible : typeof climb.best === "number" ? climb.best : null;
         const devDelta = v0 !== null && v1 !== null ? Number(gainOf(v1, v0).toFixed(6)) : 0;
-        const keptInWindow = climb.rows.slice(prevIdx + 1, curIdx).filter((r) => r.kind === "step" && r.result === "kept");
+        const keptInWindow = windowRows.filter((r) => r.kind === "step" && r.result === "kept");
         if (keptInWindow.length === 0) {
           continue;
         }
@@ -34482,7 +34536,7 @@ function createAutoTracker(repo) {
 
 // src/production-feedback.ts
 import { mkdirSync as mkdirSync4, writeFileSync as writeFileSync3 } from "node:fs";
-import { join as join9 } from "node:path";
+import { join as join10 } from "node:path";
 var SENSITIVE_KEY_RE = /(?:^|[-_])(?:token|jwt|secret|password|passwd|passphrase|credential|cookie|bearer|auth|authorization|session|signature|sig|private)(?:[-_]|$)|(?:api|access|refresh|client|signing|encryption|private|secret)[-_]?key|(?:session|auth)[-_]?(?:id|header)/i;
 function isSensitiveKey(key2) {
   const snake = key2.replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2").replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
@@ -34542,9 +34596,9 @@ function ingestProductionFailure(repo, failure2) {
   const criterionIds2 = failure2.criterionIds && failure2.criterionIds.length > 0 ? failure2.criterionIds : outcomeNode.criteria.slice(0, 1).map((c) => c.id);
   const safeOutcome = safeSegment(failure2.outcomeKey, "outcome");
   const safeTrace = safeSegment(failure2.traceId, "trace");
-  const regressionsDir = join9(projectInfo.directory, ".hill-climb", "regressions", safeOutcome);
+  const regressionsDir = join10(projectInfo.directory, ".hill-climb", "regressions", safeOutcome);
   mkdirSync4(regressionsDir, { recursive: true });
-  const fixturePath = join9(regressionsDir, `${safeTrace}.json`);
+  const fixturePath = join10(regressionsDir, `${safeTrace}.json`);
   const fixturePayload = {
     schema: "hc-regression-fixture/1",
     project: failure2.project,
@@ -34700,7 +34754,7 @@ function startLoopbackServer(repo, opts) {
         const track2 = url2.searchParams.get("track") ?? "main";
         const memoryQuery = url2.searchParams.get("memoryQuery") ?? url2.searchParams.get("q") ?? void 0;
         const dir = repo.getProject(projectId)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir) : null;
+        const scanned = dir ? scanProjectClimbs(dir, { bypassCache: true }) : null;
         if (scanned) {
           createAutoTracker(repo).syncTelemetryAndMemory(projectId, scanned.climbs);
         }
@@ -34727,7 +34781,7 @@ function startLoopbackServer(repo, opts) {
         const body = await readJsonBody(req);
         if (typeof body.template === "string") {
           const dir = repo.getProject(projectId)?.directory ?? null;
-          const scanned = dir ? scanProjectClimbs(dir) : null;
+          const scanned = dir ? scanProjectClimbs(dir, { bypassCache: true }) : null;
           const gen = generateArtifactFromTemplate(repo, projectId, {
             template: body.template,
             title: typeof body.title === "string" ? body.title : void 0,
@@ -34756,7 +34810,7 @@ function startLoopbackServer(repo, opts) {
       if (method === "GET" && resource === "export") {
         const format = url2.searchParams.get("format") === "markdown" ? "markdown" : "html";
         const dir = repo.getProject(projectId)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir) : null;
+        const scanned = dir ? scanProjectClimbs(dir, { bypassCache: true }) : null;
         const out = exportShareableReport(repo, projectId, {
           format,
           track: url2.searchParams.get("track") ?? "main",
@@ -35153,7 +35207,7 @@ async function main() {
         const activeRepo = ensureRepo();
         const project = activeRepo.resolveProjectId(str(options.project), str(options.dir));
         const dir = str(options.dir) ?? activeRepo.getProject(project)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 50, includeNotes: false }) : null;
+        const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 50, includeNotes: false, bypassCache: true }) : null;
         if (scanned) {
           createAutoTracker(activeRepo).syncTelemetryAndMemory(project, scanned.climbs);
         }
@@ -35205,7 +35259,7 @@ async function main() {
         ]);
         const requireApproval = activeRepo.getSetting(project, "requireApprovalForNewOutcomes") === "true";
         const asProposals = bool(options.propose) || requireApproval;
-        const built = bpId ? blueprintActions(bpId, { asProposals, keyPrefix: str(options.prefix), existingKeys }) : parseMarkdownImport(readFileSync8(resolve7(filePath), "utf8"), {
+        const built = bpId ? blueprintActions(bpId, { asProposals, keyPrefix: str(options.prefix), existingKeys }) : parseMarkdownImport(readFileSync9(resolve7(filePath), "utf8"), {
           goalKey: str(options.goal),
           prefix: str(options.prefix),
           asProposals,
@@ -35270,7 +35324,7 @@ async function main() {
         }
         if (sub === "save") {
           const title = str(options.title);
-          const body = str(options.body) ?? (str(options.file) ? readFileSync8(resolve7(str(options.file)), "utf8") : void 0);
+          const body = str(options.body) ?? (str(options.file) ? readFileSync9(resolve7(str(options.file)), "utf8") : void 0);
           if (!title || !body) {
             throw new HillClimbError("Pass --title <title> and --body <markdown> (or --file <path>).", { code: "missing_artifact_fields" });
           }
