@@ -5,6 +5,7 @@ import { redactSecrets } from "./state.js";
 
 export interface ProductionFailureInput {
   project: string;
+  directory?: string;
   outcomeKey: string;
   criterionIds?: string[];
   traceId: string;
@@ -84,7 +85,8 @@ export function ingestProductionFailure(
   failure: ProductionFailureInput,
 ): ProductionFailureResult {
   const projectInfo = repo.getProject(failure.project);
-  if (!projectInfo || !projectInfo.directory) {
+  const projectDir = projectInfo?.directory ?? failure.directory ?? null;
+  if (!projectDir) {
     throw new Error(`Project ${failure.project} has no registered repository directory`);
   }
   const track = failure.track ?? "main";
@@ -101,7 +103,7 @@ export function ingestProductionFailure(
 
   const safeOutcome = safeSegment(failure.outcomeKey, "outcome");
   const safeTrace = safeSegment(failure.traceId, "trace");
-  const regressionsDir = join(projectInfo.directory, ".hill-climb", "regressions", safeOutcome);
+  const regressionsDir = join(projectDir, ".hill-climb", "regressions", safeOutcome);
   mkdirSync(regressionsDir, { recursive: true });
   const fixturePath = join(regressionsDir, `${safeTrace}.json`);
 
@@ -158,7 +160,7 @@ export function ingestProductionFailure(
   const outcomeEvidence = snapAfter.evidence.filter((e) => e.key === failure.outcomeKey);
   const latestEvidence = outcomeEvidence[outcomeEvidence.length - 1];
   const evidenceId = latestEvidence?.id ?? `ev-${safeTrace}`;
-  const suggestedGuardCommand = `python3 -c 'import json; json.load(open(${JSON.stringify(relFixture)}))' && python3 .hill-climb/engine/climb.py relock --why ${JSON.stringify(`lock production regression ${safeTrace} (${relFixture})`)}`;
+  const suggestedGuardCommand = `python3 -c 'import json; d = json.load(open(${JSON.stringify(relFixture)})); assert d.get("schema") == "hc-regression-fixture/1" and d.get("traceId") == ${JSON.stringify(safeTrace)}, "invalid regression fixture"'`;
 
   return {
     fixturePath,

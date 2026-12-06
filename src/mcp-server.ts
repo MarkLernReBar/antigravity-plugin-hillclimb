@@ -1935,6 +1935,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
         const pid = repo.resolveProjectId(input.projectId, input.directory);
         const res = ingestProductionFailure(repo, {
           project: pid,
+          directory: input.directory,
           outcomeKey: input.outcomeKey,
           traceId: input.traceId,
           title: input.title,
@@ -2065,8 +2066,14 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     async ({ projectId, directory, days, track, memoryQuery }) => {
       try {
         const pid = repo.resolveProjectId(projectId, directory);
-        const dir = repo.getProject(pid)?.directory ?? null;
-        const scanned = dir ? scanAndSync(pid, { force: true }) : null;
+        const projDir = repo.getProject(pid)?.directory ?? null;
+        let scanned = projDir ? scanAndSync(pid, { force: true }) : null;
+        if (!scanned && directory) {
+          const fallbackDir = resolve(directory);
+          const rawScanned = scanProjectClimbs(fallbackDir, { force: true, rowLimit: 120, includeNotes: false });
+          autoTracker.syncTelemetryAndMemory(pid, rawScanned.climbs);
+          scanned = { ...rawScanned, autoTrackClimbs: false, climbs: rawScanned.climbs.map((c) => ({ ...c, outcomeKey: null })) };
+        }
         const insights = computeInsights(repo, pid, {
           days,
           track: track ?? "main",

@@ -49372,7 +49372,8 @@ function safeSegment(raw, fallback) {
 }
 function ingestProductionFailure(repo, failure2) {
   const projectInfo = repo.getProject(failure2.project);
-  if (!projectInfo || !projectInfo.directory) {
+  const projectDir = projectInfo?.directory ?? failure2.directory ?? null;
+  if (!projectDir) {
     throw new Error(`Project ${failure2.project} has no registered repository directory`);
   }
   const track2 = failure2.track ?? "main";
@@ -49385,7 +49386,7 @@ function ingestProductionFailure(repo, failure2) {
   const criterionIds2 = failure2.criterionIds && failure2.criterionIds.length > 0 ? failure2.criterionIds : outcomeNode.criteria.slice(0, 1).map((c) => c.id);
   const safeOutcome = safeSegment(failure2.outcomeKey, "outcome");
   const safeTrace = safeSegment(failure2.traceId, "trace");
-  const regressionsDir = join9(projectInfo.directory, ".hill-climb", "regressions", safeOutcome);
+  const regressionsDir = join9(projectDir, ".hill-climb", "regressions", safeOutcome);
   mkdirSync4(regressionsDir, { recursive: true });
   const fixturePath = join9(regressionsDir, `${safeTrace}.json`);
   const fixturePayload = {
@@ -49438,7 +49439,7 @@ function ingestProductionFailure(repo, failure2) {
   const outcomeEvidence = snapAfter.evidence.filter((e) => e.key === failure2.outcomeKey);
   const latestEvidence = outcomeEvidence[outcomeEvidence.length - 1];
   const evidenceId = latestEvidence?.id ?? `ev-${safeTrace}`;
-  const suggestedGuardCommand = `python3 -c 'import json; json.load(open(${JSON.stringify(relFixture)}))' && python3 .hill-climb/engine/climb.py relock --why ${JSON.stringify(`lock production regression ${safeTrace} (${relFixture})`)}`;
+  const suggestedGuardCommand = `python3 -c 'import json; d = json.load(open(${JSON.stringify(relFixture)})); assert d.get("schema") == "hc-regression-fixture/1" and d.get("traceId") == ${JSON.stringify(safeTrace)}, "invalid regression fixture"'`;
   return {
     fixturePath,
     evidenceId,
@@ -54355,6 +54356,7 @@ ${drift.hint}` : "";
         const pid = repo.resolveProjectId(input2.projectId, input2.directory);
         const res = ingestProductionFailure(repo, {
           project: pid,
+          directory: input2.directory,
           outcomeKey: input2.outcomeKey,
           traceId: input2.traceId,
           title: input2.title,
@@ -54474,8 +54476,14 @@ ${drift.hint}` : "";
     async ({ projectId, directory, days, track: track2, memoryQuery }) => {
       try {
         const pid = repo.resolveProjectId(projectId, directory);
-        const dir = repo.getProject(pid)?.directory ?? null;
-        const scanned = dir ? scanAndSync(pid, { force: true }) : null;
+        const projDir = repo.getProject(pid)?.directory ?? null;
+        let scanned = projDir ? scanAndSync(pid, { force: true }) : null;
+        if (!scanned && directory) {
+          const fallbackDir = resolve8(directory);
+          const rawScanned = scanProjectClimbs(fallbackDir, { force: true, rowLimit: 120, includeNotes: false });
+          autoTracker.syncTelemetryAndMemory(pid, rawScanned.climbs);
+          scanned = { ...rawScanned, autoTrackClimbs: false, climbs: rawScanned.climbs.map((c) => ({ ...c, outcomeKey: null })) };
+        }
         const insights = computeInsights(repo, pid, {
           days,
           track: track2 ?? "main",

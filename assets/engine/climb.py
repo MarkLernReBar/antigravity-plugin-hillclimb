@@ -723,10 +723,22 @@ def holdout_reached(card, holdouts, log=None):
     return latest >= ht if card["direction"] == "max" else latest <= ht
 
 
+def _has_stale_post_relock_holdout(card, log):
+    """True when locked check was relocked after the latest blind holdout reading."""
+    if not log or not card.get("holdout") or card.get("holdout_once"):
+        return False
+    last_h_idx = max((i for i, r in enumerate(log) if r.get("kind") == "holdout"), default=-1)
+    if last_h_idx < 0:
+        return False
+    return any(r.get("kind") == "relock" for r in log[last_h_idx + 1:])
+
+
 def bar_fully_reached(card, score, holdouts, log=None):
     has_sel = card.get("target") is not None
     has_ht = card.get("holdout_target") is not None
     if not has_sel and not has_ht:
+        return False
+    if _has_stale_post_relock_holdout(card, log):
         return False
     if has_sel and not reached(card, score):
         return False
@@ -3259,11 +3271,20 @@ def cmd_audit(args):
         if not ok_rec:
             receipt_warn = f"HOLDOUT RECEIPT SIGNATURE INVALID: {rec_reason}."
 
+    stale_relock_warn = (
+        f"STALE POST-RELOCK HOLDOUT WARNING: locked check was relocked after the last blind holdout — "
+        f"run: climb.py holdout {card['name']} --why post-relock before claiming victory."
+        if _has_stale_post_relock_holdout(card, log)
+        else None
+    )
+
     findings = []
     if head_mismatch_warn:
         findings.append(head_mismatch_warn)
     if receipt_warn:
         findings.append(receipt_warn)
+    if stale_relock_warn:
+        findings.append(stale_relock_warn)
     if leaks:
         findings.append(f"CASE-ID LEAK WARNING: {len(leaks)} benchmark identifier(s) found in added production string literals.")
     if ht_unmet_warn:
@@ -3414,7 +3435,7 @@ def cmd_audit(args):
                 print(f"  {idx}. {act}")
         print("Next: run a fresh-context Adversarial Win Audit (read-only research subagent) verifying cross-category generalization against every outcome criterion before confirming or merging.")
     allow_low = getattr(args, "allow_low_transfer", False)
-    if args.strict and (head_mismatch_warn or receipt_warn or leaks or ht_unmet_warn or overfit_warn or (not allow_low and (low_tr_warn or bloat_warn or plateau_warn))):
+    if args.strict and (head_mismatch_warn or receipt_warn or stale_relock_warn or leaks or ht_unmet_warn or overfit_warn or (not allow_low and (low_tr_warn or bloat_warn or plateau_warn))):
         raise Fail(
             "Strict audit failed: resolve case-ID leaks, unmet holdout target, overfit, low-transfer, holdout-plateau, or narrow-heuristic bloat warnings before shipping "
             "(or pass --allow-low-transfer only after explicit human sign-off)."
@@ -4289,6 +4310,18 @@ def cmd_race_check(args):
             is_winner = better(card, score, best)
             held = score >= best if card["direction"] == "max" else score <= best
             why_no_win = None if is_winner else ("held best" if held else "no gain")
+            if is_winner and card.get("stat_test") and select_mode(card) == "dev" and (folder / "best.txt").is_file() and last_out.is_file():
+                st_res = hc_stats.run_stat_test(
+                    card["stat_test"],
+                    (folder / "best.txt").read_text(encoding="utf-8", errors="replace"),
+                    last_out.read_text(encoding="utf-8", errors="replace"),
+                    card["direction"],
+                    alpha=float(card.get("alpha", 0.05) or 0.05),
+                )
+                meta["stat_test"] = st_res
+                if st_res.get("sufficient") and not st_res.get("significant"):
+                    is_winner = False
+                    why_no_win = f"stat test ({st_res['method']}) not significant (p={st_res['p_value']:.4f}, n={st_res['n']})"
         meta.update({
             "status": "winner" if is_winner else "checked",
             "phase": "done",
@@ -4661,6 +4694,17 @@ def cmd_race_graft(args):
             is_winner = better(card, score, best)
             held = score >= best if card["direction"] == "max" else score <= best
             why_no_win = None if is_winner else ("held best" if held else "no gain")
+            if is_winner and card.get("stat_test") and select_mode(card) == "dev" and (folder / "best.txt").is_file() and graft_out.is_file():
+                st_res = hc_stats.run_stat_test(
+                    card["stat_test"],
+                    (folder / "best.txt").read_text(encoding="utf-8", errors="replace"),
+                    graft_out.read_text(encoding="utf-8", errors="replace"),
+                    card["direction"],
+                    alpha=float(card.get("alpha", 0.05) or 0.05),
+                )
+                if st_res.get("sufficient") and not st_res.get("significant"):
+                    is_winner = False
+                    why_no_win = f"stat test ({st_res['method']}) not significant (p={st_res['p_value']:.4f}, n={st_res['n']})"
         _, delta_summary = diff_check_outputs(folder / "best.txt", graft_out, card["direction"])
         graft_meta = {
             "lane": graft_lane,
@@ -4835,6 +4879,8 @@ def cmd_attest(args):
         strict_findings.append("locked files modified")
     if receipt_warn:
         strict_findings.append(f"holdout receipt invalid: {receipt_warn}")
+    if _has_stale_post_relock_holdout(card, log):
+        strict_findings.append("stale post-relock holdout")
     if leaks:
         strict_findings.append(f"{len(leaks)} case-ID leak(s)")
     if ht_unmet_warn:
@@ -4863,7 +4909,7 @@ def cmd_attest(args):
     rel_out = None
     try:
         cand_rel = out_path.relative_to(repo_res).as_posix()
-        if cand_rel and not cand_rel.startswith(".git/"):
+        if cand_rel and not cand_rel.startswith(".hill-climb/") and not cand_rel.startswith(".git/"):
             rel_out = cand_rel
     except ValueError:
         rel_out = None

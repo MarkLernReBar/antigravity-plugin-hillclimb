@@ -33,6 +33,16 @@ def _extract_last_number(text: str) -> tuple[float | None, bool]:
     last = lines[-1]
     if _NONFINITE_RE.search(last):
         return None, True
+    if last.startswith("{") and last.endswith("}"):
+        try:
+            obj = json.loads(last)
+            if isinstance(obj, dict):
+                vals = [float(v) for v in obj.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+                if any(not math.isfinite(v) for v in vals):
+                    return None, True
+                return (vals[0] if len(vals) == 1 else None), False
+        except Exception:
+            pass
     matches = _NUMBER_RE.findall(last)
     if not matches:
         return None, False
@@ -96,6 +106,14 @@ def _inject_probe_into_cmd(check_cmd: str, probe_file: Path) -> tuple[str, str]:
         patched, ok = _replace_flag_arg(check_cmd, "--candidate", cat_cmd)
         if ok:
             return patched, "candidate-flag"
+    cand_m = re.search(rf"(?<!\S)--candidate(?:=|\s+)({_SHELL_ARG_RE})", check_cmd)
+    if cand_m:
+        raw_arg = cand_m.group(1).strip("'\"")
+        looks_like_cmd = (" " in raw_arg) or raw_arg.startswith(("python", "node", "sh ", "bash ", "./"))
+        repl = shlex.quote(f"cat {quoted}") if looks_like_cmd else quoted
+        patched, ok = _replace_flag_arg(check_cmd, "--candidate", repl)
+        if ok:
+            return patched, "candidate-flag" if looks_like_cmd else "file-flag"
     return check_cmd, "stdin"
 
 
@@ -182,6 +200,21 @@ def run_adversarial_preflight(
 
 
 _INPUT_FIELDS = ("text", "input", "prompt", "query", "content", "goal", "story")
+_NON_INPUT_META_KEYS = frozenset({
+    "id", "case", "case_id", "expected", "expected_error", "relevant", "expect",
+    "expected_outcome", "tolerance", "options", "type", "kind", "category",
+    "tags", "metadata", "weight", "label",
+})
+
+
+def _has_string_leaf(val: Any) -> bool:
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, dict):
+        return any(_has_string_leaf(v) for v in val.values())
+    if isinstance(val, list):
+        return any(_has_string_leaf(item) for item in val)
+    return False
 
 
 def _mutate_string_value(val: Any, fn) -> Any:
@@ -222,8 +255,10 @@ def _entity_fn(text: str) -> str:
 
 
 def _perturb_case(case: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """Generate semantic-preserving metamorphic variants across text/input/prompt/query/content fields."""
+    """Generate semantic-preserving metamorphic variants across input fields (falling back to any non-meta string field)."""
     target_keys = [k for k in _INPUT_FIELDS if k in case]
+    if not target_keys:
+        target_keys = [k for k, v in case.items() if k not in _NON_INPUT_META_KEYS and _has_string_leaf(v)]
     if not target_keys:
         target_keys = ["text"]
 
