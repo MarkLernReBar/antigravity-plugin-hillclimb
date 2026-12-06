@@ -238,6 +238,8 @@ def run_sandboxed_holdout(
         }
         scrubbed_env["PYTHONDONTWRITEBYTECODE"] = "1"
         scrubbed_env["HILLCLIMB_SANDBOX"] = "1"
+        existing_py = scrubbed_env.get("PYTHONPATH", "")
+        scrubbed_env["PYTHONPATH"] = f"{snap_dir}{os.pathsep}{existing_py}" if existing_py else str(snap_dir)
         try:
             try:
                 proc = subprocess.run(

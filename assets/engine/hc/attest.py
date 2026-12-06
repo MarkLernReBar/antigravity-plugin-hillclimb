@@ -40,7 +40,7 @@ def compute_content_tree_sha(
             while rel.startswith("./"):
                 rel = rel[2:]
             rel = rel.lstrip("/")
-            if not rel or rel.startswith("..") or rel.startswith(".git/") or rel.startswith(".hill-climb/"):
+            if not rel or rel.startswith("..") or rel.startswith(".git/"):
                 continue
             subprocess.run(
                 ["git", "update-index", "--force-remove", "--", rel],

@@ -444,7 +444,9 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
     if len(margins) >= 2:
         spread_candidates.append(max(margins) - min(margins))
     spread = round(max(spread_candidates), 4) if spread_candidates else 0.0
-    vote_conflict = (not margins) and (votes["A"] > 0.0 and votes["B"] > 0.0)
+    vote_conflict = (votes["A"] > 0.0 and votes["B"] > 0.0) and (
+        (not margins) or abs(votes["A"] - votes["B"]) <= 1e-9
+    )
     threshold = float(args.disagreement_threshold)
     escalate = (len(unbiased) == 0) or vote_conflict or (spread > threshold + 1e-12)
 

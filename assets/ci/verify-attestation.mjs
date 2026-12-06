@@ -36,16 +36,26 @@ function parseArgs(argv) {
   return out;
 }
 
-function computeContentTreeSha(repoDir, attestationPath, ref = "HEAD") {
+function computeContentTreeSha(repoDir, attestationPath, ref = "HEAD", signedAttestationPath = null) {
   const realRepo = realpathSync(resolve(repoDir));
   const realAtt = realpathSync(resolve(attestationPath));
   const rel = relative(realRepo, realAtt).split(sep).join("/");
+  const excludes = new Set();
+  if (rel && !rel.startsWith("..") && !rel.startsWith(".git/")) {
+    excludes.add(rel);
+  }
+  if (typeof signedAttestationPath === "string" && signedAttestationPath.trim()) {
+    const cleanSigned = signedAttestationPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+    if (cleanSigned && !cleanSigned.startsWith("..") && !cleanSigned.startsWith(".git/")) {
+      excludes.add(cleanSigned);
+    }
+  }
   const tmp = mkdtempSync(join(tmpdir(), "hc-verify-tree-"));
   try {
     const env = { ...process.env, GIT_INDEX_FILE: join(tmp, "index") };
     execFileSync("git", ["read-tree", ref], { cwd: realRepo, env, stdio: ["ignore", "pipe", "pipe"] });
-    if (rel && !rel.startsWith("..") && !rel.startsWith(".git/") && !rel.startsWith(".hill-climb/")) {
-      execFileSync("git", ["update-index", "--force-remove", "--", rel], {
+    for (const ex of excludes) {
+      execFileSync("git", ["update-index", "--force-remove", "--", ex], {
         cwd: realRepo,
         env,
         stdio: ["ignore", "pipe", "pipe"],
@@ -96,7 +106,8 @@ if (!key || !key.trim()) {
   fail([`Signing key environment variable ${args.keyEnv} is not set`], args.json);
 }
 
-const attPath = existsSync(args.attestation) ? resolve(args.attestation) : resolve(args.repo, args.attestation);
+const repoCandidate = resolve(args.repo, args.attestation);
+const attPath = existsSync(repoCandidate) ? repoCandidate : resolve(args.attestation);
 
 let doc;
 try {
@@ -130,7 +141,7 @@ if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
     } else {
       try {
         const ref = args.commit || "HEAD";
-        const actualTree = computeContentTreeSha(args.repo, attPath, ref);
+        const actualTree = computeContentTreeSha(args.repo, attPath, ref, doc.attestation_path ?? null);
         if (typeof doc.attestation_path === "string" && doc.attestation_path.trim()) {
           const absRepo = realpathSync(resolve(args.repo));
           const absAtt = realpathSync(attPath);

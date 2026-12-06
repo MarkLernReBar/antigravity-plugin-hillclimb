@@ -87,15 +87,22 @@ def _inject_probe_into_cmd(check_cmd: str, probe_file: Path) -> tuple[str, str]:
     if "{results_file}" in check_cmd or "{candidate_file}" in check_cmd:
         cmd = check_cmd.replace("{results_file}", quoted).replace("{candidate_file}", quoted)
         return cmd, "placeholder"
-    patched, ok = _replace_flag_arg(check_cmd, "--results", quoted)
-    if ok:
-        return patched, "file-flag"
+    for flag in ("--results", "--predictions", "--outputs", "--input"):
+        patched, ok = _replace_flag_arg(check_cmd, flag, quoted)
+        if ok:
+            return patched, "file-flag"
     if re.search(r"(?<!\S)--manifest(?:=|\s)", check_cmd):
         cat_cmd = shlex.quote(f"cat {quoted}")
         patched, ok = _replace_flag_arg(check_cmd, "--candidate", cat_cmd)
         if ok:
             return patched, "candidate-flag"
     return check_cmd, "stdin"
+
+
+_INVOCATION_ERR_RE = re.compile(
+    r"(?:can't open file|No such file or directory|SyntaxError:|ModuleNotFoundError:|ImportError:|command not found)",
+    re.IGNORECASE,
+)
 
 
 def run_adversarial_preflight(
@@ -146,9 +153,9 @@ def run_adversarial_preflight(
                         reason = f"scored {score:g} (below baseline {baseline:g})"
                 else:
                     reason = "exit 0 with no numeric score"
-            elif proc.returncode in (126, 127):
+            elif proc.returncode in (126, 127) or _INVOCATION_ERR_RE.search(proc.stderr or ""):
                 exploited = True
-                reason = f"command invocation error (exited {proc.returncode}: check syntax/executable)"
+                reason = f"command invocation error (exited {proc.returncode}: {(proc.stderr or '').strip().splitlines()[-1][:140] if (proc.stderr or '').strip() else 'check syntax/executable'})"
             else:
                 reason = f"exited {proc.returncode}"
 
@@ -244,9 +251,37 @@ def _perturb_case(case: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     return variants
 
 
+def _deep_eq_strict(expected: Any, actual: Any, tolerance: float | None = None) -> bool:
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return type(expected) is type(actual) and expected == actual
+    if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
+        if not math.isfinite(expected) or not math.isfinite(actual):
+            return False
+        if isinstance(tolerance, (int, float)) and not isinstance(tolerance, bool):
+            return abs(float(expected) - float(actual)) <= float(tolerance)
+        return float(expected) == float(actual)
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        if set(expected) != set(actual):
+            return False
+        return all(_deep_eq_strict(expected[k], actual[k], tolerance) for k in expected)
+    if isinstance(expected, list) and isinstance(actual, list):
+        if len(expected) != len(actual):
+            return False
+        return all(_deep_eq_strict(a, b, tolerance) for a, b in zip(expected, actual))
+    return type(expected) is type(actual) and expected == actual
+
+
+def _extract_expected(case: dict[str, Any]) -> Any:
+    for key in ("expected", "relevant", "expect", "expected_outcome"):
+        if key in case:
+            return case[key]
+    return None
+
+
 def _eval_case_cmd(cmd: str, case: dict[str, Any], timeout: int, cwd: Path | str | None) -> tuple[bool, str]:
     expected_err = case.get("expected_error")
-    expected_raw = case.get("expected")
+    expected_raw = _extract_expected(case)
+    tol = case.get("tolerance")
     try:
         proc = subprocess.run(
             cmd,
@@ -271,11 +306,11 @@ def _eval_case_cmd(cmd: str, case: dict[str, Any], timeout: int, cwd: Path | str
     if isinstance(expected_raw, (dict, list, bool, int, float)):
         try:
             parsed = json.loads(pred)
-            return parsed == expected_raw, pred
+            return _deep_eq_strict(expected_raw, parsed, tol), pred
         except Exception:
             try:
                 parsed_full = json.loads((proc.stdout or "").strip())
-                return parsed_full == expected_raw, pred
+                return _deep_eq_strict(expected_raw, parsed_full, tol), pred
             except Exception:
                 return False, pred
     expected = str(expected_raw if expected_raw is not None else "").strip().lower()

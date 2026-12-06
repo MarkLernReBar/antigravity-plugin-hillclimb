@@ -558,7 +558,7 @@ def paired(folder, card, cache_env=None, roots=None, last_out=None, log_path=Non
     no_cache_env = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
     base, new, seconds, cand_outputs, cand_obj_samples = [], [], [], [], []
     objectives = card.get("objectives")
-    pstate = hc_pareto.load_pareto(folder) if objectives else None
+    pstate = hc_pareto.load_pareto(climbs_dir() / card["name"]) if objectives else None
     try:
         for turn in range(card["runs"] + card["runs"] % 2):
             order = [(trees, new), (dict.fromkeys(trees, "HEAD"), base)]
@@ -883,7 +883,7 @@ def save_kit(folder, card):
         "card.json", "log.jsonl", "last.txt", "best.txt", "pending-tree",
         "running.json", "running.log", "attestation.json", "archive.json",
         "pareto.json", "cases.jsonl", "candidate-cache.json",
-        "noise-last.txt", "last-base.txt", ".val-scores.txt",
+        "noise-last.txt", "last-base.txt", ".val-scores.txt", "thresholdout-state.json",
     }
     _runtime_dirs = {"data", "lanes", "frontier_outputs", "__pycache__"}
     names += [str(path.relative_to(root)) for path in sorted(folder.rglob("*"))
@@ -1143,6 +1143,12 @@ def run_holdout(folder, card, reason, charge_budget=True):
                 if use_thresholdout
                 else None
             )
+            extra_locked = list(card.get("lock") or [])
+            holdout_subdir = folder / "holdout"
+            if holdout_subdir.exists():
+                rel_ho = os.path.relpath(holdout_subdir, repo())
+                if rel_ho not in extra_locked:
+                    extra_locked.append(rel_ho)
             score, receipt, thresholdout_triggered = hc_sandbox.run_sandboxed_holdout(
                 repo_root=repo(),
                 holdout_cmd=card["holdout"],
@@ -1154,7 +1160,7 @@ def run_holdout(folder, card, reason, charge_budget=True):
                 parse_score=_parse_out,
                 charge_budget=charge_budget,
                 thresholdout_fn=th_fn,
-                extra_locked_paths=card.get("lock") or [],
+                extra_locked_paths=extra_locked,
             )
         except hc_sandbox.SandboxError as err:
             raise Fail(str(err)) from None
@@ -1172,7 +1178,25 @@ def run_holdout(folder, card, reason, charge_budget=True):
         if use_thresholdout:
             tol = float(card.get("thresholdout_tol") if card.get("thresholdout_tol") is not None else 0.02)
             sigma = float(card.get("thresholdout_noise") if card.get("thresholdout_noise") is not None else 0.01)
-            score, thresholdout_triggered = hc_stats.thresholdout_release(card["best"]["score"], raw_score, tol=tol, sigma=sigma)
+            th_path = folder / "thresholdout-state.json"
+            prev_hat = None
+            th_state = {}
+            if th_path.is_file():
+                try:
+                    th_state = json.loads(th_path.read_text(encoding="utf-8"))
+                    if isinstance(th_state.get("noisy_threshold"), (int, float)):
+                        prev_hat = float(th_state["noisy_threshold"])
+                except Exception:
+                    th_state = {}
+            score, thresholdout_triggered, next_hat = hc_stats.thresholdout_release_stateful(
+                card["best"]["score"], raw_score, tol=tol, sigma=sigma, noisy_threshold=prev_hat
+            )
+            try:
+                th_state["noisy_threshold"] = next_hat
+                th_state["above_count"] = int(th_state.get("above_count", 0)) + (1 if thresholdout_triggered else 0)
+                th_path.write_text(json.dumps(th_state, indent=2) + "\n", encoding="utf-8")
+            except OSError:
+                pass
         else:
             score = raw_score
     entry = {"kind": "holdout", "score": score, "visible": card["best"]["score"], "why": reason}
@@ -1685,6 +1709,17 @@ def cmd_try(args):
                 stat_res = hc_stats.run_stat_test(
                     card["stat_test"], prev_val_txt, cand_val_txt, card["direction"], alpha=float(card.get("alpha", 0.05) or 0.05),
                 )
+                if sel_m == "min" and not stat_res.get("sufficient") and (folder / "best.txt").is_file() and (folder / "last.txt").is_file():
+                    prev_dev = card["best"].get("dev_score", best)
+                    dev_improved = (dev_score > prev_dev) if card["direction"] == "max" else (dev_score < prev_dev)
+                    if dev_improved:
+                        stat_res = hc_stats.run_stat_test(
+                            card["stat_test"],
+                            (folder / "best.txt").read_text(encoding="utf-8", errors="replace"),
+                            (folder / "last.txt").read_text(encoding="utf-8", errors="replace"),
+                            card["direction"],
+                            alpha=float(card.get("alpha", 0.05) or 0.05),
+                        )
             elif (folder / "best.txt").is_file() and (folder / "last.txt").is_file():
                 stat_res = hc_stats.run_stat_test(
                     card["stat_test"],
@@ -1833,6 +1868,8 @@ def cmd_try(args):
     if val_score is not None:
         best_obj["dev_score"] = dev_score
         best_obj["val_score"] = val_score
+    if objectives and row.get("values") is not None:
+        best_obj["values"] = row.get("values")
     if objectives and pareto_eval is not None and (pareto_eval["accepted"] or (args.fix and accept_drop)):
         head_tree = git("rev-parse", "HEAD^{tree}")
         if pareto_eval["accepted"]:
@@ -2976,12 +3013,17 @@ def cmd_relock(args):
             relock_values = relock_meta.get("objective_values") or {}
             preview_p = hc_pareto.init_pareto_state(objectives, relock_values, commit="", tree="", idea=f"relock: {args.why[:80]}")
             dev_score = float(preview_p["hypervolume"])
+        relock_val_raw = {}
         if card.get("val"):
             _set_running(folder, "relock", phase="val", idea=args.why)
-            val_score, _ = measure_val(card)
+            val_score, _ = measure_val(card, pstate=preview_p if objectives else None, raw_out=relock_val_raw)
         score = select_score(card, dev_score, val_score)
         if (folder / "last.txt").exists():
             shutil.copyfile(folder / "last.txt", folder / "best.txt")
+        if relock_val_raw.get("text"):
+            hashed_val = _hashed_val_case_lines(relock_val_raw["text"])
+            if hashed_val:
+                (folder / ".val-scores.txt").write_text(hashed_val, encoding="utf-8")
         commit(roots, f"climb({card['name']}): fix the check\n\n{args.why}")
     finally:
         cache_path.unlink(missing_ok=True)
@@ -4159,6 +4201,7 @@ def cmd_race_check(args):
                 meta["early_stopped"] = True
                 meta["runs_saved"] = lane_measure_meta.get("runs_saved", 0)
             try:
+                (lane_dir / "cases.jsonl").unlink(missing_ok=True)
                 hc_telemetry.record_run_outputs(
                     lane_dir, lane_measure_meta.get("run_outputs") or [],
                     step=0, commit=meta.get("base_commit"), lane=lane,
@@ -4233,8 +4276,8 @@ def cmd_race_check(args):
 
         _export_worktree_patch(worktree, lane_dir / "patch.diff")
         delta_block, delta_summary = diff_check_outputs(folder / "best.txt", last_out, card["direction"])
-        is_winner = bool(pareto_eval and pareto_eval["accepted"]) if objectives else better(card, score, best)
-        if objectives:
+        if objectives and select_mode(card) == "dev":
+            is_winner = bool(pareto_eval and pareto_eval["accepted"])
             held = bool(
                 meta.get("values")
                 and card["best"].get("values")
@@ -4242,6 +4285,7 @@ def cmd_race_check(args):
             )
             why_no_win = None if is_winner else (pareto_eval.get("reason") if pareto_eval else "dominated")
         else:
+            is_winner = better(card, score, best)
             held = score >= best if card["direction"] == "max" else score <= best
             why_no_win = None if is_winner else ("held best" if held else "no gain")
         meta.update({
@@ -4295,7 +4339,7 @@ def cmd_race_status(args):
             elapsed = round(max(0.0, time.time() - meta["started_at"]), 1)
         score = meta.get("score")
         delta = (score - best) if isinstance(score, (int, float)) else None
-        if objectives and pstate_now is not None and isinstance(meta.get("values"), dict) and meta.get("guards_ok") is not False:
+        if objectives and select_mode(card) == "dev" and pstate_now is not None and isinstance(meta.get("values"), dict) and meta.get("guards_ok") is not False:
             beats = bool(hc_pareto.evaluate_candidate(pstate_now, meta["values"], 0, "")["accepted"])
         else:
             beats = better(card, score, best) if isinstance(score, (int, float)) and meta.get("guards_ok") is not False else False
@@ -4604,8 +4648,8 @@ def cmd_race_graft(args):
             _remove_lane_worktree(main_root, graft_wt)
 
         delta = score - best
-        is_winner = bool(pareto_eval and pareto_eval["accepted"]) if objectives else better(card, score, best)
-        if objectives:
+        if objectives and select_mode(card) == "dev":
+            is_winner = bool(pareto_eval and pareto_eval["accepted"])
             held = bool(
                 graft_meta_out.get("objective_values")
                 and card["best"].get("values")
@@ -4613,6 +4657,7 @@ def cmd_race_graft(args):
             )
             why_no_win = None if is_winner else (pareto_eval.get("reason") if pareto_eval else "dominated")
         else:
+            is_winner = better(card, score, best)
             held = score >= best if card["direction"] == "max" else score <= best
             why_no_win = None if is_winner else ("held best" if held else "no gain")
         _, delta_summary = diff_check_outputs(folder / "best.txt", graft_out, card["direction"])
@@ -4808,12 +4853,16 @@ def cmd_attest(args):
     except (ValueError, FileNotFoundError) as exc:
         raise Fail(str(exc))
 
-    out_path = Path(args.out).expanduser().resolve() if args.out else (folder / "attestation.json")
+    if args.out:
+        raw_out_p = Path(args.out).expanduser()
+        out_path = raw_out_p.resolve() if raw_out_p.is_absolute() else (_ORIG_CWD / raw_out_p).resolve()
+    else:
+        out_path = folder / "attestation.json"
     repo_res = repo().resolve()
     rel_out = None
     try:
         cand_rel = out_path.relative_to(repo_res).as_posix()
-        if cand_rel and not cand_rel.startswith(".hill-climb/") and not cand_rel.startswith(".git/"):
+        if cand_rel and not cand_rel.startswith(".git/"):
             rel_out = cand_rel
     except ValueError:
         rel_out = None
@@ -4882,7 +4931,10 @@ def cmd_preflight_adversarial(args):
     check_cmd = args.check
     baseline = args.baseline
     direction = args.direction
+    run_cwd = Path.cwd()
     if getattr(args, "name", None) and (not check_cmd or baseline is None):
+        repo_dir = repo()
+        run_cwd = repo_dir
         folder = resolve(args.name)
         card = load(folder)
         if not check_cmd:
@@ -4900,7 +4952,7 @@ def cmd_preflight_adversarial(args):
         baseline=float(baseline),
         direction=direction,
         timeout=int(args.timeout),
-        cwd=Path.cwd(),
+        cwd=run_cwd,
     )
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2))
@@ -4966,9 +5018,14 @@ def cmd_pareto(args):
         target_sel = str(args.point).strip()
         match = None
         for pt in frontier:
-            if str(pt.get("step")) == target_sel or (pt.get("commit") and pt["commit"].startswith(target_sel)):
+            if str(pt.get("step")) == target_sel:
                 match = pt
                 break
+        if match is None and len(target_sel) >= 4:
+            for pt in frontier:
+                if pt.get("commit") and pt["commit"].startswith(target_sel):
+                    match = pt
+                    break
         if match is None:
             avail = ", ".join(str(pt.get("step")) for pt in frontier)
             raise Fail(f"Frontier point {target_sel!r} not found. Available steps: {avail}")
@@ -5003,6 +5060,8 @@ def cmd_pareto(args):
         if did_commit:
             log_now = rows(folder)
             next_step = sum(1 for r in log_now if r.get("kind") == "step") + 1
+            card["best"]["step"] = next_step
+            save(folder, card)
             append(folder, {
                 "kind": "step",
                 "step": next_step,
@@ -5271,7 +5330,12 @@ def _on_signal(signum, _frame):
     raise Interrupted(signum)
 
 
+_ORIG_CWD = Path.cwd()
+
+
 def main(argv=None):
+    global _ORIG_CWD
+    _ORIG_CWD = Path.cwd()
     args = parse(argv)
     held = None
     prev_handlers = {}
