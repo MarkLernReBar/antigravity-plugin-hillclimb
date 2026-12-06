@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared scoring core for the five Hill Climb starter kits.
+"""Shared scoring core for the six Hill Climb starter kits.
 
 Standard library only. No model, network, or third-party dependency.
 
@@ -926,6 +926,10 @@ def _tuning_score(manifest: dict, rows: list[dict], holdout: dict | None = None)
         "allowance": manifest["allowance"],
         "selected_validation": float(match["validation"]),
         "selected_is_best": match is best,
+        "trials": [
+            {"id": str(t["trial"]), "validation": float(t["validation"]), "selected": t is match}
+            for t in trials
+        ],
         "unit": manifest.get("unit", "objective"),
         "warnings": sample_warnings(manifest),
     }
@@ -974,6 +978,10 @@ def _tuning_final(manifest: dict, rows: list[dict], holdout: dict) -> dict:
         "allowance": manifest["allowance"],
         "selected_validation": float(match["validation"]),
         "selected_is_best": match is best,
+        "trials": [
+            {"id": str(t["trial"]), "validation": float(t["validation"]), "selected": t is match}
+            for t in trials
+        ],
         "unit": manifest.get("unit", "objective"),
         "holdout": {identifier: float(value) for identifier, value in results.items()},
         "warnings": sample_warnings(manifest),
@@ -1402,6 +1410,13 @@ def _case_telemetry_rows(kit: str, result: dict) -> list[dict]:
             elif int(info.get("errors", 0)) > 0:
                 row["error_class"] = "runtime_error"
             out.append(row)
+    elif kit == "tuning" and isinstance(result.get("trials"), list):
+        for item in result["trials"]:
+            out.append({
+                "case_id": str(item.get("id", "")),
+                "passed": bool(item.get("selected")),
+                "score": float(item.get("validation", 0.0)),
+            })
     return out
 
 

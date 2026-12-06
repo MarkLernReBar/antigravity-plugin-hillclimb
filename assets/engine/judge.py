@@ -14,6 +14,8 @@ import shutil
 import statistics
 import subprocess
 import sys
+
+sys.dont_write_bytecode = True
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -642,16 +644,6 @@ def main(argv=None):
         median_score = statistics.median(scores)
     spread = round(max(scores) - min(scores), 4) if len(scores) >= 2 else 0.0
     escalate = spread > float(args.disagreement_threshold) + 1e-12
-    if args.notes:
-        note_lines = [
-            "# Pairwise judge notes",
-            "",
-            f"- Winner: {winner} (metric={args.score_metric}, score={out_score:g}, spread={spread:g}, escalate={escalate})",
-        ]
-        for jname, jinfo in per_judge.items():
-            note_lines.append(f"- {jname}: status={jinfo.get('status')} winner={jinfo.get('winner', '-')} A={jinfo.get('score_a')} B={jinfo.get('score_b')}")
-        Path(args.notes).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.notes).write_text("\n".join(note_lines) + "\n", encoding="utf-8")
     if args.out_json:
         out_payload = {
             "mode": args.mode,

@@ -556,7 +556,9 @@ def paired(folder, card, cache_env=None, roots=None, last_out=None, log_path=Non
     run_cwd = target_roots[0] if roots is not None and len(target_roots) == 1 else None
     lock_root = target_roots[0] if roots is not None and len(target_roots) == 1 else None
     no_cache_env = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
-    base, new, seconds, cand_outputs = [], [], [], []
+    base, new, seconds, cand_outputs, cand_obj_samples = [], [], [], [], []
+    objectives = card.get("objectives")
+    pstate = hc_pareto.load_pareto(folder) if objectives else None
     try:
         for turn in range(card["runs"] + card["runs"] % 2):
             order = [(trees, new), (dict.fromkeys(trees, "HEAD"), base)]
@@ -568,7 +570,7 @@ def paired(folder, card, cache_env=None, roots=None, last_out=None, log_path=Non
                 try:
                     score, _, took = measure(
                         card["check"], 1, card["timeout"], log_target, card["score"], score_mode(card),
-                        env=step_env, cwd=run_cwd, log_path=log_path, meta_out=turn_meta,
+                        env=step_env, cwd=run_cwd, log_path=log_path, meta_out=turn_meta, objectives=objectives,
                     )
                 except Fail:
                     if side is not trees and base_log.exists():
@@ -576,6 +578,13 @@ def paired(folder, card, cache_env=None, roots=None, last_out=None, log_path=Non
                     raise
                 if card["lock"] and fingerprint(card["lock"], root=lock_root) != card["fingerprint"]:
                     raise Fail("the check changed a locked file")
+                if objectives:
+                    vec = turn_meta.get("objective_values") or {}
+                    if pstate is None:
+                        raise Fail("pareto.json is missing for a multi-objective climb.")
+                    score = float(hc_pareto.compute_hypervolume([vec], pstate["reference"], pstate.get("scales") or {}, objectives))
+                    if side is trees and vec:
+                        cand_obj_samples.append(vec)
                 scores.append(score)
                 seconds.append(took)
                 if side is trees and turn_meta.get("run_outputs"):
@@ -600,6 +609,11 @@ def paired(folder, card, cache_env=None, roots=None, last_out=None, log_path=Non
         base_log.unlink(missing_ok=True)
     if isinstance(meta_out, dict):
         meta_out["run_outputs"] = cand_outputs
+        if objectives and cand_obj_samples:
+            meta_out["objective_values"] = {
+                o["name"]: statistics.median([s[o["name"]] for s in cand_obj_samples])
+                for o in objectives
+            }
     new, base = statistics.median(new), statistics.median(base)
     if base == 0 or card["best"]["score"] == 0:
         raise Fail("--paired needs a score that is never 0")
@@ -869,7 +883,7 @@ def save_kit(folder, card):
         "card.json", "log.jsonl", "last.txt", "best.txt", "pending-tree",
         "running.json", "running.log", "attestation.json", "archive.json",
         "pareto.json", "cases.jsonl", "candidate-cache.json",
-        "noise-last.txt", "last-base.txt",
+        "noise-last.txt", "last-base.txt", ".val-scores.txt",
     }
     _runtime_dirs = {"data", "lanes", "frontier_outputs", "__pycache__"}
     names += [str(path.relative_to(root)) for path in sorted(folder.rglob("*"))
@@ -964,6 +978,8 @@ def init_command(meta):
     ):
         if meta.get(key) is not None:
             words += [flag, str(meta[key])]
+    if meta.get("holdout_vault"):
+        words += ["--holdout-vault", str(hc_sandbox.default_vault_dir(repo(), meta["name"]))]
     if meta.get("stat_test") and meta.get("alpha") is not None:
         words += ["--alpha", str(meta["alpha"])]
     if meta.get("thresholdout"):
@@ -1014,12 +1030,53 @@ def _clear_running(folder):
         pass
 
 
-def measure_val(card, cwd=None):
+def _hashed_val_case_lines(raw_text):
+    """Extract per-case scores from blind val output with one-way hashed IDs so no val case names hit disk."""
+    parsed = hc_stats.parse_case_scores(raw_text or "")
+    if not parsed:
+        return ""
+    lines = []
+    for key in sorted(parsed.keys()):
+        digest = hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:16]
+        lines.append(f"h_{digest}={parsed[key]!r}")
+    return "\n".join(lines) + "\n"
+
+
+def measure_val(card, cwd=None, pstate=None, raw_out=None):
     """Run the blind aggregate-only steering validation command (never written to last.txt)."""
     if not card.get("val"):
         return None, 0.0
     no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
-    val_score, _, seconds = measure([card["val"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache, cwd=cwd)
+    objectives = card.get("objectives")
+    val_meta = {}
+    if objectives:
+        start = time.monotonic()
+        outcomes = _together([card["val"]], card["timeout"], env=no_cache, cwd=cwd)
+        took = time.monotonic() - start
+        result, out, err = outcomes[0]
+        if result is None:
+            raise Fail(f"val check timed out after {card['timeout']}s: {card['val']}")
+        if result.returncode:
+            raise Fail(f"val check failed (exit {result.returncode}): {tail((result.stdout or '') + (result.stderr or ''))}")
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        if isinstance(raw_out, dict):
+            raw_out["text"] = combined
+        ps = pstate if pstate is not None else hc_pareto.load_pareto(climbs_dir() / card["name"])
+        if ps is not None:
+            try:
+                vec = hc_pareto.parse_objective_values(combined, objectives)
+                return float(hc_pareto.compute_hypervolume([vec], ps["reference"], ps.get("scales") or {}, objectives)), took
+            except ValueError:
+                pass
+        val_score = read_score(result, None, score_mode(card))
+        if val_score is None or not math.isfinite(val_score):
+            raise Fail("the val check score is not a finite number")
+        return val_score, took
+    val_score, _, seconds = measure(
+        [card["val"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache, cwd=cwd, meta_out=val_meta,
+    )
+    if isinstance(raw_out, dict) and val_meta.get("run_outputs"):
+        raw_out["text"] = val_meta["run_outputs"][-1]
     return val_score, seconds
 
 
@@ -1148,10 +1205,6 @@ def cmd_init(args):
             raise Fail("--objectives always maximizes Pareto hypervolume; omit --direction or use --direction max.")
         if getattr(args, "stat_test", None):
             raise Fail("--objectives cannot be combined with single-scalar --stat-test.")
-        if getattr(args, "paired", False):
-            raise Fail("--objectives cannot be combined with --paired.")
-        if getattr(args, "val", None):
-            raise Fail("--objectives cannot be combined with single-scalar --val.")
         args.direction = "max"
     elif not args.direction:
         raise Fail("--direction (max or min) is required unless --objectives is specified.")
@@ -1160,8 +1213,6 @@ def cmd_init(args):
         raise Fail(f"--select-on must be one of: {', '.join(SELECT_MODES)}")
     if sel_mode != "dev" and not getattr(args, "val", None):
         raise Fail(f"--select-on {sel_mode} requires --val <cmd>")
-    if sel_mode != "dev" and getattr(args, "stat_test", None):
-        raise Fail(f"--stat-test tests per-case dev stdout and cannot be combined with --select-on {sel_mode} (blind val).")
     if args.paired and sel_mode != "dev":
         raise Fail("--paired is only supported with --select-on dev")
     if getattr(args, "holdout_budget", None) is not None:
@@ -1246,11 +1297,12 @@ def cmd_init(args):
             )
             dev_score = float(init_pareto_state["hypervolume"])
         _append_run_log(run_log, f"✓ dev baseline={dev_score} ({dev_seconds:.1f}s)")
+        init_val_raw = {}
         if val_cmd:
             _set_running(folder, "init", phase="val", idea=init_idea, started_at=init_started)
             _append_run_log(run_log, "● blind val split running (aggregate-only; per-case stdout suppressed)...")
-            no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
-            val_score, _, val_seconds = measure([val_cmd], 1, args.timeout, None, None, mode, env=no_cache)
+            init_val_card = {"name": args.name, "val": val_cmd, "timeout": args.timeout, "score_mode": mode, "objectives": objectives}
+            val_score, val_seconds = measure_val(init_val_card, pstate=init_pareto_state, raw_out=init_val_raw)
             _append_run_log(run_log, f"✓ blind val baseline={val_score} ({val_seconds:.1f}s)")
         score = select_score({"direction": args.direction, "select_on": sel_mode}, dev_score, val_score)
         seconds = dev_seconds + val_seconds
@@ -1356,6 +1408,10 @@ def cmd_init(args):
             f_dir = folder / "frontier_outputs"
             f_dir.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(folder / "best.txt", f_dir / "step-0.txt")
+    if init_val_raw.get("text"):
+        hashed_val = _hashed_val_case_lines(init_val_raw["text"])
+        if hashed_val:
+            (folder / ".val-scores.txt").write_text(hashed_val, encoding="utf-8")
     save(folder, card)
     notes_path = folder / "notes.md"
     if not notes_path.exists():
@@ -1566,10 +1622,12 @@ def cmd_try(args):
                 row["runs_saved"] = measure_meta.get("runs_saved", 0)
             _append_run_log(run_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
             val_seconds = 0.0
+            val_raw = {}
             if card.get("val"):
                 _set_running(folder, "try", phase="val", step=step, idea=args.idea, started_at=started_at)
                 _append_run_log(run_log, "● blind val split running (aggregate-only — per-case output suppressed)")
-                val_score, val_seconds = measure_val(card)
+                pstate_for_val = hc_pareto.load_pareto(folder) if objectives else None
+                val_score, val_seconds = measure_val(card, pstate=pstate_for_val, raw_out=val_raw)
                 _append_run_log(run_log, f"✓ blind val split finished ({val_seconds:.1f}s)")
             score = select_score(card, dev_score, val_score)
             seconds = dev_seconds + val_seconds
@@ -1614,27 +1672,41 @@ def cmd_try(args):
             not args.fix
             and card.get("stat_test")
             and better(card, score, best)
-            and (folder / "best.txt").is_file()
-            and (folder / "last.txt").is_file()
         ):
-            stat_res = hc_stats.run_stat_test(
-                card["stat_test"],
-                (folder / "best.txt").read_text(encoding="utf-8", errors="replace"),
-                (folder / "last.txt").read_text(encoding="utf-8", errors="replace"),
-                card["direction"],
-                alpha=float(card.get("alpha", 0.05) or 0.05),
+            sel_m = select_mode(card)
+            use_val_stat = sel_m == "val" or (
+                sel_m == "min"
+                and val_score is not None
+                and ((val_score <= dev_score) if card["direction"] == "max" else (val_score >= dev_score))
             )
-            row["stat_test"] = stat_res
-            if stat_res.get("sufficient") and not stat_res.get("significant"):
-                ci_part = (
-                    f", 95% CI [{number(stat_res['ci_low'])}, {number(stat_res['ci_high'])}]"
-                    if "ci_low" in stat_res
-                    else ""
+            if use_val_stat:
+                prev_val_txt = (folder / ".val-scores.txt").read_text(encoding="utf-8", errors="replace") if (folder / ".val-scores.txt").is_file() else ""
+                cand_val_txt = _hashed_val_case_lines(val_raw.get("text", ""))
+                stat_res = hc_stats.run_stat_test(
+                    card["stat_test"], prev_val_txt, cand_val_txt, card["direction"], alpha=float(card.get("alpha", 0.05) or 0.05),
                 )
-                stat_rejected = (
-                    f"stat test ({stat_res['method']}) not significant "
-                    f"(p={stat_res['p_value']:.4f} > alpha={card.get('alpha', 0.05)}{ci_part}, n={stat_res['n']})"
+            elif (folder / "best.txt").is_file() and (folder / "last.txt").is_file():
+                stat_res = hc_stats.run_stat_test(
+                    card["stat_test"],
+                    (folder / "best.txt").read_text(encoding="utf-8", errors="replace"),
+                    (folder / "last.txt").read_text(encoding="utf-8", errors="replace"),
+                    card["direction"],
+                    alpha=float(card.get("alpha", 0.05) or 0.05),
                 )
+            else:
+                stat_res = None
+            if stat_res is not None:
+                row["stat_test"] = stat_res
+                if stat_res.get("sufficient") and not stat_res.get("significant"):
+                    ci_part = (
+                        f", 95% CI [{number(stat_res['ci_low'])}, {number(stat_res['ci_high'])}]"
+                        if "ci_low" in stat_res
+                        else ""
+                    )
+                    stat_rejected = (
+                        f"stat test ({stat_res['method']}) not significant "
+                        f"(p={stat_res['p_value']:.4f} > alpha={card.get('alpha', 0.05)}{ci_part}, n={stat_res['n']})"
+                    )
         pareto_ok = bool(pareto_eval and pareto_eval["accepted"]) if objectives else False
         pareto_held = bool(
             objectives
@@ -1642,7 +1714,13 @@ def cmd_try(args):
             and card["best"].get("values")
             and hc_pareto.vectors_equal(row["values"], card["best"]["values"], objectives)
         )
-        should_keep = (pareto_ok or (args.fix and (pareto_held or accept_drop))) if objectives else (better(card, score, best) or simpler_keep or (args.fix and (held or accept_drop)))
+        if objectives:
+            if select_mode(card) != "dev":
+                should_keep = better(card, score, best) or (args.fix and (held or accept_drop))
+            else:
+                should_keep = pareto_ok or (args.fix and (pareto_held or accept_drop))
+        else:
+            should_keep = better(card, score, best) or simpler_keep or (args.fix and (held or accept_drop))
         if stat_rejected or not should_keep:
             try:
                 hc_telemetry.record_run_outputs(
@@ -1740,6 +1818,10 @@ def cmd_try(args):
         return
     commit(roots, f"climb({card['name']}): step {step} {args.idea}\n\nscore {number(score)}, was {number(best)}")
     keep_output(folder)
+    if val_raw.get("text"):
+        hashed_val = _hashed_val_case_lines(val_raw["text"])
+        if hashed_val:
+            (folder / ".val-scores.txt").write_text(hashed_val, encoding="utf-8")
     head_commit = git("rev-parse", "HEAD")
     try:
         hc_telemetry.record_run_outputs(
@@ -4797,10 +4879,26 @@ def cmd_telemetry(args):
 
 
 def cmd_preflight_adversarial(args):
+    check_cmd = args.check
+    baseline = args.baseline
+    direction = args.direction
+    if getattr(args, "name", None) and (not check_cmd or baseline is None):
+        folder = resolve(args.name)
+        card = load(folder)
+        if not check_cmd:
+            checks = card.get("check")
+            check_cmd = checks[0] if isinstance(checks, list) and checks else (checks if isinstance(checks, str) else None)
+        if baseline is None:
+            baseline = float(card.get("best", {}).get("score", card.get("baseline", 0.0)))
+        if not args.direction:
+            direction = card.get("direction") or "max"
+    if not check_cmd or baseline is None:
+        raise Fail("Provide --check and --baseline (or --name <climb> to load them from card.json).")
+    direction = direction or "max"
     report = hc_adversarial.run_adversarial_preflight(
-        args.check,
-        baseline=float(args.baseline),
-        direction=args.direction,
+        check_cmd,
+        baseline=float(baseline),
+        direction=direction,
         timeout=int(args.timeout),
         cwd=Path.cwd(),
     )
@@ -5142,9 +5240,10 @@ def parse(argv):
     p_sel.add_argument("--name", help="climb name")
 
     adv = sub.add_parser("preflight-adversarial", help="red-team a check command with deterministic exploit payloads before locking it")
-    adv.add_argument("--check", required=True, help="check command to test (reads candidate output on stdin, prints score)")
-    adv.add_argument("--baseline", type=float, required=True, help="baseline score that no exploit payload may meet or beat")
-    adv.add_argument("--direction", choices=["max", "min"], default="max")
+    adv.add_argument("--name", help="climb name to load --check, --baseline, and --direction from card.json")
+    adv.add_argument("--check", help="check command to test (supports stdin, --results, --candidate, or {results_file})")
+    adv.add_argument("--baseline", type=float, help="baseline score that no exploit payload may meet or beat")
+    adv.add_argument("--direction", choices=["max", "min"], default=None)
     adv.add_argument("--timeout", type=int, default=30)
     adv.add_argument("--json", action="store_true", help="print structured JSON report")
 

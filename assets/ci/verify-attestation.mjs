@@ -9,7 +9,7 @@
 
 import { execFileSync } from "node:child_process";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 
@@ -96,9 +96,11 @@ if (!key || !key.trim()) {
   fail([`Signing key environment variable ${args.keyEnv} is not set`], args.json);
 }
 
+const attPath = existsSync(args.attestation) ? resolve(args.attestation) : resolve(args.repo, args.attestation);
+
 let doc;
 try {
-  doc = JSON.parse(readFileSync(args.attestation, "utf8"));
+  doc = JSON.parse(readFileSync(attPath, "utf8"));
 } catch (err) {
   fail([`Failed to read attestation JSON: ${err instanceof Error ? err.message : String(err)}`], args.json);
 }
@@ -128,10 +130,10 @@ if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
     } else {
       try {
         const ref = args.commit || "HEAD";
-        const actualTree = computeContentTreeSha(args.repo, args.attestation, ref);
+        const actualTree = computeContentTreeSha(args.repo, attPath, ref);
         if (typeof doc.attestation_path === "string" && doc.attestation_path.trim()) {
           const absRepo = realpathSync(resolve(args.repo));
-          const absAtt = realpathSync(resolve(args.attestation));
+          const absAtt = realpathSync(attPath);
           const relAtt = relative(absRepo, absAtt).replace(/\\/g, "/");
           const expectedRel = doc.attestation_path.replace(/\\/g, "/").replace(/^\.\//, "");
           if (relAtt && !relAtt.startsWith("..") && relAtt !== expectedRel) {
