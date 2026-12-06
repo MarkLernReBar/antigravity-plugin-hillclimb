@@ -249,7 +249,7 @@ Blockers: <exact blocker, or "none">
 
 | Command | Does |
 | --- | --- |
-| `init <name> --goal --check --direction min\|max` | Create card, baseline, `climb/<name>` branch, saved kit, structured `notes.md`. Flags: `--check` (repeat), `--probe` (fast <15s pre-check), `--val` (blind steering validation cmd), `--select-on dev\|val\|min`, `--score`, `--score-mode failure-count`, `--repo` (repeat), `--guard` (repeat), `--target`, `--holdout-target`, `--after stop\|raise`, `--runs`, `--paired`, `--min-gain`, `--timeout`, `--holdout`, `--holdout-every N`, `--holdout-once`, `--lock` (repeat), `--max-hours`, `--max-steps`, `--hard`, `--here` |
+| `init <name> --goal --check --direction min\|max` | Create card, baseline, `climb/<name>` branch, saved kit, structured `notes.md`. Flags: `--check` (repeat), `--probe` (fast <15s pre-check), `--val` (blind steering validation cmd), `--select-on dev\|val\|min`, `--objectives "a:max,b:min"`, `--prefer-simpler`, `--stat-test bootstrap\|permutation`, `--alpha`, `--race-early-stop`, `--auto-min-gain`, `--thresholdout`, `--holdout-vault <dir>`, `--holdout-budget N`, `--score`, `--score-mode failure-count`, `--repo` (repeat), `--guard` (repeat), `--target`, `--holdout-target`, `--after stop\|raise`, `--runs`, `--paired`, `--min-gain`, `--timeout`, `--holdout`, `--holdout-every N`, `--holdout-once`, `--lock` (repeat), `--max-hours`, `--max-steps`, `--hard`, `--here` |
 | `try "<idea>" [--fix] [--accept-drop] [--probe "<cmd>"] [--guards-first]` | Run pre-check guards/probe + full check (+ blind `--val` when set), commit win or undo with per-case delta/cancel-out/thrash diagnostics & auto holdout checkpoints |
 | `status [name]` | Score, split breakdown (`dev`/`val`), trail, last steps, `STALL` / `THRASH DETECTED` / `HOLDOUT CHECKPOINT DUE` / `Notes warning` / `PLATEAU` / `STUCK` / `STORAGE` |
 | `holdout --why "..."` | Run unseen blind holdout check, compute transfer ratio, and verify `--holdout-target` |
@@ -259,7 +259,12 @@ Blockers: <exact blocker, or "none">
 | `relock [name] --why "..."` | Accept edited locked check, record diff ledger, print Anti-Goodhart checklist, re-measure baseline |
 | `review "<found>" [--skeptic "..."]` | Log a blocker review after `PLATEAU` (requires `--skeptic` fresh-context audit for any ceiling/impossibility/vendor claim) |
 | `budget [name] [--hours N] [--steps N] [--off]` | Extend or clear soft/strict budget limits, fast `--probe`, `--holdout-every`, `--holdout-target`, or `--race-clone`/`--race-exclude` defaults |
-| `race start\|check\|status\|promote\|clean` | Parallel 2–4 lane candidate fan-out in isolated worktrees (CoW-cloned caches, concurrent per-lane scoring, serial canonical `try` promotion) |
+| `race start\|check\|status\|promote\|graft\|clean` | Parallel 2–4 lane candidate fan-out in isolated worktrees, complementary crossover grafting (`race graft`), and serial canonical `try` promotion |
+| `archive list\|checkout <cell>` | Inspect and restore stepping stones from the MAP-Elites behavioral archive |
+| `pareto list\|select <step>` | Inspect multi-objective Pareto frontier (exact HSO hypervolume) and switch operating points |
+| `preflight-adversarial` / `check-invariance` | Red-team a check against deterministic exploit payloads and verify metamorphic invariance before locking |
+| `telemetry [name] [--json]` | Inspect structured `cases.jsonl` telemetry: flaky quarantine, failure clusters, and complementary lanes |
+| `attest [name] --out <file>` | Emit HMAC-SHA256 signed PR attestation (`hc-attest/1`) verified by `assets/ci/verify-attestation.mjs` |
 | `drop [name]` | Abandon climb, preserve branch, restore base checkout |
 | `list` | List climbs in this repo |
 | `save [name]` | Save kit tarball |

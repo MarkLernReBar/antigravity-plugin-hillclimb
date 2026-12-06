@@ -1,0 +1,135 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency CI gate verifying Hill Climb HMAC-SHA256 signed attestations (hc-attest/1).
+ *
+ * Usage:
+ *   node assets/ci/verify-attestation.mjs --attestation <file> --commit <sha> [--key-env HILLCLIMB_ATTEST_KEY] [--require-holdout] [--json]
+ */
+
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+function parseArgs(argv) {
+  const out = {
+    attestation: null,
+    commit: null,
+    keyEnv: "HILLCLIMB_ATTEST_KEY",
+    requireHoldout: false,
+    json: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === "--attestation" && argv[i + 1]) out.attestation = argv[++i];
+    else if (a === "--commit" && argv[i + 1]) out.commit = argv[++i];
+    else if (a === "--key-env" && argv[i + 1]) out.keyEnv = argv[++i];
+    else if (a === "--require-holdout") out.requireHoldout = true;
+    else if (a === "--json") out.json = true;
+  }
+  return out;
+}
+
+function canonicalValue(val) {
+  if (val === null || typeof val !== "object") {
+    return JSON.stringify(val);
+  }
+  if (Array.isArray(val)) {
+    return "[" + val.map((item) => canonicalValue(item)).join(",") + "]";
+  }
+  const keys = Object.keys(val).sort();
+  return "{" + keys.map((k) => `${JSON.stringify(k)}:${canonicalValue(val[k])}`).join(",") + "}";
+}
+
+function canonicalPayload(doc) {
+  const unsigned = {};
+  for (const [k, v] of Object.entries(doc)) {
+    if (k !== "sig") unsigned[k] = v;
+  }
+  return canonicalValue(unsigned);
+}
+
+function fail(reasons, asJson) {
+  if (asJson) {
+    console.log(JSON.stringify({ valid: false, reasons }, null, 2));
+  } else {
+    console.error("Attestation verification FAILED:");
+    for (const r of reasons) console.error(`  - ${r}`);
+  }
+  process.exit(1);
+}
+
+const args = parseArgs(process.argv.slice(2));
+if (!args.attestation || !args.commit) {
+  fail(["--attestation <file> and --commit <sha> are required"], args.json);
+}
+
+const key = process.env[args.keyEnv];
+if (!key || !key.trim()) {
+  fail([`Signing key environment variable ${args.keyEnv} is not set`], args.json);
+}
+
+let doc;
+try {
+  doc = JSON.parse(readFileSync(args.attestation, "utf8"));
+} catch (err) {
+  fail([`Failed to read attestation JSON: ${err instanceof Error ? err.message : String(err)}`], args.json);
+}
+
+const reasons = [];
+if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+  reasons.push("Attestation payload must be a JSON object");
+} else {
+  if (doc.schema !== "hc-attest/1") {
+    reasons.push(`Unsupported attestation schema: ${String(doc.schema)}`);
+  }
+  if (typeof doc.sig !== "string" || !/^[0-9a-f]{64}$/i.test(doc.sig)) {
+    reasons.push("Missing or malformed HMAC-SHA256 signature");
+  } else {
+    const expected = createHmac("sha256", Buffer.from(key.trim(), "utf8"))
+      .update(canonicalPayload(doc), "utf8")
+      .digest("hex");
+    const gotBuf = Buffer.from(doc.sig.toLowerCase(), "hex");
+    const expBuf = Buffer.from(expected, "hex");
+    if (gotBuf.length !== expBuf.length || !timingSafeEqual(gotBuf, expBuf)) {
+      reasons.push("HMAC-SHA256 signature mismatch (payload tampered or wrong signing key)");
+    }
+  }
+  if (doc.commit_sha !== args.commit) {
+    reasons.push(`Commit mismatch: attestation is for ${String(doc.commit_sha)}, expected ${args.commit}`);
+  }
+  if (doc.strict_audit_clean !== true) {
+    reasons.push(`Strict audit not clean (findings=${String(doc.audit_findings_count ?? "unknown")})`);
+  }
+  if (args.requireHoldout) {
+    if (typeof doc.holdout_score !== "number" || !Number.isFinite(doc.holdout_score)) {
+      reasons.push("Missing blind holdout score (--require-holdout)");
+    }
+    if (typeof doc.kept_since_holdout !== "number" || doc.kept_since_holdout > 0) {
+      reasons.push(`Blind holdout is stale (${String(doc.kept_since_holdout)} kept step(s) since last holdout)`);
+    }
+    if (doc.holdout_target !== null && doc.holdout_target !== undefined && doc.holdout_target_met !== true) {
+      reasons.push(`Blind holdout target not met (${String(doc.holdout_score)} vs ${String(doc.holdout_target)})`);
+    }
+  }
+}
+
+if (reasons.length > 0) {
+  fail(reasons, args.json);
+}
+
+const okReport = {
+  valid: true,
+  schema: doc.schema,
+  climb: doc.climb,
+  commit_sha: doc.commit_sha,
+  best_score: doc.best_score,
+  holdout_score: doc.holdout_score ?? null,
+  strict_audit_clean: doc.strict_audit_clean,
+};
+if (args.json) {
+  console.log(JSON.stringify(okReport, null, 2));
+} else {
+  console.log(
+    `Attestation VERIFIED: climb=${doc.climb} commit=${String(doc.commit_sha).slice(0, 8)} ` +
+      `best=${doc.best_score} holdout=${doc.holdout_score ?? "n/a"} audit=clean`,
+  );
+}

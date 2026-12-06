@@ -29,6 +29,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+_ENGINE_DIR = str(Path(__file__).resolve().parent)
+if _ENGINE_DIR not in sys.path:
+    sys.path.insert(0, _ENGINE_DIR)
+from hc import adversarial as hc_adversarial  # noqa: E402
+from hc import archive as hc_archive  # noqa: E402
+from hc import attest as hc_attest  # noqa: E402
+from hc import pareto as hc_pareto  # noqa: E402
+from hc import sandbox as hc_sandbox  # noqa: E402
+from hc import stats as hc_stats  # noqa: E402
+from hc import telemetry as hc_telemetry  # noqa: E402
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 NUMBER = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
@@ -48,7 +58,7 @@ FILE_LIMIT = 512_000
 KIT_LIMIT = 2_000_000
 COMMIT_LIMIT = 10_000_000
 STATE_WARN = 200_000_000
-KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
+KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "objectives", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "holdout_vault", "holdout_budget", "stat_test", "alpha", "race_early_stop", "auto_min_gain", "thresholdout", "thresholdout_tol", "thresholdout_noise", "prefer_simpler", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
 LEGACY_SCORE_MODE = "failure-count"
 SCORE_MODES = ("numeric", LEGACY_SCORE_MODE)
 SELECT_MODES = ("dev", "val", "min")
@@ -454,37 +464,73 @@ def read_score(result, pattern, mode=LEGACY_SCORE_MODE):
     return score
 
 
-def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE_MODE, env=None, cwd=None, log_path=None, log_prefix=""):
+def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE_MODE, env=None, cwd=None, log_path=None, log_prefix="", early_stop=None, meta_out=None, objectives=None):
     patterns = patterns or [None]
     if len(patterns) not in (1, len(checks)):
         raise Fail(f"Give one --score for all checks, or one per check: {len(patterns)} for {len(checks)} checks.")
     patterns = patterns * len(checks) if len(patterns) == 1 else patterns
-    scores, seconds = [], []
-    for attempt in range(runs + (runs > 1)):
+    scores, seconds, obj_samples, run_outputs = [], [], [], []
+    use_early_stop = early_stop is not None and runs >= 3
+    total_attempts = runs if use_early_stop else (runs + (runs > 1))
+    early_stopped = False
+    for attempt in range(total_attempts):
         start = time.monotonic()
         outcomes = _together(checks, timeout, env=env, cwd=cwd, log_path=log_path, log_prefix=log_prefix)
         seconds.append(time.monotonic() - start)
         results = [result for result, _, _ in outcomes]
+        attempt_chunks = []
+        for command, (result, out, err) in zip(checks, outcomes):
+            if result is not None:
+                attempt_chunks.append(f"$ {command}\n{result.stdout}{result.stderr}")
+            else:
+                attempt_chunks.append(f"$ {command}\n[timed out after {timeout}s]\n{out}{err}")
+        attempt_text = "\n".join(attempt_chunks)
         if output:
-            chunks = []
-            for command, (result, out, err) in zip(checks, outcomes):
-                if result is not None:
-                    chunks.append(f"$ {command}\n{result.stdout}{result.stderr}")
-                else:
-                    chunks.append(f"$ {command}\n[timed out after {timeout}s]\n{out}{err}")
-            output.write_text("\n".join(chunks))
+            output.write_text(attempt_text)
         if None in results:
             raise Fail(f"check timed out after {timeout}s: {checks[results.index(None)]}")
+        run_outputs.append(attempt_text)
+        if objectives:
+            for r in results:
+                if r.returncode:
+                    raise Fail(f"check failed (exit {r.returncode}): {tail(r.stdout + r.stderr)}")
+            combined_out = "\n".join((r.stdout or "") + "\n" + (r.stderr or "") for r in results)
+            try:
+                vec = hc_pareto.parse_objective_values(combined_out, objectives)
+            except ValueError as exc:
+                raise Fail(str(exc))
+            if not use_early_stop and runs > 1 and attempt == 0:
+                seconds.pop()
+                continue
+            obj_samples.append(vec)
+            scores.append(0.0)
+            continue
         values = [read_score(result, pattern, mode) for result, pattern in zip(results, patterns)]
         if any(value is None for value in values):
             raise Fail("the check score is not a finite number")
         score = sum(values)
         if not math.isfinite(score):
             raise Fail(f"the checks add up to {score!r}, which is not a finite number")
-        if runs > 1 and attempt == 0:
+        if not use_early_stop and runs > 1 and attempt == 0:
             seconds.pop()
             continue
         scores.append(score)
+        if use_early_stop and len(scores) >= 2 and len(scores) < runs:
+            incumbent, direction, min_gain_val = early_stop
+            if hc_stats.should_early_stop(scores, incumbent, direction, min_gain_val):
+                early_stopped = True
+                break
+    if isinstance(meta_out, dict):
+        meta_out["samples"] = list(scores)
+        meta_out["run_outputs"] = list(run_outputs)
+        meta_out["early_stopped"] = early_stopped
+        meta_out["runs_completed"] = len(scores)
+        meta_out["runs_saved"] = max(0, runs - len(scores)) if early_stopped else 0
+        if objectives and obj_samples:
+            meta_out["objective_values"] = {
+                o["name"]: statistics.median([s[o["name"]] for s in obj_samples])
+                for o in objectives
+            }
     return statistics.median(scores), max(scores) - min(scores), sum(seconds) / len(seconds)
 
 
@@ -948,12 +994,70 @@ def measure_val(card, cwd=None):
     return val_score, seconds
 
 
-def run_holdout(folder, card, reason):
+def _vault_dir_for(card):
+    raw = card.get("holdout_vault")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    if card.get("holdout_budget") is not None:
+        return hc_sandbox.default_vault_dir(repo(), card["name"])
+    return None
+
+
+def run_holdout(folder, card, reason, charge_budget=True):
     if not card["holdout"]:
         return None
-    no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
-    score, _, _ = measure([card["holdout"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache)
+    vault_dir = _vault_dir_for(card)
+    receipt = None
+    use_thresholdout = bool(card.get("thresholdout")) and reason != "baseline"
+    thresholdout_triggered = None
+    commit_sha = card.get("best", {}).get("commit") or git("rev-parse", "HEAD")
+
+    def _parse_out(stdout_text):
+        return read_score(
+            subprocess.CompletedProcess(args=card["holdout"], returncode=0, stdout=stdout_text, stderr=""),
+            None,
+            score_mode(card),
+        )
+
+    if vault_dir is not None:
+        try:
+            tol = float(card.get("thresholdout_tol") if card.get("thresholdout_tol") is not None else 0.02)
+            sigma = float(card.get("thresholdout_noise") if card.get("thresholdout_noise") is not None else 0.01)
+            th_fn = (
+                (lambda raw_sc, prev_hat: hc_stats.thresholdout_release_stateful(
+                    card["best"]["score"], raw_sc, tol=tol, sigma=sigma, noisy_threshold=prev_hat
+                ))
+                if use_thresholdout
+                else None
+            )
+            score, receipt, thresholdout_triggered = hc_sandbox.run_sandboxed_holdout(
+                repo_root=repo(),
+                holdout_cmd=card["holdout"],
+                vault_dir=vault_dir,
+                budget=card.get("holdout_budget"),
+                timeout=card["timeout"],
+                commit_sha=commit_sha,
+                lock_fingerprint=card.get("fingerprint"),
+                parse_score=_parse_out,
+                charge_budget=charge_budget,
+                thresholdout_fn=th_fn,
+            )
+        except hc_sandbox.SandboxError as err:
+            raise Fail(str(err)) from None
+    else:
+        no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
+        raw_score, _, _ = measure([card["holdout"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache)
+        if use_thresholdout:
+            tol = float(card.get("thresholdout_tol") if card.get("thresholdout_tol") is not None else 0.02)
+            sigma = float(card.get("thresholdout_noise") if card.get("thresholdout_noise") is not None else 0.01)
+            score, thresholdout_triggered = hc_stats.thresholdout_release(card["best"]["score"], raw_score, tol=tol, sigma=sigma)
+        else:
+            score = raw_score
     entry = {"kind": "holdout", "score": score, "visible": card["best"]["score"], "why": reason}
+    if receipt is not None:
+        entry["receipt"] = receipt
+    if thresholdout_triggered is not None:
+        entry["thresholdout_triggered"] = thresholdout_triggered
     if isinstance(card["best"].get("dev_score"), (int, float)):
         entry["dev_score"] = card["best"]["dev_score"]
     if isinstance(card["best"].get("val_score"), (int, float)):
@@ -965,6 +1069,19 @@ def run_holdout(folder, card, reason):
 def cmd_init(args):
     if args.runs < 1:
         raise Fail("--runs must be at least 1")
+    objectives = None
+    if getattr(args, "objectives", None):
+        try:
+            objectives = hc_pareto.parse_objectives_spec(args.objectives)
+        except ValueError as exc:
+            raise Fail(str(exc))
+        if args.direction == "min":
+            raise Fail("--objectives always maximizes Pareto hypervolume; omit --direction or use --direction max.")
+        if getattr(args, "stat_test", None):
+            raise Fail("--objectives cannot be combined with single-scalar --stat-test.")
+        args.direction = "max"
+    elif not args.direction:
+        raise Fail("--direction (max or min) is required unless --objectives is specified.")
     sel_mode = getattr(args, "select_on", None) or "dev"
     if sel_mode not in SELECT_MODES:
         raise Fail(f"--select-on must be one of: {', '.join(SELECT_MODES)}")
@@ -1031,10 +1148,19 @@ def cmd_init(args):
     init_idea = f"Baseline: {args.goal[:180]}"
     init_started = _set_running(folder, "init", phase="check", idea=init_idea)
     _append_run_log(run_log, f"▸ init {args.name}: scoring dev baseline check...")
+    init_meta = {}
     try:
         dev_score, spread, dev_seconds = measure(
-            args.check, args.runs, args.timeout, folder / "best.txt", args.score, mode, env=cache_env, log_path=run_log
+            args.check, args.runs, args.timeout, folder / "best.txt", args.score, mode,
+            env=cache_env, log_path=run_log, meta_out=init_meta, objectives=objectives,
         )
+        init_pareto_state = None
+        if objectives:
+            base_vals = init_meta.get("objective_values") or {}
+            init_pareto_state = hc_pareto.init_pareto_state(
+                objectives, base_vals, commit="", tree="", idea=f"baseline: {args.goal[:80]}",
+            )
+            dev_score = float(init_pareto_state["hypervolume"])
         _append_run_log(run_log, f"✓ dev baseline={dev_score} ({dev_seconds:.1f}s)")
         if val_cmd:
             _set_running(folder, "init", phase="val", idea=init_idea, started_at=init_started)
@@ -1070,6 +1196,12 @@ def cmd_init(args):
             git("switch", "-q", "-c", f"climb/{args.name}", cwd=path)
     commit(roots, f"climb({args.name}): add the check")
     base = bases[0]
+    eff_min_gain = args.min_gain
+    if getattr(args, "auto_min_gain", False) and args.runs > 1 and init_meta.get("samples"):
+        existing_gain = threshold(args.min_gain, score)
+        calibrated = hc_stats.auto_min_gain_from_samples(init_meta["samples"], existing=existing_gain)
+        if calibrated > existing_gain + 1e-12:
+            eff_min_gain = str(calibrated)
     card = {
         "name": args.name,
         "goal": args.goal,
@@ -1080,6 +1212,7 @@ def cmd_init(args):
         "score": args.score or [],
         "score_mode": mode,
         "direction": args.direction,
+        "objectives": objectives,
         "guards": args.guard or [],
         "target": target,
         "target_text": args.target,
@@ -1087,11 +1220,21 @@ def cmd_init(args):
         "holdout_target_text": holdout_target_text,
         "after": args.after,
         "runs": args.runs,
-        "min_gain": args.min_gain,
+        "min_gain": eff_min_gain,
+        "auto_min_gain": bool(getattr(args, "auto_min_gain", False)),
+        "stat_test": getattr(args, "stat_test", None),
+        "alpha": float(getattr(args, "alpha", 0.05) or 0.05),
+        "race_early_stop": bool(getattr(args, "race_early_stop", False)),
+        "thresholdout": bool(getattr(args, "thresholdout", False)),
+        "thresholdout_tol": float(getattr(args, "thresholdout_tol", 0.02) if getattr(args, "thresholdout_tol", None) is not None else 0.02),
+        "thresholdout_noise": float(getattr(args, "thresholdout_noise", 0.01) if getattr(args, "thresholdout_noise", None) is not None else 0.01),
+        "prefer_simpler": bool(getattr(args, "prefer_simpler", False)),
         "timeout": args.timeout,
         "holdout": args.holdout,
         "holdout_once": bool(args.holdout_once),
         "holdout_every": args.holdout_every,
+        "holdout_vault": str(Path(args.holdout_vault).expanduser().resolve()) if getattr(args, "holdout_vault", None) else None,
+        "holdout_budget": getattr(args, "holdout_budget", None),
         "lock": lock,
         "fingerprint": locked,
         "max_steps": args.max_steps,
@@ -1117,6 +1260,14 @@ def cmd_init(args):
         best_obj["dev_score"] = dev_score
         best_obj["val_score"] = val_score
     card["best"] = best_obj
+    if init_pareto_state is not None:
+        head_commit = card["start_commit"]
+        head_tree = git("rev-parse", "HEAD^{tree}")
+        init_pareto_state["frontier"][0]["commit"] = head_commit
+        init_pareto_state["frontier"][0]["tree"] = head_tree
+        git("update-ref", f"refs/hillclimb/{args.name}/pareto/step-0", head_commit)
+        hc_pareto.save_pareto(folder, init_pareto_state)
+        card["best"]["values"] = init_pareto_state["frontier"][0]["values"]
     save(folder, card)
     notes_path = folder / "notes.md"
     if not notes_path.exists():
@@ -1138,6 +1289,19 @@ def cmd_init(args):
         base_row["dev_score"] = dev_score
         base_row["val_score"] = val_score
     append(folder, base_row)
+    try:
+        hc_telemetry.record_run_outputs(
+            folder, init_meta.get("run_outputs") or [], step=0, commit=card["start_commit"],
+        )
+    except Exception:
+        pass
+    try:
+        base_out = (folder / "best.txt").read_text(encoding="utf-8", errors="replace") if (folder / "best.txt").is_file() else ""
+        hc_archive.record_archive_candidate(
+            folder, roots[0], card, score=score, step=0, idea=f"baseline: {args.goal[:80]}", output_text=base_out, from_head=True,
+        )
+    except Exception:
+        pass
     holdout = None
     holdout_error = None
     if card["holdout"] and not card["holdout_once"]:
@@ -1165,7 +1329,7 @@ def cmd_init(args):
             f"{SLOW_STEP // 60} min: count the work instead of timing it, or score a sample, and move "
             f"the slow measure to --holdout. See 'Fast checks' in references/checks.md."
         )
-    if args.runs > 1 and spread > threshold(args.min_gain, score):
+    if args.runs > 1 and spread > threshold(eff_min_gain, score):
         percent = 100 * spread / abs(score) if score else 0
         print(
             f"Warning: the score moved {number(spread)} ({percent:.1f}%) between runs with no code change. "
@@ -1279,14 +1443,42 @@ def cmd_try(args):
         _set_running(folder, "try", phase="check", step=step, idea=args.idea, started_at=started_at)
         _append_run_log(run_log, "● dev check running...")
         val_score = None
+        measure_meta = {}
+        objectives = card.get("objectives")
+        pareto_eval = None
         try:
             if card.get("paired"):
                 dev_score, row["pair"], dev_seconds = paired(folder, card, cache_env=cache_env)
             else:
+                es_incumbent = card["best"].get("dev_score", best)
+                es_cfg = (
+                    (es_incumbent, card["direction"], threshold(card["min_gain"], es_incumbent))
+                    if card.get("race_early_stop") and card["runs"] >= 3 and not args.fix and not objectives
+                    else None
+                )
                 dev_score, _, dev_seconds = measure(
                     card["check"], card["runs"], card["timeout"], folder / "last.txt",
                     card["score"], score_mode(card), env=cache_env, log_path=run_log, log_prefix="dev    ",
+                    early_stop=es_cfg, meta_out=measure_meta, objectives=objectives,
                 )
+            if objectives:
+                cand_vals = measure_meta.get("objective_values") or {}
+                pstate = hc_pareto.load_pareto(folder)
+                if pstate is None:
+                    raise Fail("pareto.json is missing for a multi-objective climb.")
+                pareto_eval = hc_pareto.evaluate_candidate(pstate, cand_vals, step, args.idea)
+                dev_score = float(pareto_eval["new_hv"])
+                row["values"] = cand_vals
+                row["hypervolume"] = dev_score
+            if measure_meta.get("early_stopped"):
+                row["early_stopped"] = True
+                row["runs_saved"] = measure_meta.get("runs_saved", 0)
+            try:
+                hc_telemetry.record_run_outputs(
+                    folder, measure_meta.get("run_outputs") or [], step=step, commit=git("rev-parse", "HEAD"),
+                )
+            except Exception:
+                pass
             _append_run_log(run_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
             val_seconds = 0.0
             if card.get("val"):
@@ -1320,12 +1512,70 @@ def cmd_try(args):
         accept_drop = bool(getattr(args, "accept_drop", False))
         if accept_drop and not args.fix:
             raise Fail("--accept-drop requires --fix (reserved for human-approved anti-exploit / correctness fixes).")
-        if not (better(card, score, best) or (args.fix and (held or accept_drop))):
+        simpler_keep = False
+        simpler_delta = None
+        if card.get("prefer_simpler") and not args.fix and not objectives and held and not better(card, score, best):
+            before_comp, after_comp = hc_archive.measure_diff_complexity(
+                roots[0], locked=card.get("lock") or []
+            )
+            if hc_archive.is_strictly_simpler(before_comp, after_comp):
+                simpler_keep = True
+                simpler_delta = {
+                    "lines": after_comp["lines"] - before_comp["lines"],
+                    "regexes": after_comp["regexes"] - before_comp["regexes"],
+                }
+        stat_rejected = None
+        if (
+            not args.fix
+            and card.get("stat_test")
+            and better(card, score, best)
+            and (folder / "best.txt").is_file()
+            and (folder / "last.txt").is_file()
+        ):
+            stat_res = hc_stats.run_stat_test(
+                card["stat_test"],
+                (folder / "best.txt").read_text(encoding="utf-8", errors="replace"),
+                (folder / "last.txt").read_text(encoding="utf-8", errors="replace"),
+                card["direction"],
+                alpha=float(card.get("alpha", 0.05) or 0.05),
+            )
+            row["stat_test"] = stat_res
+            if stat_res.get("sufficient") and not stat_res.get("significant"):
+                ci_part = (
+                    f", 95% CI [{number(stat_res['ci_low'])}, {number(stat_res['ci_high'])}]"
+                    if "ci_low" in stat_res
+                    else ""
+                )
+                stat_rejected = (
+                    f"stat test ({stat_res['method']}) not significant "
+                    f"(p={stat_res['p_value']:.4f} > alpha={card.get('alpha', 0.05)}{ci_part}, n={stat_res['n']})"
+                )
+        pareto_ok = bool(pareto_eval and pareto_eval["accepted"]) if objectives else False
+        should_keep = (pareto_ok or (args.fix and accept_drop)) if objectives else (better(card, score, best) or simpler_keep or (args.fix and (held or accept_drop)))
+        if stat_rejected or not should_keep:
+            # Record non-incumbent stepping stone into MAP-Elites archive BEFORE undo() resets the working tree.
+            arch_note = ""
+            try:
+                lock_ok = not card["lock"] or fingerprint(card["lock"]) == card["fingerprint"]
+                if lock_ok and len(roots) == 1:
+                    last_txt = (folder / "last.txt").read_text(encoding="utf-8", errors="replace") if (folder / "last.txt").is_file() else ""
+                    arch_res = hc_archive.record_archive_candidate(
+                        folder, roots[0], card, score=score, step=step, idea=args.idea, output_text=last_txt, from_head=False,
+                    )
+                    if arch_res.get("stored"):
+                        row["archive_cell"] = arch_res["cell"]
+                        arch_note = f"  [archived niche: {arch_res['cell']}]"
+            except Exception:
+                pass
             delta_block, delta_summary = diff_check_outputs(folder / "best.txt", folder / "last.txt", card["direction"])
             if delta_summary:
                 row["delta_summary"] = delta_summary
             undo(card)
-            if args.fix:
+            if stat_rejected:
+                reason = stat_rejected
+            elif objectives and pareto_eval is not None:
+                reason = pareto_eval["reason"]
+            elif args.fix:
                 reason = "score got worse"
             elif strictly_better:
                 delta = abs(score - best)
@@ -1334,9 +1584,9 @@ def cmd_try(args):
             else:
                 reason = "no gain"
             logged = append(folder, {**row, "result": "undone", "why": reason})
-            extra = f"  [{reason}]" if strictly_better and not args.fix else ""
+            extra = f"  [{reason}]" if (stat_rejected or objectives or (strictly_better and not args.fix)) else ""
             split_info = _split_tag(card, dev_score, val_score)
-            print(f"step {step} undone  {number(score)} (best {number(best)}){split_info}  {args.idea}{extra}\nOutput: {folder / 'last.txt'}")
+            print(f"step {step} undone  {number(score)} (best {number(best)}){split_info}  {args.idea}{extra}{arch_note}\nOutput: {folder / 'last.txt'}")
             if delta_block:
                 print(delta_block)
             if diff_lines >= BUNDLED_DIFF_LINES and (step - card["best"]["step"]) >= 2:
@@ -1387,19 +1637,54 @@ def cmd_try(args):
         return
     commit(roots, f"climb({card['name']}): step {step} {args.idea}\n\nscore {number(score)}, was {number(best)}")
     keep_output(folder)
-    best_obj = {"score": score, "commit": git("rev-parse", "HEAD"), "step": step}
+    head_commit = git("rev-parse", "HEAD")
+    best_obj = {"score": score, "commit": head_commit, "step": step}
     if val_score is not None:
         best_obj["dev_score"] = dev_score
         best_obj["val_score"] = val_score
+    if objectives and pareto_eval is not None and pareto_eval["accepted"]:
+        head_tree = git("rev-parse", "HEAD^{tree}")
+        new_pstate = pareto_eval["state"]
+        for pt in new_pstate["frontier"]:
+            if pt["step"] == step and not pt.get("commit"):
+                pt["commit"] = head_commit
+                pt["tree"] = head_tree
+        git("update-ref", f"refs/hillclimb/{card['name']}/pareto/step-{step}", head_commit)
+        hc_pareto.save_pareto(folder, new_pstate)
+        best_obj["values"] = row.get("values")
+        row["frontier_size"] = len(new_pstate["frontier"])
     card["best"] = best_obj
     save(folder, card)
-    kept_entry = {**row, "result": "kept", "gain": better(card, score, best)}
+    kept_entry = {**row, "result": "kept", "gain": True if pareto_ok else better(card, score, best)}
+    if simpler_keep:
+        kept_entry["simpler"] = True
+        kept_entry["complexity_delta"] = simpler_delta
     if accept_drop and not held:
         kept_entry["accepted_drop"] = True
+    try:
+        if len(roots) == 1:
+            kept_out = (folder / "best.txt").read_text(encoding="utf-8", errors="replace") if (folder / "best.txt").is_file() else ""
+            arch_res = hc_archive.record_archive_candidate(
+                folder, roots[0], card, score=score, step=step, idea=args.idea, output_text=kept_out, from_head=True,
+            )
+            if arch_res.get("stored"):
+                kept_entry["archive_cell"] = arch_res["cell"]
+    except Exception:
+        pass
     append(folder, kept_entry)
     drop_note = " [human-approved anti-exploit drop]" if (accept_drop and not held) else ""
+    simpler_note = (
+        f" [simpler: {simpler_delta['lines']:+d} lines, {simpler_delta['regexes']:+d} regexes]"
+        if simpler_keep and simpler_delta
+        else ""
+    )
+    pareto_note = (
+        f" [pareto frontier={row.get('frontier_size', 1)}: {hc_pareto.format_values(row['values'], objectives)}]"
+        if objectives and row.get("values")
+        else ""
+    )
     split_info = _split_tag(card, dev_score, val_score)
-    print(f"step {step} kept    {number(score)} (was {number(best)}, start {number(card['baseline'])}){split_info}  {args.idea}{drop_note}")
+    print(f"step {step} kept    {number(score)} (was {number(best)}, start {number(card['baseline'])}){split_info}  {args.idea}{drop_note}{simpler_note}{pareto_note}")
     if diff_lines >= MEGA_DIFF_LINES:
         print(
             f"BUNDLED DIFF WARNING: kept step touched {diff_lines} lines across {len(files_changed)} file(s) — "
@@ -2568,7 +2853,33 @@ def cmd_audit(args):
             "cannot claim victory until fresh blind holdout on current HEAD meets its target."
         )
 
+    head_sha = git("rev-parse", "HEAD")
+    head_mismatch_warn = None
+    best_commit = card.get("best", {}).get("commit")
+    if best_commit and head_sha != best_commit:
+        head_mismatch_warn = (
+            f"UNVERIFIED COMMIT WARNING: HEAD ({head_sha[:8]}) does not match last verified climb commit ({best_commit[:8]})."
+        )
+
+    receipt_warn = None
+    vault_dir = _vault_dir_for(card)
+    if vault_dir is not None and holdouts:
+        latest_h = holdouts[-1]
+        ok_rec, rec_reason = hc_sandbox.verify_holdout_receipt(
+            vault_dir=vault_dir,
+            receipt=latest_h.get("receipt"),
+            logged_score=latest_h.get("score"),
+            expected_fingerprint=card.get("fingerprint"),
+            expected_commit=head_sha if since_h == 0 else None,
+        )
+        if not ok_rec:
+            receipt_warn = f"HOLDOUT RECEIPT SIGNATURE INVALID: {rec_reason}."
+
     findings = []
+    if head_mismatch_warn:
+        findings.append(head_mismatch_warn)
+    if receipt_warn:
+        findings.append(receipt_warn)
     if leaks:
         findings.append(f"CASE-ID LEAK WARNING: {len(leaks)} benchmark identifier(s) found in added production string literals.")
     if ht_unmet_warn:
@@ -2719,7 +3030,7 @@ def cmd_audit(args):
                 print(f"  {idx}. {act}")
         print("Next: run a fresh-context Adversarial Win Audit (read-only research subagent) verifying cross-category generalization against every outcome criterion before confirming or merging.")
     allow_low = getattr(args, "allow_low_transfer", False)
-    if args.strict and (leaks or ht_unmet_warn or overfit_warn or (not allow_low and (low_tr_warn or bloat_warn or plateau_warn))):
+    if args.strict and (head_mismatch_warn or receipt_warn or leaks or ht_unmet_warn or overfit_warn or (not allow_low and (low_tr_warn or bloat_warn or plateau_warn))):
         raise Fail(
             "Strict audit failed: resolve case-ID leaks, unmet holdout target, overfit, low-transfer, holdout-plateau, or narrow-heuristic bloat warnings before shipping "
             "(or pass --allow-low-transfer only after explicit human sign-off)."
@@ -3461,6 +3772,7 @@ def cmd_race_check(args):
         _append_run_log(lane_log, "● dev check running...")
         last_out = lane_dir / "last.txt"
         val_score = None
+        lane_measure_meta = {}
         try:
             if card.get("paired"):
                 dev_score, _, dev_seconds = paired(
@@ -3471,8 +3783,15 @@ def cmd_race_check(args):
                 dev_score, _, dev_seconds = measure(
                     card["check"], card["runs"], card["timeout"], last_out,
                     card["score"], score_mode(card), env=lane_env, cwd=worktree,
-                    log_path=lane_log, log_prefix="dev    ",
+                    log_path=lane_log, log_prefix="dev    ", meta_out=lane_measure_meta,
                 )
+            try:
+                hc_telemetry.record_run_outputs(
+                    lane_dir, lane_measure_meta.get("run_outputs") or [],
+                    step=0, commit=meta.get("base_commit"), lane=lane,
+                )
+            except Exception:
+                pass
             _append_run_log(lane_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
             val_seconds = 0.0
             if card.get("val"):
@@ -3764,6 +4083,403 @@ def cmd_race_clean(args):
     print(f"Cleaned {len(removed)} race lane(s)" + (f": {', '.join(removed)}" if removed else "."))
 
 
+def cmd_race_graft(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    if card.get("repos"):
+        raise Fail("climb.py race graft currently supports single-repo climbs only.")
+    main_root = repo()
+    lane_a = _validate_lane_name(args.lane_a)
+    lane_b = _validate_lane_name(args.lane_b)
+    if lane_a == lane_b:
+        raise Fail("Pass two distinct lane names to race graft.")
+    dir_a = _lanes_meta_dir(folder) / lane_a
+    dir_b = _lanes_meta_dir(folder) / lane_b
+    meta_a = _read_lane_meta(dir_a)
+    meta_b = _read_lane_meta(dir_b)
+    if meta_a is None:
+        raise Fail(f"No race lane named {lane_a!r} for climb {card['name']}.")
+    if meta_b is None:
+        raise Fail(f"No race lane named {lane_b!r} for climb {card['name']}.")
+
+    for lane_name, ldir, lmeta in ((lane_a, dir_a, meta_a), (lane_b, dir_b, meta_b)):
+        if _effective_lane_status(lmeta) == "running":
+            raise Fail(f"Lane {lane_name!r} is still running a check. Wait for it to finish before grafting.")
+        wt = Path(lmeta["worktree"])
+        pp = ldir / "patch.diff"
+        if wt.is_dir() and dirty([wt]):
+            if card["lock"] and fingerprint(card["lock"], root=wt) != card["fingerprint"]:
+                raise Fail(f"Locked files changed inside lane {lane_name!r}; refusing to graft.")
+            _export_worktree_patch(wt, pp)
+        if not pp.is_file() or pp.stat().st_size == 0:
+            raise Fail(f"Lane {lane_name!r} has an empty patch — nothing to graft.")
+
+    base_txt = (folder / "best.txt").read_text(encoding="utf-8", errors="replace") if (folder / "best.txt").is_file() else ""
+    txt_a = (dir_a / "last.txt").read_text(encoding="utf-8", errors="replace") if (dir_a / "last.txt").is_file() else ""
+    txt_b = (dir_b / "last.txt").read_text(encoding="utf-8", errors="replace") if (dir_b / "last.txt").is_file() else ""
+    comp = hc_archive.analyze_complementarity(base_txt, txt_a, txt_b, card["direction"])
+
+    base_commit = meta_a.get("base_commit") or git("rev-parse", "HEAD", cwd=main_root)
+    wt_root = _lanes_worktrees_root(card)
+    wt_root.mkdir(parents=True, exist_ok=True)
+    graft_wt = wt_root / f"_graft_{lane_a}_{lane_b}_{uuid.uuid4().hex[:6]}"
+    graft_out = _lanes_meta_dir(folder) / f"_graft_{lane_a}_{lane_b}.last.txt"
+    graft_patch = _lanes_meta_dir(folder) / f"_graft_{lane_a}_{lane_b}.diff"
+    git("worktree", "add", "--detach", str(graft_wt), base_commit, cwd=main_root)
+    try:
+        _hydrate_lane_worktree(
+            main_root, card, graft_wt,
+            card.get("race_clone") or [], card.get("race_link") or [], card.get("race_exclude") or [],
+        )
+        for lane_name, patch_file in ((lane_a, dir_a / "patch.diff"), (lane_b, dir_b / "patch.diff")):
+            ap = subprocess.run(
+                ["git", "apply", "--3way", "--whitespace=nowarn", str(patch_file)],
+                cwd=graft_wt, capture_output=True, text=True,
+            )
+            unmerged = subprocess.run(["git", "ls-files", "-u"], cwd=graft_wt, capture_output=True, text=True).stdout.strip()
+            if ap.returncode != 0 or unmerged:
+                raise Fail(
+                    f"Graft conflict applying {lane_name!r} onto {lane_a}+{lane_b}: "
+                    f"{(ap.stderr or ap.stdout or 'merge conflict').strip()}"
+                )
+            git("reset", "-q", cwd=graft_wt)
+        if card["lock"] and fingerprint(card["lock"], root=graft_wt) != card["fingerprint"]:
+            raise Fail("Grafted patches modified locked files.")
+        _export_worktree_patch(graft_wt, graft_patch)
+        graft_env = {"PYTHONDONTWRITEBYTECODE": "1", "HILLCLIMB_LANE": f"graft-{lane_a}-{lane_b}"}
+        score, _, seconds = measure(
+            card["check"], 1, card["timeout"], graft_out, card["score"], score_mode(card),
+            env=graft_env, cwd=graft_wt,
+        )
+        failed = failing_guards(card["guards"], card["timeout"], env=graft_env, cwd=graft_wt)
+        if failed:
+            raise Fail(f"Grafted candidate failed guard: {failed[0]}\n{failed[1]}")
+    finally:
+        _remove_lane_worktree(main_root, graft_wt)
+
+    best = card["best"]["score"]
+    delta = score - best
+    result = {
+        "lane_a": lane_a,
+        "lane_b": lane_b,
+        "score": score,
+        "best": best,
+        "delta": delta,
+        "seconds": round(seconds, 2),
+        "patch": str(graft_patch),
+        "complementarity": comp,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"Graft {lane_a} + {lane_b}: score {number(score)} ({_signed_delta(delta)} vs best {number(best)}, {seconds:.1f}s) "
+            f"| complementary: only_a={len(comp['only_a'])}, only_b={len(comp['only_b'])}, both={len(comp['both'])}"
+        )
+        print(f"Combined patch saved: {graft_patch}")
+
+
+def cmd_archive(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    main_root = repo()
+    archive = hc_archive.load_archive(folder)
+    cells = archive.get("cells") or {}
+    if args.archive_action == "list":
+        if getattr(args, "json", False):
+            print(json.dumps(archive, indent=2))
+            return
+        if not cells:
+            print(f"Archive for {card['name']} is empty.")
+            return
+        print(f"MAP-Elites archive for {card['name']} ({len(cells)} cell(s), direction={card['direction']}):")
+        ordered = sorted(
+            cells.items(),
+            key=lambda kv: (-float(kv[1].get("score", 0.0)) if card["direction"] == "max" else float(kv[1].get("score", 0.0))),
+        )
+        for key, entry in ordered:
+            comp = entry.get("complexity") or {}
+            lines = comp.get("lines", "?")
+            regexes = comp.get("regexes", "?")
+            idea = (entry.get("idea") or "")[:60]
+            print(f"  {key:<24} score={number(entry['score']):>8}  step={entry.get('step', 0):<4}  {lines}L/{regexes}re  {idea}")
+        return
+    if args.archive_action == "checkout":
+        cell = args.cell
+        if cell not in cells:
+            raise Fail(f"Archive cell {cell!r} not found. Available: {', '.join(sorted(cells)) or '(none)'}")
+        if card.get("repos"):
+            raise Fail("archive checkout currently supports single-repo climbs only.")
+        if git("branch", "--show-current", cwd=main_root) != card["branch"]:
+            raise Fail(f"Switch {main_root} to {card['branch']} first.")
+        if dirty([main_root]):
+            raise Fail("Working tree has uncommitted changes. Commit or discard them before archive checkout.")
+        entry = cells[cell]
+        tree_sha = entry.get("tree")
+        if not tree_sha:
+            raise Fail(f"Archive cell {cell!r} is missing a git tree reference.")
+        git("clean", "-fdq", cwd=main_root)
+        git("read-tree", "-u", "--reset", tree_sha, cwd=main_root)
+        git("reset", "-q", cwd=main_root)
+        if card["lock"] and fingerprint(card["lock"], root=main_root) != card["fingerprint"]:
+            undo(card)
+            raise Fail(f"Archive cell {cell!r} conflicts with current locked files; checkout reverted.")
+        print(f"Checked out archive cell {cell!r} (score {number(entry['score'])}, step {entry.get('step', 0)}) into working tree.")
+        return
+
+
+def cmd_attest(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    roots = checkouts(card)
+    cur_branch = git("branch", "--show-current")
+    if cur_branch != card["branch"]:
+        raise Fail(f"Refusing to sign attestation off-branch: current branch is {cur_branch!r}, expected {card['branch']!r}.")
+    if dirty(roots):
+        raise Fail("Refusing to sign attestation on a dirty working tree. Commit or discard uncommitted changes first.")
+    log = rows(folder)
+    holdouts = [r for r in log if r["kind"] == "holdout"]
+    since_h = kept_since_holdout(log)
+    ht_met_now = holdout_reached(card, holdouts, log) if card.get("holdout_target") is not None else None
+    head_sha = git("rev-parse", "HEAD")
+    best_commit = card.get("best", {}).get("commit")
+    head_mismatch = bool(best_commit and head_sha != best_commit)
+
+    # Compute strict integrity flags consistent with cmd_audit --strict
+    leaks = scan_case_id_leaks(card, folder)
+    overfit_warn = holdout_transfer_warning(card, holdouts)
+    low_tr_warn = low_transfer_warning(card, holdouts, min_ratio=LOW_TRANSFER_RATIO)
+    gen_stats = audit_diff_generalization(card)
+    trajectory = holdout_trajectory_introspection(card, holdouts)
+    plateau_warn = trajectory["plateau_warning"]
+    h_gain = (
+        ((holdouts[-1]["score"] - holdouts[0]["score"]) if card["direction"] == "max" else (holdouts[0]["score"] - holdouts[-1]["score"]))
+        if len(holdouts) >= 2
+        else None
+    )
+    win_dev_gain = (card["best"]["score"] - card["baseline"]) if card["direction"] == "max" else (card["baseline"] - card["best"]["score"])
+    if len(holdouts) >= 2:
+        v0, v1 = holdouts[0].get("visible"), holdouts[-1].get("visible")
+        if isinstance(v0, (int, float)) and isinstance(v1, (int, float)) and abs(v1 - v0) > 1e-9:
+            win_dev_gain = (v1 - v0) if card["direction"] == "max" else (v0 - v1)
+    transfer_ratio = round(h_gain / win_dev_gain, 3) if (h_gain is not None and win_dev_gain > 1e-9) else None
+    bloat_warn = (
+        transfer_ratio is not None
+        and transfer_ratio < 0.40
+        and (gen_stats["added_regexes"] >= 12 or gen_stats["added_prod_lines"] >= 1200)
+    )
+    ht_unmet_warn = (card.get("holdout_target") is not None and not ht_met_now)
+    lock_bad = bool(card.get("lock") and fingerprint(card["lock"]) != card.get("fingerprint"))
+    receipt_warn = None
+    vault_dir = _vault_dir_for(card)
+    if vault_dir is not None and holdouts:
+        latest_h = holdouts[-1]
+        ok_rec, rec_reason = hc_sandbox.verify_holdout_receipt(
+            vault_dir=vault_dir,
+            receipt=latest_h.get("receipt"),
+            logged_score=latest_h.get("score"),
+            expected_fingerprint=card.get("fingerprint"),
+            expected_commit=head_sha if since_h == 0 else None,
+        )
+        if not ok_rec:
+            receipt_warn = rec_reason
+
+    strict_findings = []
+    if head_mismatch:
+        strict_findings.append(f"HEAD ({head_sha[:8]}) does not match verified best commit ({best_commit[:8]})")
+    if lock_bad:
+        strict_findings.append("locked files modified")
+    if receipt_warn:
+        strict_findings.append(f"holdout receipt invalid: {receipt_warn}")
+    if leaks:
+        strict_findings.append(f"{len(leaks)} case-ID leak(s)")
+    if ht_unmet_warn:
+        strict_findings.append("holdout target not met")
+    if overfit_warn:
+        strict_findings.append("overfit warning")
+    if not getattr(args, "allow_low_transfer", False):
+        if low_tr_warn:
+            strict_findings.append("low transfer warning")
+        if bloat_warn:
+            strict_findings.append("narrow heuristic bloat warning")
+        if plateau_warn:
+            strict_findings.append("holdout plateau warning")
+
+    try:
+        key = hc_attest.resolve_signing_key(card, key_env=args.key_env, vault_dir=vault_dir)
+    except (ValueError, FileNotFoundError) as exc:
+        raise Fail(str(exc))
+
+    payload = {
+        "repo": repo().name,
+        "climb": card["name"],
+        "branch": card.get("branch"),
+        "commit_sha": head_sha,
+        "base_sha": card.get("start_commit"),
+        "lock_fingerprint": card.get("fingerprint"),
+        "direction": card.get("direction"),
+        "baseline_score": card.get("baseline"),
+        "best_score": card["best"]["score"],
+        "target": card.get("target"),
+        "holdout_score": holdouts[-1]["score"] if holdouts else None,
+        "holdout_target": card.get("holdout_target"),
+        "holdout_target_met": ht_met_now,
+        "kept_since_holdout": since_h,
+        "strict_audit_clean": len(strict_findings) == 0,
+        "audit_findings_count": len(strict_findings),
+        "audit_findings": strict_findings,
+    }
+    signed = hc_attest.sign_attestation(payload, key)
+    out_path = Path(args.out).expanduser().resolve() if args.out else (folder / "attestation.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
+    if getattr(args, "json", False):
+        print(json.dumps(signed, indent=2))
+    else:
+        print(
+            f"Signed attestation written: {out_path} "
+            f"(commit={head_sha[:8]}, best={number(card['best']['score'])}, "
+            f"holdout={number(holdouts[-1]['score']) if holdouts else 'n/a'}, "
+            f"strict_audit_clean={signed['strict_audit_clean']})"
+        )
+
+
+def cmd_telemetry(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    report = hc_telemetry.analyze_telemetry(folder)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return
+    print(f"Telemetry for {card['name']}: {report['total_cases']} case(s), {report['total_records']} record(s)")
+    if report["flaky_cases"]:
+        print("  Flaky (quarantined): " + ", ".join(report["flaky_cases"]))
+    if report["failure_clusters"]:
+        print("  Failure clusters:")
+        for c in report["failure_clusters"]:
+            print(f"    - {c['error_class']}: {c['count']} ({', '.join(c['cases'][:6])})")
+    if report["complementary_lanes"]:
+        print("  Complementary race lanes:")
+        for cl in report["complementary_lanes"]:
+            print(
+                f"    - {cl['lanes'][0]} + {cl['lanes'][1]}: "
+                f"only_a={len(cl['only_a'])}, only_b={len(cl['only_b'])}, combined_fixed={cl['combined_fixed']}"
+            )
+
+
+def cmd_preflight_adversarial(args):
+    report = hc_adversarial.run_adversarial_preflight(
+        args.check,
+        baseline=float(args.baseline),
+        direction=args.direction,
+        timeout=int(args.timeout),
+        cwd=Path.cwd(),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        status = "HARDENED" if report["hardened"] else f"VULNERABLE ({len(report['exploits_found'])} exploit(s))"
+        print(f"Adversarial preflight: {status} ({report['probes_run']} probes vs baseline {number(report['baseline'])})")
+        for exp in report["exploits_found"]:
+            print(f"  EXPLOIT [{exp['probe']}]: {exp['reason']}")
+    if not report["hardened"]:
+        sys.exit(1)
+
+
+def cmd_check_invariance(args):
+    report = hc_adversarial.run_metamorphic_invariance(
+        args.cases,
+        cmd=args.cmd,
+        max_drop=float(args.max_drop),
+        timeout=int(args.timeout),
+        cwd=Path.cwd(),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        status = "INVARIANT" if report["invariant"] else "BRITTLE"
+        print(
+            f"Metamorphic invariance: {status} "
+            f"(base={report['base_accuracy']:.3f}, perturbed={report['perturbed_accuracy']:.3f}, "
+            f"drop={report['drop']:.3f} <= max_drop={report['max_drop']:.3f})"
+        )
+        for f in report["failures"][:8]:
+            print(f"  FAIL {f['case']} [{f['variant']}]: expected={f['expected']!r}, got={f['perturbed_pred']!r}")
+    if not report["invariant"]:
+        sys.exit(1)
+
+
+def cmd_pareto(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    pstate = hc_pareto.load_pareto(folder)
+    if pstate is None:
+        raise Fail(f"Climb {card['name']!r} has no Pareto frontier (initialize with --objectives).")
+    objectives = pstate.get("objectives") or []
+    frontier = pstate.get("frontier") or []
+    if args.pareto_action == "list":
+        if getattr(args, "json", False):
+            print(json.dumps(pstate, indent=2))
+            return
+        print(f"Pareto frontier for {card['name']} ({len(frontier)} point(s), hypervolume={number(pstate['hypervolume'])}):")
+        for pt in sorted(frontier, key=lambda item: int(item.get("step", 0))):
+            vals = hc_pareto.format_values(pt.get("values") or {}, objectives)
+            sha = (pt.get("commit") or "")[:8]
+            idea = (pt.get("idea") or "")[:56]
+            print(f"  step {pt.get('step', 0):<4} {sha:<9} {vals}  | {idea}")
+        return
+    if args.pareto_action == "select":
+        if card.get("repos"):
+            raise Fail("pareto select currently supports single-repo climbs only.")
+        main_root = repo()
+        if git("branch", "--show-current", cwd=main_root) != card["branch"]:
+            raise Fail(f"Switch {main_root} to {card['branch']} first.")
+        if dirty([main_root]):
+            raise Fail("Working tree has uncommitted changes. Commit or discard them before pareto select.")
+        target_sel = str(args.point).strip()
+        match = None
+        for pt in frontier:
+            if str(pt.get("step")) == target_sel or (pt.get("commit") and pt["commit"].startswith(target_sel)):
+                match = pt
+                break
+        if match is None:
+            avail = ", ".join(str(pt.get("step")) for pt in frontier)
+            raise Fail(f"Frontier point {target_sel!r} not found. Available steps: {avail}")
+        ref_tree = match.get("tree") or match.get("commit")
+        if not ref_tree:
+            raise Fail(f"Frontier point step {match.get('step')} has no stored git tree/commit.")
+        git("clean", "-fdq", cwd=main_root)
+        git("read-tree", "-u", "--reset", ref_tree, cwd=main_root)
+        git("reset", "-q", cwd=main_root)
+        if card["lock"] and fingerprint(card["lock"], root=main_root) != card["fingerprint"]:
+            undo(card)
+            raise Fail(f"Frontier point step {match['step']} conflicts with current locked files; selection reverted.")
+        did_commit = False
+        if dirty([main_root]):
+            commit([main_root], f"climb({card['name']}): pareto select step {match['step']}")
+            did_commit = True
+        new_commit = git("rev-parse", "HEAD", cwd=main_root)
+        card["best"]["commit"] = new_commit
+        card["best"]["values"] = match.get("values")
+        save(folder, card)
+        if did_commit:
+            log_now = rows(folder)
+            next_step = sum(1 for r in log_now if r.get("kind") == "step") + 1
+            append(folder, {
+                "kind": "step",
+                "step": next_step,
+                "result": "kept",
+                "score": card["best"]["score"],
+                "values": match.get("values"),
+                "commit": new_commit,
+                "idea": f"pareto select step {match['step']}",
+                "gain": False,
+            })
+        vals = hc_pareto.format_values(match.get("values") or {}, objectives)
+        print(f"Selected Pareto frontier step {match['step']} ({vals}).")
+        return
+
+
 def cmd_race(args):
     dispatch = {
         "start": cmd_race_start,
@@ -3771,6 +4487,7 @@ def cmd_race(args):
         "status": cmd_race_status,
         "promote": cmd_race_promote,
         "clean": cmd_race_clean,
+        "graft": cmd_race_graft,
     }
     dispatch[args.race_action](args)
 
@@ -3795,7 +4512,10 @@ def parse(argv):
                            "number is a failed run and cannot win; failure-count: a successful run with no match counts 0 "
                            "failures, which suits a pytest-style count")
     init.add_argument("--repo", action="append", help="another git checkout the climb edits (repeatable)")
-    init.add_argument("--direction", choices=["max", "min"], required=True)
+    init.add_argument("--direction", choices=["max", "min"], default=None,
+                      help="score direction: max or min (optional when --objectives is provided)")
+    init.add_argument("--objectives",
+                      help="comma-separated multi-objective spec for Pareto hypervolume climbing, e.g. 'accuracy:max,latency_ms:min'")
     init.add_argument("--guard", action="append", help="command that must exit 0 (repeatable)")
     init.add_argument("--target", help="the bar that means done, a number or a factor like 2x")
     init.add_argument("--holdout-target", help="required blind holdout bar (BAR REACHED will NOT fire on dev/selection alone until blind holdout meets this target)")
@@ -3808,6 +4528,26 @@ def parse(argv):
                       help="skip automatic holdout runs on init/try and allow one post-selection holdout read")
     init.add_argument("--holdout-every", type=int,
                       help="auto-run blind holdout checkpoint every N kept steps to catch overfitting mid-climb")
+    init.add_argument("--holdout-vault",
+                      help="external 0700 directory for process-isolated holdout signing key & query budget state")
+    init.add_argument("--holdout-budget", type=int,
+                      help="maximum blind holdout queries allowed across the climb (enforced cryptographically in vault)")
+    init.add_argument("--stat-test", choices=["bootstrap", "permutation"],
+                      help="require paired case-level statistical significance before keeping a gain")
+    init.add_argument("--alpha", type=float, default=0.05,
+                      help="significance threshold for --stat-test (default: 0.05)")
+    init.add_argument("--race-early-stop", action="store_true",
+                      help="F-Race early stopping: halt remaining repeats when a candidate is clearly losing")
+    init.add_argument("--auto-min-gain", action="store_true",
+                      help="auto-calibrate --min-gain floor from baseline repeat noise (2 * noise_std)")
+    init.add_argument("--thresholdout", action="store_true",
+                      help="enable Dwork et al. Thresholdout reusable holdout release")
+    init.add_argument("--thresholdout-tol", type=float, default=0.02,
+                      help="Thresholdout dev-vs-holdout agreement tolerance (default: 0.02)")
+    init.add_argument("--thresholdout-noise", type=float, default=0.01,
+                      help="Thresholdout Laplace noise scale sigma (default: 0.01)")
+    init.add_argument("--prefer-simpler", action="store_true",
+                      help="keep score-tying refactors that strictly reduce production LOC or regex count")
     init.add_argument("--lock", action="append", help="file or folder the climber may not edit")
     init.add_argument("--max-steps", type=int, help="soft limit: past it, steps go on while they still gain")
     init.add_argument("--max-hours", type=float, help="soft limit in hours since init, like --max-steps")
@@ -3935,6 +4675,55 @@ def parse(argv):
     r_clean.add_argument("--all", action="store_true", help="clean all lanes")
     r_clean.add_argument("--worktrees-only", action="store_true", help="remove worktrees but retain lanes/<lane>/ metadata and patches")
     r_clean.add_argument("--force", action="store_true", help="also clean lanes marked running")
+
+    r_graft = race_sub.add_parser("graft", help="crossover-merge two complementary race lanes in an isolated worktree and score the union")
+    r_graft.add_argument("lane_a", help="first race lane name")
+    r_graft.add_argument("lane_b", help="second race lane name")
+    r_graft.add_argument("--name", help="climb name")
+    r_graft.add_argument("--json", action="store_true", help="print structured JSON graft summary")
+
+    arch = sub.add_parser("archive", help="inspect or checkout stepping stones from the MAP-Elites behavioral archive")
+    arch_sub = arch.add_subparsers(dest="archive_action", required=True)
+    arch_list = arch_sub.add_parser("list", help="list archived niche elites")
+    arch_list.add_argument("--name", help="climb name")
+    arch_list.add_argument("--json", action="store_true", help="print JSON archive")
+    arch_co = arch_sub.add_parser("checkout", help="restore an archived stepping-stone cell into the working tree")
+    arch_co.add_argument("cell", help="archive cell key to checkout")
+    arch_co.add_argument("--name", help="climb name")
+
+    pareto = sub.add_parser("pareto", help="inspect or select operating points on the multi-objective Pareto frontier")
+    pareto_sub = pareto.add_subparsers(dest="pareto_action", required=True)
+    p_list = pareto_sub.add_parser("list", help="list non-dominated Pareto frontier points and hypervolume")
+    p_list.add_argument("--name", help="climb name")
+    p_list.add_argument("--json", action="store_true", help="print JSON frontier")
+    p_sel = pareto_sub.add_parser("select", help="restore a frontier operating point by step number or commit prefix")
+    p_sel.add_argument("point", help="frontier step number or commit SHA prefix")
+    p_sel.add_argument("--name", help="climb name")
+
+    adv = sub.add_parser("preflight-adversarial", help="red-team a check command with deterministic exploit payloads before locking it")
+    adv.add_argument("--check", required=True, help="check command to test (reads candidate output on stdin, prints score)")
+    adv.add_argument("--baseline", type=float, required=True, help="baseline score that no exploit payload may meet or beat")
+    adv.add_argument("--direction", choices=["max", "min"], default="max")
+    adv.add_argument("--timeout", type=int, default=30)
+    adv.add_argument("--json", action="store_true", help="print structured JSON report")
+
+    inv = sub.add_parser("check-invariance", help="test candidate accuracy under semantic-preserving metamorphic perturbations")
+    inv.add_argument("--cases", required=True, help="JSON file of benchmark cases [{id, text, options?, expected}]")
+    inv.add_argument("--cmd", required=True, help="candidate command receiving one case JSON on stdin and printing predicted label")
+    inv.add_argument("--max-drop", type=float, default=0.1, help="maximum allowed accuracy drop under perturbation (default: 0.1)")
+    inv.add_argument("--timeout", type=int, default=30)
+    inv.add_argument("--json", action="store_true", help="print structured JSON report")
+
+    tel = sub.add_parser("telemetry", help="inspect structured per-case telemetry, flaky quarantine, failure clusters, and complementary lanes")
+    tel.add_argument("name", nargs="?")
+    tel.add_argument("--json", action="store_true", help="print structured JSON telemetry summary")
+
+    att = sub.add_parser("attest", help="emit an HMAC-SHA256 signed PR attestation (hc-attest/1) for CI verification")
+    att.add_argument("name", nargs="?")
+    att.add_argument("--out", help="destination path for signed attestation JSON (default: .hill-climb/<name>/attestation.json)")
+    att.add_argument("--key-env", default="HILLCLIMB_ATTEST_KEY", help="environment variable holding HMAC signing key")
+    att.add_argument("--allow-low-transfer", action="store_true", help="human-approved override matching audit --allow-low-transfer")
+    att.add_argument("--json", action="store_true", help="print signed attestation JSON to stdout")
     return parser.parse_args(argv)
 
 
@@ -3953,12 +4742,18 @@ def main(argv=None):
                 prev_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _on_signal)
         try:
-            os.chdir(repo())
-            home = Path(".hill-climb/home")
-            if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
-                os.chdir(home.read_text().strip())
-            needs_global_lock = args.command not in ("status", "list", "kits", "audit") and not (
-                args.command == "race" and getattr(args, "race_action", None) in ("check", "status")
+            standalone = args.command in ("preflight-adversarial", "check-invariance")
+            if not standalone:
+                os.chdir(repo())
+                home = Path(".hill-climb/home")
+                if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
+                    os.chdir(home.read_text().strip())
+            needs_global_lock = args.command not in ("status", "list", "kits", "audit", "telemetry", "attest", "preflight-adversarial", "check-invariance") and not (
+                args.command == "race" and getattr(args, "race_action", None) in ("check", "status", "graft")
+            ) and not (
+                args.command == "archive" and getattr(args, "archive_action", None) == "list"
+            ) and not (
+                args.command == "pareto" and getattr(args, "pareto_action", None) == "list"
             )
             held = hold_lock() if needs_global_lock else None
         except Fail as error:
@@ -3968,6 +4763,8 @@ def main(argv=None):
             "init": cmd_init, "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
             "raise": cmd_raise, "relock": cmd_relock, "review": cmd_review, "budget": cmd_budget, "drop": cmd_drop, "list": cmd_list,
             "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse, "check-noise": cmd_check_noise, "audit": cmd_audit, "race": cmd_race,
+            "archive": cmd_archive, "pareto": cmd_pareto, "telemetry": cmd_telemetry, "attest": cmd_attest,
+            "preflight-adversarial": cmd_preflight_adversarial, "check-invariance": cmd_check_invariance,
         }
         try:
             handlers[args.command](args)

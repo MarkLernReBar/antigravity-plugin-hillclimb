@@ -7,7 +7,7 @@ var __export = (target, all) => {
 };
 
 // src/cli.ts
-import { readFileSync as readFileSync7, realpathSync as realpathSync4, writeFileSync as writeFileSync3 } from "node:fs";
+import { readFileSync as readFileSync8, realpathSync as realpathSync4, writeFileSync as writeFileSync4 } from "node:fs";
 import { resolve as resolve7 } from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
@@ -24545,6 +24545,20 @@ function readEngineSource(name) {
   }
   throw new Error(`the bundled engine is missing ${name}; reinstall the plugin`);
 }
+function bundledEngineFiles() {
+  readEngineSource("climb.py");
+  const root = cachedRoot;
+  function collect(relative2) {
+    const entries = readdirSync2(join2(root, relative2), { withFileTypes: true });
+    return entries.sort((a, b2) => a.name.localeCompare(b2.name)).flatMap((entry) => {
+      const path = relative2 ? `${relative2}/${entry.name}` : entry.name;
+      if (entry.isDirectory() && entry.name !== "__pycache__" && !entry.name.startsWith(".")) return collect(path);
+      if (!entry.isFile() || entry.name.startsWith(".") || !entry.name.endsWith(".py")) return [];
+      return [{ path, content: readFileSync2(join2(root, path), "utf8") }];
+    });
+  }
+  return collect("");
+}
 function bundledKitFiles() {
   readEngineSource("climb.py");
   const root = join2(cachedRoot, "..", "kits");
@@ -24770,9 +24784,10 @@ function installEngine(repoPath) {
       warning = `could not write ${layout.excludePath}: ${error62 instanceof Error ? error62.message : String(error62)}`;
     }
   }
-  for (const name of ENGINE_FILES) {
-    writeLocalFile(engineFile(repoPath, name), readEngineSource(name));
-    wrote.push(engineFile(repoPath, name));
+  for (const file2 of bundledEngineFiles()) {
+    const path = joinPath(target, file2.path);
+    writeLocalFile(path, file2.content);
+    wrote.push(path);
   }
   for (const kit of bundledKitFiles()) {
     const path = joinPath(repoPath, ".hill-climb", "kits", kit.path);
@@ -24810,13 +24825,23 @@ function checkEngineDrift(repoPath) {
     };
   }
   try {
-    const bundled = readEngineSource("climb.py").replace(/\r\n/g, "\n");
-    const local = installed.text.replace(/\r\n/g, "\n");
-    if (local === bundled) return { status: "current", hint: null };
-    return {
-      status: "diverged",
-      hint: "Note: .hill-climb/engine/climb.py differs from the bundled Hill Climb plugin engine (may be older or locally patched). Run hillclimb_setup if you want to upgrade it."
-    };
+    const bundledFiles = bundledEngineFiles();
+    for (const file2 of bundledFiles) {
+      const installedFile = readLocalFile(joinPath(engineDir(repoPath), file2.path));
+      if (installedFile.text === null) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/engine/${file2.path} is missing compared to the bundled Hill Climb plugin engine. Run hillclimb_setup to upgrade it.`
+        };
+      }
+      if (installedFile.text.replace(/\r\n/g, "\n") !== file2.content.replace(/\r\n/g, "\n")) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/engine/${file2.path} differs from the bundled Hill Climb plugin engine (may be older or locally patched). Run hillclimb_setup if you want to upgrade it.`
+        };
+      }
+    }
+    return { status: "current", hint: null };
   } catch {
     return { status: "current", hint: null };
   }
@@ -24983,6 +25008,158 @@ function getClimbVerdict(repoPath, name) {
   const summary = summarize(state, 0);
   const line = verdictLine(summary);
   return line === "" ? "CLIMBING" : line;
+}
+function readArchiveSummary(climbDir, direction = "max") {
+  try {
+    const raw = JSON.parse(readFileSync3(joinPath(climbDir, "archive.json"), "utf8"));
+    if (!raw || typeof raw !== "object" || !raw.cells || typeof raw.cells !== "object") return null;
+    const cells = Object.entries(raw.cells).filter(([, v]) => Boolean(v && typeof v === "object")).map(([cell, v]) => {
+      const entry = v;
+      const comp = entry.complexity && typeof entry.complexity === "object" ? entry.complexity : {};
+      return {
+        cell,
+        score: typeof entry.score === "number" && Number.isFinite(entry.score) ? entry.score : 0,
+        step: typeof entry.step === "number" ? entry.step : 0,
+        lines: typeof comp.lines === "number" ? comp.lines : null,
+        regexes: typeof comp.regexes === "number" ? comp.regexes : null,
+        idea: typeof entry.idea === "string" ? redactSecrets(entry.idea) : null
+      };
+    }).sort((a, b2) => (direction === "min" ? a.score - b2.score : b2.score - a.score) || a.cell.localeCompare(b2.cell));
+    return cells.length > 0 ? { cellCount: cells.length, cells } : null;
+  } catch {
+    return null;
+  }
+}
+function readTelemetrySummary(climbDir) {
+  try {
+    const lines = readFileSync3(joinPath(climbDir, "cases.jsonl"), "utf8").split(/\r?\n/);
+    const rows = [];
+    for (const ln of lines) {
+      const t = ln.trim();
+      if (!t) continue;
+      try {
+        const obj = JSON.parse(t);
+        const cid = typeof obj.case_id === "string" ? obj.case_id : typeof obj.case === "string" ? obj.case : "";
+        if (!cid) continue;
+        rows.push({
+          step: typeof obj.step === "number" ? obj.step : 0,
+          caseId: cid,
+          passed: obj.passed === true || obj.passed === 1,
+          score: typeof obj.score === "number" && Number.isFinite(obj.score) ? obj.score : obj.passed ? 1 : 0,
+          errorClass: typeof obj.error_class === "string" && obj.error_class.trim() ? obj.error_class.trim() : null
+        });
+      } catch {
+        continue;
+      }
+    }
+    if (rows.length === 0) return null;
+    const caseIds = /* @__PURE__ */ new Set();
+    const byStepCase = /* @__PURE__ */ new Map();
+    let latestStep = -1;
+    for (const r of rows) {
+      caseIds.add(r.caseId);
+      if (r.step > latestStep) latestStep = r.step;
+      const k = `${r.step}::${r.caseId}`;
+      const list = byStepCase.get(k);
+      if (list) list.push(r);
+      else byStepCase.set(k, [r]);
+    }
+    const flaky = /* @__PURE__ */ new Set();
+    for (const grp of byStepCase.values()) {
+      if (grp.length < 2) continue;
+      const first = grp[0];
+      if (grp.some((g) => g.passed !== first.passed || Math.abs(g.score - first.score) > 1e-9)) {
+        flaky.add(first.caseId);
+      }
+    }
+    const cCases = /* @__PURE__ */ new Map();
+    const cCounts = /* @__PURE__ */ new Map();
+    for (const r of rows.filter((x) => x.step === latestStep)) {
+      if (!r.passed || r.errorClass) {
+        const label = r.errorClass ?? "failed";
+        const s2 = cCases.get(label) ?? /* @__PURE__ */ new Set();
+        s2.add(r.caseId);
+        cCases.set(label, s2);
+        cCounts.set(label, (cCounts.get(label) ?? 0) + 1);
+      }
+    }
+    const failureClusters = [...cCounts.entries()].sort((a, b2) => b2[1] - a[1] || a[0].localeCompare(b2[0])).slice(0, 8).map(([errorClass, count]) => ({
+      errorClass,
+      count,
+      cases: [...cCases.get(errorClass) ?? []].sort()
+    }));
+    return {
+      totalCases: caseIds.size,
+      flakyCases: [...flaky].sort(),
+      failureClusters
+    };
+  } catch {
+    return null;
+  }
+}
+function readAttestationSummary(climbDir) {
+  try {
+    const raw = JSON.parse(readFileSync3(joinPath(climbDir, "attestation.json"), "utf8"));
+    if (!raw || typeof raw !== "object" || raw.schema !== "hc-attest/1") return null;
+    return {
+      commitSha: typeof raw.commit_sha === "string" ? raw.commit_sha : null,
+      strictAuditClean: raw.strict_audit_clean === true,
+      holdoutScore: typeof raw.holdout_score === "number" && Number.isFinite(raw.holdout_score) ? raw.holdout_score : null,
+      issuedAt: typeof raw.issued_at === "number" && Number.isFinite(raw.issued_at) ? raw.issued_at : null
+    };
+  } catch {
+    return null;
+  }
+}
+function readVaultStatus(card, rawRows) {
+  const explicitVault = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0;
+  const budget = typeof card.holdout_budget === "number" && Number.isFinite(card.holdout_budget) ? card.holdout_budget : null;
+  const enabled = explicitVault || budget !== null;
+  const thresholdout = card.thresholdout === true;
+  if (!enabled && !thresholdout) return null;
+  let remaining = budget;
+  for (const r of rawRows) {
+    if (r.kind === "holdout" && r.receipt && typeof r.receipt === "object") {
+      const rem = r.receipt.budget_remaining;
+      if (typeof rem === "number" && Number.isFinite(rem)) remaining = rem;
+    }
+  }
+  return { enabled, budget, remaining, thresholdout };
+}
+function readParetoFront(climbDir) {
+  try {
+    const raw = JSON.parse(readFileSync3(joinPath(climbDir, "pareto.json"), "utf8"));
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.frontier)) return null;
+    const objectives = Array.isArray(raw.objectives) ? raw.objectives.filter((o) => Boolean(o && typeof o === "object")).map((o) => ({
+      name: String(o.name ?? ""),
+      direction: o.direction === "min" ? "min" : "max"
+    })).filter((o) => o.name.length > 0) : [];
+    const frontier = raw.frontier.filter((pt) => Boolean(pt && typeof pt === "object")).map((pt) => {
+      const vals = {};
+      if (pt.values && typeof pt.values === "object") {
+        for (const [k, v] of Object.entries(pt.values)) {
+          if (typeof v === "number" && Number.isFinite(v)) vals[k] = v;
+        }
+      }
+      return {
+        step: typeof pt.step === "number" ? pt.step : 0,
+        commit: typeof pt.commit === "string" ? pt.commit : null,
+        tree: typeof pt.tree === "string" ? pt.tree : null,
+        idea: typeof pt.idea === "string" ? redactSecrets(pt.idea) : null,
+        values: vals
+      };
+    });
+    const reference = {};
+    if (raw.reference && typeof raw.reference === "object") {
+      for (const [k, v] of Object.entries(raw.reference)) {
+        if (typeof v === "number" && Number.isFinite(v)) reference[k] = v;
+      }
+    }
+    const hypervolume = typeof raw.hypervolume === "number" && Number.isFinite(raw.hypervolume) ? raw.hypervolume : 0;
+    return { objectives, reference, hypervolume, frontier };
+  } catch {
+    return null;
+  }
 }
 function statMtimeMs(path) {
   try {
@@ -25636,6 +25813,11 @@ function scanProjectClimbs(repoPath, opts) {
           branchWarning
         },
         breakdown,
+        paretoFront: readParetoFront(climbDir),
+        archiveSummary: readArchiveSummary(climbDir, card.direction),
+        telemetrySummary: readTelemetrySummary(climbDir),
+        vaultStatus: readVaultStatus(card, allRows),
+        attestation: readAttestationSummary(climbDir),
         hasBestOutput,
         hasLastOutput
       });
@@ -26063,10 +26245,10 @@ function repoRecipe(args) {
     // the current holdout score — never the stale baseline on the left of the arrow.
     scorePattern: "Holdout (?:(?:-?[0-9.eE+-]+)\\s*->\\s*)?(-?[0-9.eE+-]+)"
   });
-  const files = ENGINE_FILES.map((name2) => ({
-    path: `.hill-climb/engine/${name2}`,
-    content: readEngineSource(name2),
-    executable: true
+  const files = bundledEngineFiles().map((file2) => ({
+    path: `.hill-climb/engine/${file2.path}`,
+    content: file2.content,
+    executable: file2.path === "climb.py" || file2.path === "judge.py"
   }));
   const commands2 = [rig.preflight, ...rig.check, ...rig.guard, rig.holdout];
   if (commands2.some((command2) => command2?.includes(".hill-climb/kits/"))) {
@@ -32788,6 +32970,404 @@ function ingestAlert(repo, input2) {
   return { projectId: input2.project, key: input2.key, kind, signal: signal2 };
 }
 
+// src/telemetry-store.ts
+import { existsSync as existsSync3, readFileSync as readFileSync7 } from "node:fs";
+import { join as join8 } from "node:path";
+function ensureTelemetryTables(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS hc_case_telemetry (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id TEXT NOT NULL,
+      climb_name TEXT NOT NULL,
+      step INTEGER NOT NULL,
+      run_index INTEGER NOT NULL DEFAULT 0,
+      commit_sha TEXT,
+      case_id TEXT NOT NULL,
+      passed INTEGER NOT NULL,
+      score REAL NOT NULL,
+      latency_ms REAL,
+      error_class TEXT,
+      ts REAL,
+      UNIQUE(project_id, climb_name, step, run_index, case_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_hc_case_telemetry_proj_climb
+      ON hc_case_telemetry (project_id, climb_name, step);
+
+    CREATE TABLE IF NOT EXISTS hc_transfer_memory (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id TEXT NOT NULL,
+      climb_name TEXT NOT NULL,
+      step INTEGER NOT NULL,
+      idea TEXT NOT NULL,
+      files_json TEXT NOT NULL,
+      failure_clusters_json TEXT NOT NULL,
+      dev_delta REAL NOT NULL,
+      holdout_delta REAL NOT NULL,
+      transfer_ratio REAL NOT NULL,
+      transferred_well INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(project_id, climb_name, step)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_hc_transfer_memory_proj
+      ON hc_transfer_memory (project_id, transferred_well DESC, transfer_ratio DESC);
+  `);
+}
+function summarizeRows2(rows) {
+  const byStepCase = /* @__PURE__ */ new Map();
+  let latestStep = -1;
+  for (const r of rows) {
+    if (r.step > latestStep) latestStep = r.step;
+    const key2 = `${r.step}::${r.caseId}`;
+    const list = byStepCase.get(key2);
+    if (list) list.push(r);
+    else byStepCase.set(key2, [r]);
+  }
+  const flakySet = /* @__PURE__ */ new Set();
+  for (const group of byStepCase.values()) {
+    if (group.length < 2) continue;
+    const first = group[0];
+    for (const item of group.slice(1)) {
+      if (item.passed !== first.passed || Math.abs(item.score - first.score) > 1e-9) {
+        flakySet.add(first.caseId);
+        break;
+      }
+    }
+  }
+  const clusterCases = /* @__PURE__ */ new Map();
+  const clusterCounts = /* @__PURE__ */ new Map();
+  const latestRows = latestStep >= 0 ? rows.filter((r) => r.step === latestStep) : [];
+  for (const r of latestRows) {
+    if (!r.passed || r.errorClass) {
+      const label = r.errorClass ?? "failed";
+      const set2 = clusterCases.get(label) ?? /* @__PURE__ */ new Set();
+      set2.add(r.caseId);
+      clusterCases.set(label, set2);
+      clusterCounts.set(label, (clusterCounts.get(label) ?? 0) + 1);
+    }
+  }
+  if (clusterCounts.size === 0) {
+    for (const r of rows) {
+      if (r.errorClass) {
+        const set2 = clusterCases.get(r.errorClass) ?? /* @__PURE__ */ new Set();
+        set2.add(r.caseId);
+        clusterCases.set(r.errorClass, set2);
+        clusterCounts.set(r.errorClass, (clusterCounts.get(r.errorClass) ?? 0) + 1);
+      }
+    }
+  }
+  const failureClusters = [...clusterCounts.entries()].sort((a, b2) => b2[1] - a[1] || a[0].localeCompare(b2[0])).map(([errorClass, count]) => ({
+    errorClass,
+    count,
+    cases: [...clusterCases.get(errorClass) ?? []].sort()
+  }));
+  return {
+    flakyCases: [...flakySet].sort(),
+    failureClusters
+  };
+}
+function parseJsonStringArray(raw) {
+  if (typeof raw !== "string") return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+function createTelemetryStore(db) {
+  ensureTelemetryTables(db);
+  const upsertCase = db.prepare(`
+    INSERT INTO hc_case_telemetry (
+      project_id, climb_name, step, run_index, commit_sha, case_id, passed, score, latency_ms, error_class, ts
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(project_id, climb_name, step, run_index, case_id) DO UPDATE SET
+      commit_sha = excluded.commit_sha,
+      passed = excluded.passed,
+      score = excluded.score,
+      latency_ms = excluded.latency_ms,
+      error_class = excluded.error_class,
+      ts = excluded.ts
+  `);
+  const selectCases = db.prepare(`
+    SELECT step, run_index, commit_sha, case_id, passed, score, latency_ms, error_class, ts
+    FROM hc_case_telemetry
+    WHERE project_id = ? AND climb_name = ?
+    ORDER BY step ASC, run_index ASC, case_id ASC
+  `);
+  const upsertTransfer = db.prepare(`
+    INSERT INTO hc_transfer_memory (
+      project_id, climb_name, step, idea, files_json, failure_clusters_json,
+      dev_delta, holdout_delta, transfer_ratio, transferred_well, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(project_id, climb_name, step) DO UPDATE SET
+      idea = excluded.idea,
+      files_json = excluded.files_json,
+      failure_clusters_json = excluded.failure_clusters_json,
+      dev_delta = excluded.dev_delta,
+      holdout_delta = excluded.holdout_delta,
+      transfer_ratio = excluded.transfer_ratio,
+      transferred_well = excluded.transferred_well,
+      created_at = excluded.created_at
+  `);
+  const selectTransferByProject = db.prepare(`
+    SELECT id, project_id, climb_name, step, idea, files_json, failure_clusters_json,
+           dev_delta, holdout_delta, transfer_ratio, transferred_well, created_at
+    FROM hc_transfer_memory
+    WHERE project_id = ?
+    ORDER BY transferred_well DESC, transfer_ratio DESC, holdout_delta DESC, id DESC
+  `);
+  const selectTransferAll = db.prepare(`
+    SELECT id, project_id, climb_name, step, idea, files_json, failure_clusters_json,
+           dev_delta, holdout_delta, transfer_ratio, transferred_well, created_at
+    FROM hc_transfer_memory
+    ORDER BY transferred_well DESC, transfer_ratio DESC, holdout_delta DESC, id DESC
+  `);
+  function queryCaseTelemetry(projectId, climbName) {
+    const rawRows = selectCases.all(projectId, climbName);
+    const cases = rawRows.map((r) => ({
+      step: Number(r.step ?? 0),
+      runIndex: Number(r.run_index ?? 0),
+      commitSha: typeof r.commit_sha === "string" ? r.commit_sha : null,
+      caseId: String(r.case_id ?? ""),
+      passed: Number(r.passed ?? 0) !== 0,
+      score: Number(r.score ?? 0),
+      latencyMs: typeof r.latency_ms === "number" && Number.isFinite(r.latency_ms) ? r.latency_ms : null,
+      errorClass: typeof r.error_class === "string" && r.error_class.length > 0 ? r.error_class : null,
+      ts: typeof r.ts === "number" && Number.isFinite(r.ts) ? r.ts : null
+    }));
+    const { flakyCases, failureClusters } = summarizeRows2(cases);
+    return { cases, flakyCases, failureClusters };
+  }
+  function syncClimbTelemetry(projectId, repoDir, climbName) {
+    const casesPath = join8(repoDir, ".hill-climb", climbName, "cases.jsonl");
+    let casesIngested = 0;
+    if (existsSync3(casesPath)) {
+      const lines = readFileSync7(casesPath, "utf8").split(/\r?\n/);
+      db.exec("BEGIN");
+      try {
+        for (const rawLine of lines) {
+          const trimmed = rawLine.trim();
+          if (!trimmed) continue;
+          let obj;
+          try {
+            obj = JSON.parse(trimmed);
+          } catch {
+            continue;
+          }
+          const caseId = typeof obj.case_id === "string" ? obj.case_id : typeof obj.case === "string" ? obj.case : "";
+          if (!caseId) continue;
+          const step = typeof obj.step === "number" && Number.isFinite(obj.step) ? Math.trunc(obj.step) : 0;
+          const runIndex = typeof obj.run === "number" && Number.isFinite(obj.run) ? Math.trunc(obj.run) : 0;
+          const commitSha = typeof obj.commit === "string" ? obj.commit : null;
+          const passed = obj.passed === true || obj.passed === 1 ? 1 : 0;
+          const score = typeof obj.score === "number" && Number.isFinite(obj.score) ? obj.score : passed;
+          const latencyMs = typeof obj.latency_ms === "number" && Number.isFinite(obj.latency_ms) ? obj.latency_ms : null;
+          const errorClass = typeof obj.error_class === "string" && obj.error_class.trim().length > 0 ? obj.error_class.trim() : null;
+          const ts = typeof obj.ts === "number" && Number.isFinite(obj.ts) ? obj.ts : null;
+          upsertCase.run(projectId, climbName, step, runIndex, commitSha, caseId, passed, score, latencyMs, errorClass, ts);
+          casesIngested += 1;
+        }
+        db.exec("COMMIT");
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+    }
+    const q = queryCaseTelemetry(projectId, climbName);
+    return {
+      casesIngested,
+      flakyCases: q.flakyCases,
+      failureClusters: q.failureClusters
+    };
+  }
+  function recordTransferEntry(projectId, entry) {
+    const transferredWell = typeof entry.transferredWell === "boolean" ? entry.transferredWell : entry.transferRatio >= 0.3 && entry.holdoutDelta > 0;
+    const createdAt = (/* @__PURE__ */ new Date()).toISOString();
+    upsertTransfer.run(
+      projectId,
+      entry.climbName,
+      Math.trunc(entry.step),
+      entry.idea,
+      JSON.stringify(entry.files ?? []),
+      JSON.stringify(entry.failureClusters ?? []),
+      entry.devDelta,
+      entry.holdoutDelta,
+      entry.transferRatio,
+      transferredWell ? 1 : 0,
+      createdAt
+    );
+    const row = db.prepare(
+      "SELECT id, project_id, climb_name, step, idea, files_json, failure_clusters_json, dev_delta, holdout_delta, transfer_ratio, transferred_well, created_at FROM hc_transfer_memory WHERE project_id = ? AND climb_name = ? AND step = ?"
+    ).get(projectId, entry.climbName, Math.trunc(entry.step));
+    return {
+      id: Number(row.id),
+      projectId: String(row.project_id),
+      climbName: String(row.climb_name),
+      step: Number(row.step),
+      idea: String(row.idea),
+      files: parseJsonStringArray(row.files_json),
+      failureClusters: parseJsonStringArray(row.failure_clusters_json),
+      devDelta: Number(row.dev_delta),
+      holdoutDelta: Number(row.holdout_delta),
+      transferRatio: Number(row.transfer_ratio),
+      transferredWell: Number(row.transferred_well) !== 0,
+      createdAt: String(row.created_at)
+    };
+  }
+  function queryTransferMemory(projectId, query) {
+    const rawRows = projectId === "*" ? selectTransferAll.all() : selectTransferByProject.all(projectId);
+    const all = rawRows.map((row) => ({
+      id: Number(row.id),
+      projectId: String(row.project_id),
+      climbName: String(row.climb_name),
+      step: Number(row.step),
+      idea: String(row.idea),
+      files: parseJsonStringArray(row.files_json),
+      failureClusters: parseJsonStringArray(row.failure_clusters_json),
+      devDelta: Number(row.dev_delta),
+      holdoutDelta: Number(row.holdout_delta),
+      transferRatio: Number(row.transfer_ratio),
+      transferredWell: Number(row.transferred_well) !== 0,
+      createdAt: String(row.created_at)
+    }));
+    const needle = (query ?? "").trim().toLowerCase();
+    if (!needle) return all;
+    const terms = needle.split(/\s+/).filter(Boolean);
+    return all.filter((item) => {
+      const haystack = [
+        item.climbName,
+        item.idea,
+        ...item.files,
+        ...item.failureClusters
+      ].join(" ").toLowerCase();
+      return terms.every((t) => haystack.includes(t));
+    });
+  }
+  return {
+    syncClimbTelemetry,
+    queryCaseTelemetry,
+    recordTransferEntry,
+    queryTransferMemory
+  };
+}
+
+// src/production-feedback.ts
+import { mkdirSync as mkdirSync4, writeFileSync as writeFileSync3 } from "node:fs";
+import { join as join9 } from "node:path";
+var SENSITIVE_KEY_RE = /(?:^|[-_])(?:token|jwt|secret|password|passwd|passphrase|credential|cookie|bearer|auth|authorization|session|signature|sig|private)(?:[-_]|$)|(?:api|access|refresh|client|signing|encryption|private|secret)[-_]?key|(?:session|auth)[-_]?(?:id|header)/i;
+function isSensitiveKey(key2) {
+  const snake = key2.replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2").replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  return SENSITIVE_KEY_RE.test(snake);
+}
+var SECRET_VALUE_PATTERNS = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+  /\b(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi,
+  /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{8,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi
+];
+function redactStringValue(text3) {
+  let out = redactSecrets(text3);
+  for (const re of SECRET_VALUE_PATTERNS) {
+    out = out.replace(re, (_match, proto) => typeof proto === "string" ? `${proto}[REDACTED]@` : "[REDACTED]");
+  }
+  return out;
+}
+function deepRedact(value, depth = 0) {
+  if (depth > 16) return "[TRUNCATED]";
+  if (typeof value === "string") return redactStringValue(value);
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => deepRedact(item, depth + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (isSensitiveKey(k)) {
+      out[k] = "[REDACTED]";
+    } else {
+      out[k] = deepRedact(v, depth + 1);
+    }
+  }
+  return out;
+}
+function safeSegment(raw, fallback) {
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+  return cleaned.length > 0 ? cleaned.slice(0, 80) : fallback;
+}
+function ingestProductionFailure(repo, failure2) {
+  const projectInfo = repo.getProject(failure2.project);
+  if (!projectInfo || !projectInfo.directory) {
+    throw new Error(`Project ${failure2.project} has no registered repository directory`);
+  }
+  const track2 = failure2.track ?? "main";
+  const snapBefore = repo.view(failure2.project, track2);
+  const outcomeNode = snapBefore.outcomes.find((item) => item.key === failure2.outcomeKey);
+  if (!outcomeNode) {
+    throw new Error(`Outcome ${failure2.outcomeKey} not found in project ${failure2.project}`);
+  }
+  const version2 = outcomeNode.version;
+  const criterionIds2 = failure2.criterionIds && failure2.criterionIds.length > 0 ? failure2.criterionIds : outcomeNode.criteria.slice(0, 1).map((c) => c.id);
+  const safeOutcome = safeSegment(failure2.outcomeKey, "outcome");
+  const safeTrace = safeSegment(failure2.traceId, "trace");
+  const regressionsDir = join9(projectInfo.directory, ".hill-climb", "regressions", safeOutcome);
+  mkdirSync4(regressionsDir, { recursive: true });
+  const fixturePath = join9(regressionsDir, `${safeTrace}.json`);
+  const fixturePayload = {
+    schema: "hc-regression-fixture/1",
+    project: failure2.project,
+    outcomeKey: failure2.outcomeKey,
+    criterionIds: criterionIds2,
+    traceId: safeTrace,
+    severity: failure2.severity ?? "error",
+    source: redactStringValue(failure2.source ?? "production"),
+    title: redactStringValue(failure2.title),
+    input: deepRedact(failure2.input),
+    expectedBehavior: redactStringValue(failure2.expectedBehavior),
+    actualError: redactStringValue(failure2.actualError),
+    recordedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  writeFileSync3(fixturePath, JSON.stringify(fixturePayload, null, 2) + "\n", { encoding: "utf8", mode: 384 });
+  const relFixture = `.hill-climb/regressions/${safeOutcome}/${safeTrace}.json`;
+  const evidenceText = [
+    `[${fixturePayload.severity.toUpperCase()}] ${fixturePayload.title}`,
+    `trace=${safeTrace}`,
+    `expected=${fixturePayload.expectedBehavior}`,
+    `actual=${fixturePayload.actualError}`,
+    `fixture=${relFixture}`
+  ].join(" | ");
+  repo.act(
+    failure2.project,
+    {
+      op: "add_evidence",
+      key: failure2.outcomeKey,
+      version: version2,
+      kind: "denies",
+      criterionIds: criterionIds2,
+      track: track2,
+      source: fixturePayload.source,
+      text: evidenceText
+    },
+    { actor: failure2.actor ?? "production-feedback", via: "hook" }
+  );
+  const snapAfter = repo.view(failure2.project, track2);
+  const updated = snapAfter.ranked.find((item) => item.key === failure2.outcomeKey);
+  const outcomeSignal2 = updated?.signal ?? "broken";
+  const outcomeEvidence = snapAfter.evidence.filter((e) => e.key === failure2.outcomeKey);
+  const latestEvidence = outcomeEvidence[outcomeEvidence.length - 1];
+  const evidenceId = latestEvidence?.id ?? `ev-${safeTrace}`;
+  const suggestedGuardCommand = `python3 .hill-climb/engine/climb.py relock --why "lock production regression ${safeTrace}" # lock fixture: ${relFixture}`;
+  return {
+    fixturePath,
+    evidenceId,
+    outcomeSignal: outcomeSignal2,
+    suggestedGuardCommand
+  };
+}
+
 // src/http-server.ts
 import { createServer } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
@@ -32959,6 +33539,25 @@ function startLoopbackServer(repo, opts) {
         sendJson(res, 200, { ok: true, projectId, inbox: repo.view(projectId).inbox });
         return;
       }
+      if (method === "POST" && resource === "failures") {
+        const body = await readJsonBody(req);
+        const result = ingestProductionFailure(repo, {
+          project: projectId,
+          outcomeKey: String(body.outcomeKey ?? body.key ?? ""),
+          criterionIds: Array.isArray(body.criterionIds) ? body.criterionIds.map(String) : void 0,
+          traceId: String(body.traceId ?? `trace-${Date.now()}`),
+          title: String(body.title ?? "Production regression"),
+          input: body.input ?? null,
+          expectedBehavior: String(body.expectedBehavior ?? ""),
+          actualError: String(body.actualError ?? ""),
+          severity: body.severity === "critical" || body.severity === "error" || body.severity === "warning" ? body.severity : "error",
+          source: String(body.source ?? "rest:prod"),
+          track: typeof body.track === "string" ? body.track : "main",
+          actor: "rest-failure"
+        });
+        sendJson(res, 201, result);
+        return;
+      }
       if (method === "POST" && resource === "alerts") {
         const body = await readJsonBody(req);
         const result = ingestAlert(repo, {
@@ -33068,6 +33667,8 @@ Contract tree commands:
   hillclimb export [--project <id>] [--format html|markdown] [--release <name>] [--out <file>]
   hillclimb import [--blueprint <id> | --file <md>] [--project <id>] [--propose] [--apply]
   hillclimb ingest-alert --key <K> --message <msg> --source <src> [--severity error|warning|info] [--project <id>]
+  hillclimb ingest-failure --outcome <K> --trace <id> --title <t> --expected <e> --actual <a> [--input '<json>'] [--source <src>] [--project <id>]
+  hillclimb memory [query] [--project <id>] [--json]
   hillclimb serve [--port 4318] [--token <secret>] [--data-dir <dir>]
 
 CI evidence & equal-budget studies:
@@ -33325,7 +33926,7 @@ async function main() {
         });
         const outPath = str(options.out);
         if (outPath) {
-          writeFileSync3(resolve7(outPath), out.content, "utf8");
+          writeFileSync4(resolve7(outPath), out.content, "utf8");
           console.log(JSON.stringify({ written: resolve7(outPath), format: out.format, outcomes: out.outcomesIncluded }, null, 2));
         } else {
           process.stdout.write(out.content);
@@ -33348,7 +33949,7 @@ async function main() {
         ]);
         const requireApproval = activeRepo.getSetting(project, "requireApprovalForNewOutcomes") === "true";
         const asProposals = bool(options.propose) || requireApproval;
-        const built = bpId ? blueprintActions(bpId, { asProposals, keyPrefix: str(options.prefix), existingKeys }) : parseMarkdownImport(readFileSync7(resolve7(filePath), "utf8"), {
+        const built = bpId ? blueprintActions(bpId, { asProposals, keyPrefix: str(options.prefix), existingKeys }) : parseMarkdownImport(readFileSync8(resolve7(filePath), "utf8"), {
           goalKey: str(options.goal),
           prefix: str(options.prefix),
           asProposals,
@@ -33499,6 +34100,65 @@ async function main() {
         });
         console.log(bool(options.json) ? res.jsonText : res.text);
         return 0;
+      }
+      case "ingest-failure": {
+        const outcomeKey2 = str(options.outcome) ?? str(options.key);
+        const traceId = str(options.trace) ?? `trace-${Date.now()}`;
+        const title = str(options.title);
+        const expectedBehavior = str(options.expected) ?? "";
+        const actualError = str(options.actual) ?? "";
+        if (!outcomeKey2 || !title) {
+          throw new HillClimbError("Pass --outcome <key> and --title <title>.", { code: "missing_failure_args" });
+        }
+        const activeRepo = ensureRepo();
+        const project = activeRepo.resolveProjectId(str(options.project), str(options.dir));
+        let parsedInput = null;
+        const rawInput = str(options.input);
+        if (rawInput) {
+          try {
+            parsedInput = JSON.parse(rawInput);
+          } catch {
+            parsedInput = rawInput;
+          }
+        }
+        const result = ingestProductionFailure(activeRepo, {
+          project,
+          outcomeKey: outcomeKey2,
+          criterionIds: str(options.criteria)?.split(",").map((s2) => s2.trim()).filter(Boolean),
+          traceId,
+          title,
+          input: parsedInput,
+          expectedBehavior,
+          actualError,
+          source: str(options.source) ?? "cli:prod",
+          track: str(options.track),
+          actor: "cli"
+        });
+        console.log(JSON.stringify(result, null, 2));
+        return 0;
+      }
+      case "memory": {
+        const dataDir = str(options["data-dir"]) ?? defaultDataDir();
+        const db = openDatabase(dataDir);
+        try {
+          const tempRepo = createRepository(db);
+          const project = str(options.project) === "*" ? "*" : tempRepo.resolveProjectId(str(options.project), str(options.dir));
+          const store = createTelemetryStore(db);
+          const entries = store.queryTransferMemory(project, positionals.join(" ") || str(options.query));
+          if (bool(options.json)) {
+            console.log(JSON.stringify({ project, entries }, null, 2));
+          } else if (entries.length === 0) {
+            console.log("No transfer memory entries found.");
+          } else {
+            for (const e of entries) {
+              const badge = e.transferredWell ? "GOOD" : "OVERFIT";
+              console.log(`[${badge} ${(e.transferRatio * 100).toFixed(0)}%] ${e.climbName}#${e.step}: ${e.idea} (dev=${e.devDelta}, ho=${e.holdoutDelta})`);
+            }
+          }
+          return 0;
+        } finally {
+          db.close();
+        }
       }
       case "study-report": {
         const res = await runStudyReport({

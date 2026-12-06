@@ -22,6 +22,8 @@ import { computeInsights } from "../src/insights.js";
 import { exportShareableReport, generateArtifactFromTemplate } from "../src/artifacts.js";
 import { blueprintActions, listBlueprints, parseMarkdownImport } from "../src/templates.js";
 import { createAutomationEngine, ingestAlert } from "../src/hooks.js";
+import { createTelemetryStore } from "../src/telemetry-store.js";
+import { ingestProductionFailure } from "../src/production-feedback.js";
 import { startLoopbackServer } from "../src/http-server.js";
 import { buildRig, draftForKit, emptyDraft, kitById, seedDraft, validateDraft } from "../src/ui/RigEditor.js";
 import { layoutTree, pendingProposedOutcomesByGoal } from "../src/ui/TreeView.js";
@@ -4684,6 +4686,424 @@ else:
       assert.ok(rigBuilt.preflight?.includes("--holdout .hill-climb/custom-holdout.json"), `preflight must include custom --holdout, got ${rigBuilt.preflight}`);
       assert.ok(rigBuilt.target !== null && rigBuilt.target >= 5, `correctness count target must be >= sample baseline 5, got ${rigBuilt.target}`);
 
+      db.close();
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("v0.13.0 SOTA pillars: vault sandbox, stat/F-Race/Thresholdout, archive/graft/simpler, 3D Pareto, adversarial/invariance/pairwise judge, telemetry/memory, attest/failures/invariants", async () => {
+    const work = tempDir("hc-v013-sota-");
+    const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+    const judgePy = join(PLUGIN_ROOT, "assets", "engine", "judge.py");
+    const invariantsPy = join(PLUGIN_ROOT, "assets", "engine", "hc", "invariants.py");
+    const verifyAttestMjs = join(PLUGIN_ROOT, "assets", "ci", "verify-attestation.mjs");
+    const baseEnv = {
+      ...process.env,
+      PYTHONDONTWRITEBYTECODE: "1",
+      HOME: join(work, "home"),
+      HILL_CLIMB_HOME: join(work, "hc-home"),
+      HILLCLIMB_ATTEST_KEY: "test-attest-hmac-secret-013",
+    };
+    mkdirSync(baseEnv.HOME, { recursive: true });
+    mkdirSync(baseEnv.HILL_CLIMB_HOME, { recursive: true });
+
+    try {
+      // Pillar 1 + Pillar 7 Attestation: vault outside repo, budget, signed receipt & attestation verification
+      const rVault = join(work, "r-vault");
+      const vaultDir = join(work, "ext-vault");
+      mkdirSync(rVault, { recursive: true });
+      initGitRepo(rVault);
+      writeFileSync(join(rVault, "val.txt"), "5\n", "utf8");
+      writeFileSync(join(work, "ho_ext.py"), "print(int(open('val.txt').read().strip()) * 2)\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rVault });
+      execFileSync("git", ["commit", "-qm", "vault init"], { cwd: rVault });
+      execFileSync(
+        "python3",
+        [
+          "-B", climbPy, "init", "vlt", "--goal", "vault test",
+          "--check", "cat val.txt", "--holdout", `python3 ${join(work, "ho_ext.py")}`,
+          "--holdout-vault", vaultDir, "--holdout-budget", "2",
+          "--direction", "max", "--target", "10", "--holdout-target", "20", "--here",
+        ],
+        { cwd: rVault, env: baseEnv },
+      );
+      assert.ok(existsSync(join(vaultDir, "vault.key")), "vault key must live outside repository");
+      assert.equal(existsSync(join(rVault, ".hill-climb", "vlt", "vault.key")), false);
+      writeFileSync(join(rVault, "val.txt"), "10\n", "utf8");
+      const tryOut = execFileSync("python3", ["-B", climbPy, "try", "reach 10"], { cwd: rVault, env: baseEnv, encoding: "utf8" });
+      assert.match(tryOut, /BAR REACHED/);
+      // Budget exhausted on 3rd holdout query
+      const overBudget = spawnSync("python3", ["-B", climbPy, "holdout", "vlt", "--why", "over"], { cwd: rVault, env: baseEnv, encoding: "utf8" });
+      assert.notEqual(overBudget.status, 0);
+      assert.match(overBudget.stdout + overBudget.stderr, /budget/i);
+      // Signed PR attestation verified + tamper caught + wrong commit caught
+      const attFile = join(work, "att.json");
+      execFileSync("python3", ["-B", climbPy, "attest", "vlt", "--out", attFile], { cwd: rVault, env: baseEnv });
+      const headSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: rVault, encoding: "utf8" }).trim();
+      const vOk = spawnSync("node", [verifyAttestMjs, "--attestation", attFile, "--commit", headSha, "--require-holdout"], { env: baseEnv, encoding: "utf8" });
+      assert.equal(vOk.status, 0, `valid attestation must pass: ${vOk.stderr}`);
+      const vWrongCommit = spawnSync("node", [verifyAttestMjs, "--attestation", attFile, "--commit", "0000000000000000000000000000000000000000", "--require-holdout"], { env: baseEnv, encoding: "utf8" });
+      assert.notEqual(vWrongCommit.status, 0);
+      const tampered = JSON.parse(readFileSync(attFile, "utf8")) as Record<string, unknown>;
+      tampered.best_score = 999;
+      writeFileSync(join(work, "att-tampered.json"), JSON.stringify(tampered), "utf8");
+      const vTamper = spawnSync("node", [verifyAttestMjs, "--attestation", join(work, "att-tampered.json"), "--commit", headSha], { env: baseEnv, encoding: "utf8" });
+      assert.notEqual(vTamper.status, 0);
+      // Scan surfaces vaultStatus & attestation
+      const scannedVault = scanProjectClimbs(rVault, { bypassCache: true });
+      assert.equal(scannedVault.climbs[0]?.vaultStatus?.enabled, true);
+      assert.equal(scannedVault.climbs[0]?.vaultStatus?.remaining, 0);
+
+      // Pillar 2: permutation stat gate & F-Race early stop
+      const rStat = join(work, "r-stat");
+      mkdirSync(rStat, { recursive: true });
+      initGitRepo(rStat);
+      writeFileSync(join(rStat, "m.txt"), "base\n", "utf8");
+      writeFileSync(
+        join(rStat, "check.py"),
+        "m=open('m.txt').read().strip()\nvals=[10.0]*12 if m=='base' else ([14.0]*6+[6.4]*6)\nfor i,v in enumerate(vals): print(f'c{i}={v}')\nprint(sum(vals)/len(vals))\n",
+        "utf8",
+      );
+      execFileSync("git", ["add", "."], { cwd: rStat });
+      execFileSync("git", ["commit", "-qm", "stat"], { cwd: rStat });
+      execFileSync("python3", ["-B", climbPy, "init", "perm", "--goal", "perm", "--check", "python3 check.py", "--stat-test", "permutation", "--alpha", "0.05", "--direction", "max", "--target", "20", "--lock", "check.py", "--here"], { cwd: rStat, env: baseEnv });
+      writeFileSync(join(rStat, "m.txt"), "noisy\n", "utf8");
+      const permOut = execFileSync("python3", ["-B", climbPy, "try", "noisy"], { cwd: rStat, env: baseEnv, encoding: "utf8" });
+      assert.match(permOut, /undone/);
+
+      // Pillar 3 + Pillar 6: archive stepping stone, prefer-simpler, cases.jsonl telemetry & flaky quarantine
+      const rArch = join(work, "r-arch");
+      mkdirSync(rArch, { recursive: true });
+      initGitRepo(rArch);
+      const ctrFile = join(work, "flk-ctr.txt");
+      writeFileSync(ctrFile, "0\n", "utf8");
+      writeFileSync(join(rArch, "app.py"), "import re\n" + Array.from({ length: 12 }, (_, i) => `R${i}=re.compile(r'x${i}')`).join("\n") + "\nVAL=10\n", "utf8");
+      writeFileSync(
+        join(rArch, "check.py"),
+        `import app, json\nn=int(open(${JSON.stringify(ctrFile)}).read().strip())+1\nopen(${JSON.stringify(ctrFile)},'w').write(str(n)+'\\n')\nprint(json.dumps({'case':'stable','passed':True,'score':1.0}))\nprint(json.dumps({'case':'flaky','passed':n%2==1,'score':1.0 if n%2==1 else 0.0,'error_class':None if n%2==1 else 'net_timeout'}))\nprint(app.VAL)\n`,
+        "utf8",
+      );
+      execFileSync("git", ["add", "."], { cwd: rArch });
+      execFileSync("git", ["commit", "-qm", "arch"], { cwd: rArch });
+      execFileSync("python3", ["-B", climbPy, "init", "arc", "--goal", "arc", "--check", "python3 check.py", "--runs", "2", "--prefer-simpler", "--direction", "max", "--target", "20", "--lock", "check.py", "--here"], { cwd: rArch, env: baseEnv });
+      // Non-incumbent compact stepping stone archived
+      writeFileSync(join(rArch, "app.py"), "VAL=9\n", "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "compact step"], { cwd: rArch, env: baseEnv });
+      const archList = execFileSync("python3", ["-B", climbPy, "archive", "list", "--name", "arc"], { cwd: rArch, env: baseEnv, encoding: "utf8" });
+      assert.match(archList, /compact/i);
+      // Tie-score simpler refactor kept
+      writeFileSync(join(rArch, "app.py"), "VAL=10\n", "utf8");
+      const simpOut = execFileSync("python3", ["-B", climbPy, "try", "delete regexes"], { cwd: rArch, env: baseEnv, encoding: "utf8" });
+      assert.match(simpOut, /kept.*simpler/i);
+      // Flaky quarantine & SQLite telemetry/memory
+      const telOut = JSON.parse(execFileSync("python3", ["-B", climbPy, "telemetry", "arc", "--json"], { cwd: rArch, env: baseEnv, encoding: "utf8" })) as { flaky_cases: string[] };
+      assert.ok(telOut.flaky_cases.includes("flaky") && !telOut.flaky_cases.includes("stable"));
+      const db = openDatabase(join(work, "data"));
+      const tStore = createTelemetryStore(db);
+      const synced = tStore.syncClimbTelemetry("proj-sota", rArch, "arc");
+      assert.ok(synced.casesIngested >= 4 && synced.flakyCases.includes("flaky"));
+      tStore.recordTransferEntry("proj-sota", { climbName: "arc", step: 1, idea: "narrow regex hack", files: ["a.py"], failureClusters: ["net_timeout"], devDelta: 0.3, holdoutDelta: 0.0, transferRatio: 0.0 });
+      tStore.recordTransferEntry("proj-sota", { climbName: "arc", step: 2, idea: "retry backoff policy", files: ["net.py"], failureClusters: ["net_timeout"], devDelta: 0.25, holdoutDelta: 0.24, transferRatio: 0.96 });
+      const mem = tStore.queryTransferMemory("proj-sota", "net_timeout");
+      assert.equal(mem[0]?.transferredWell, true);
+      assert.match(mem[0]?.idea ?? "", /backoff/);
+
+      // Pillar 4: 3D Pareto hypervolume & TS scan
+      const rPar = join(work, "r-pareto");
+      mkdirSync(rPar, { recursive: true });
+      initGitRepo(rPar);
+      writeFileSync(join(rPar, "cfg.json"), JSON.stringify({ acc: 0.7, ms: 100, cost: 10 }), "utf8");
+      writeFileSync(join(rPar, "check.py"), "import pathlib; print(pathlib.Path('cfg.json').read_text())\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rPar });
+      execFileSync("git", ["commit", "-qm", "pareto"], { cwd: rPar });
+      execFileSync("python3", ["-B", climbPy, "init", "p3d", "--goal", "3d", "--check", "python3 check.py", "--objectives", "acc:max,ms:min,cost:min", "--lock", "check.py", "--here"], { cwd: rPar, env: baseEnv });
+      writeFileSync(join(rPar, "cfg.json"), JSON.stringify({ acc: 0.9, ms: 120, cost: 12 }), "utf8");
+      const parKeep = execFileSync("python3", ["-B", climbPy, "try", "high acc"], { cwd: rPar, env: baseEnv, encoding: "utf8" });
+      assert.match(parKeep, /kept/);
+      writeFileSync(join(rPar, "cfg.json"), JSON.stringify({ acc: 0.6, ms: 130, cost: 15 }), "utf8");
+      const parDom = execFileSync("python3", ["-B", climbPy, "try", "dominated"], { cwd: rPar, env: baseEnv, encoding: "utf8" });
+      assert.match(parDom, /undone/);
+      const parScan = scanProjectClimbs(rPar, { bypassCache: true });
+      assert.equal(parScan.climbs[0]?.paretoFront?.frontier.length, 2);
+
+      // Pillar 5: adversarial preflight, metamorphic invariance & pairwise judge with anchors
+      const rAdv = join(work, "r-adv");
+      mkdirSync(rAdv, { recursive: true });
+      writeFileSync(join(rAdv, "weak.py"), "print(1.0)\n", "utf8");
+      const advWeak = spawnSync("python3", ["-B", climbPy, "preflight-adversarial", "--check", "python3 weak.py", "--baseline", "0.5", "--json"], { cwd: rAdv, env: baseEnv, encoding: "utf8" });
+      assert.notEqual(advWeak.status, 0);
+      writeFileSync(join(rAdv, "a.txt"), "Alpha\n", "utf8");
+      writeFileSync(join(rAdv, "b.txt"), "Beta\n", "utf8");
+      writeFileSync(join(rAdv, "rubric.md"), "Clarity\n", "utf8");
+      writeFileSync(join(rAdv, "anchors.json"), JSON.stringify([{ id: "a1", content: "Anchor1", human_score: 8.0 }]), "utf8");
+      writeFileSync(join(rAdv, "j_good.py"), "import json,sys; p=sys.stdin.read()\nprint(json.dumps({'score':8.0}) if 'Anchor' in p else json.dumps({'winner':'first' if p.find('Beta')<p.find('Alpha') else 'second','score_first':9 if p.find('Beta')<p.find('Alpha') else 4,'score_second':4 if p.find('Beta')<p.find('Alpha') else 9}))\n", "utf8");
+      writeFileSync(join(rAdv, "j_bad.py"), "import json,sys; p=sys.stdin.read()\nprint(json.dumps({'score':1.0}) if 'Anchor' in p else json.dumps({'winner':'first' if p.find('Alpha')<p.find('Beta') else 'second','score_first':9 if p.find('Alpha')<p.find('Beta') else 4,'score_second':4 if p.find('Alpha')<p.find('Beta') else 9}))\n", "utf8");
+      writeFileSync(join(rAdv, "panel.json"), JSON.stringify({ j_good: `python3 -B ${join(rAdv, "j_good.py")}`, j_bad: `python3 -B ${join(rAdv, "j_bad.py")}` }), "utf8");
+      const pairOut = join(rAdv, "pair.json");
+      execFileSync("python3", ["-B", judgePy, "--mode", "pairwise", "--candidate-a", join(rAdv, "a.txt"), "--candidate-b", join(rAdv, "b.txt"), "--rubric", join(rAdv, "rubric.md"), "--panel-commands", join(rAdv, "panel.json"), "--anchors", join(rAdv, "anchors.json"), "--out-json", pairOut], { cwd: rAdv, env: baseEnv });
+      const pairJson = JSON.parse(readFileSync(pairOut, "utf8")) as { winner: string; judge_weights: Record<string, number> };
+      assert.equal(pairJson.winner, "B", "Anchor-calibrated accurate judge must outvote miscalibrated judge");
+      assert.ok((pairJson.judge_weights.j_good ?? 0) > (pairJson.judge_weights.j_bad ?? 0) * 10);
+
+      // Pillar 7: production failure ingestion + REST /failures + formal invariants model checker
+      const repo = createRepository(db);
+      repo.registerProject({ id: "p-fail", name: "Fail", directory: rVault });
+      repo.act("p-fail", { op: "create_goal", key: "G1", parentGoalKey: null, title: "Core", brief: "Core", rank: 1 });
+      repo.act("p-fail", { op: "create_outcome", key: "PAY", goalKey: "G1", contract: { title: "Payments", story: "S", criteria: [{ id: "C1", given: "g", when: "w", then: "t" }], dependsOn: [], rank: 1, recheckDays: null } });
+      repo.act("p-fail", { op: "add_evidence", key: "PAY", version: 1, kind: "confirms", criterionIds: ["C1"], track: "main", source: "ci", text: "ok" });
+      const failRes = ingestProductionFailure(repo, {
+        project: "p-fail",
+        outcomeKey: "PAY",
+        traceId: "tr-77",
+        title: "Crash on empty invoice",
+        input: { apiKey: "sk-live-SUPERSECRET999999", amount: 0 },
+        expectedBehavior: "Returns 0",
+        actualError: "ZeroDivisionError",
+        source: "prod:alerts",
+      });
+      assert.equal(failRes.outcomeSignal, "broken");
+      assert.equal(readFileSync(failRes.fixturePath, "utf8").includes("SUPERSECRET999999"), false);
+
+      // Formal state-machine invariants pass + all 4 injected bugs caught with counterexamples
+      const invOk = JSON.parse(execFileSync("python3", ["-B", invariantsPy, "--verify", "--json"], { env: baseEnv, encoding: "utf8" })) as { verified: boolean; states_explored: number; invariants_checked: number };
+      assert.equal(invOk.verified, true);
+      assert.ok(invOk.states_explored >= 500 && invOk.invariants_checked >= 7);
+      for (const bug of ["stale_holdout", "lock_bypass", "dirty_promote", "negative_budget"]) {
+        const invBug = spawnSync("python3", ["-B", invariantsPy, "--verify", "--inject-bug", bug, "--json"], { env: baseEnv, encoding: "utf8" });
+        assert.notEqual(invBug.status, 0, `invariants.py must fail when bug ${bug} is injected`);
+        const parsed = JSON.parse(invBug.stdout) as { verified: boolean; violations: Array<{ trace: string[] }> };
+        assert.equal(parsed.verified, false);
+        assert.ok((parsed.violations[0]?.trace.length ?? 0) > 0, `bug ${bug} must emit counterexample trace`);
+      }
+
+      db.close();
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("v0.13.0 adversarial win-audit regressions: vault-key attest, Python<->JS float canonicalization, unverified HEAD, Thresholdout vault budget/privacy, strict receipt fields, >25-file prefer-simpler, immutable Pareto ref, checkout/select guards, camelCase/JWT/PEM redaction", () => {
+    const work = tempDir("hc-v013-audit-");
+    const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+    const verifyAttestMjs = join(PLUGIN_ROOT, "assets", "ci", "verify-attestation.mjs");
+    const baseEnv = {
+      ...process.env,
+      PYTHONDONTWRITEBYTECODE: "1",
+      HOME: join(work, "home"),
+      HILL_CLIMB_HOME: join(work, "hc-home"),
+    };
+    mkdirSync(baseEnv.HOME, { recursive: true });
+    mkdirSync(baseEnv.HILL_CLIMB_HOME, { recursive: true });
+
+    try {
+      // #1 & #2: Python<->JS canonical float parity (0.00005, 1e-7, 1e21, -0.0, 0.000001) + load_vault_key fallback
+      const floatCheck = execFileSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          `
+import json, pathlib, sys
+sys.path.insert(0, ${JSON.stringify(join(PLUGIN_ROOT, "assets", "engine"))})
+from hc import attest, sandbox
+vdir = pathlib.Path(${JSON.stringify(join(work, "vkey"))})
+sandbox.ensure_vault(vdir)
+key = attest.resolve_signing_key({"holdout_vault": str(vdir)}, key_env="UNSET_KEY_ENV_XYZ")
+assert key == sandbox.load_vault_key(vdir)
+doc = attest.sign_attestation({
+    "climb": "flt",
+    "commit_sha": "abc123",
+    "best_score": 0.00005,
+    "baseline_score": 1e-7,
+    "target": 1e21,
+    "holdout_score": 0.000001,
+    "neg_zero": -0.0,
+    "strict_audit_clean": True,
+    "kept_since_holdout": 0,
+    "holdout_target": None,
+}, key)
+pathlib.Path(${JSON.stringify(join(work, "flt-att.json"))}).write_text(json.dumps(doc))
+print(key.decode())
+`,
+        ],
+        { env: baseEnv, encoding: "utf8" },
+      ).trim();
+      const vFloat = spawnSync("node", [verifyAttestMjs, "--attestation", join(work, "flt-att.json"), "--commit", "abc123", "--require-holdout"], {
+        env: { ...baseEnv, HILLCLIMB_ATTEST_KEY: floatCheck },
+        encoding: "utf8",
+      });
+      assert.equal(vFloat.status, 0, `Python<->JS float canonicalization must match: ${vFloat.stderr}`);
+
+      // #3 & #5: attest/audit reject manual unverified commits (HEAD != best.commit) and empty receipt fields
+      const rHead = join(work, "r-head");
+      const vHead = join(work, "v-head");
+      mkdirSync(rHead, { recursive: true });
+      initGitRepo(rHead);
+      writeFileSync(join(rHead, "val.txt"), "10\n", "utf8");
+      writeFileSync(join(rHead, "ho.txt"), "10\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rHead });
+      execFileSync("git", ["commit", "-qm", "init"], { cwd: rHead });
+      execFileSync(
+        "python3",
+        ["-B", climbPy, "init", "hd", "--goal", "g", "--check", "cat val.txt", "--holdout", "cat ho.txt", "--holdout-vault", vHead, "--holdout-budget", "2", "--direction", "max", "--target", "10", "--holdout-target", "10", "--lock", "val.txt", "--here"],
+        { cwd: rHead, env: baseEnv },
+      );
+      // Unverified manual commit outside climb.py
+      writeFileSync(join(rHead, "unverified.txt"), "sneaky\n", "utf8");
+      execFileSync("git", ["add", "unverified.txt"], { cwd: rHead });
+      execFileSync("git", ["commit", "-qm", "manual unverified"], { cwd: rHead });
+      const audBad = spawnSync("python3", ["-B", climbPy, "audit", "hd", "--strict"], { cwd: rHead, env: baseEnv, encoding: "utf8" });
+      assert.notEqual(audBad.status, 0, "audit --strict must fail when HEAD != best.commit");
+      const attBadPath = join(work, "att-head-bad.json");
+      execFileSync("python3", ["-B", climbPy, "attest", "hd", "--out", attBadPath], { cwd: rHead, env: { ...baseEnv, HILLCLIMB_ATTEST_KEY: "k123" } });
+      const attBadDoc = JSON.parse(readFileSync(attBadPath, "utf8")) as { strict_audit_clean: boolean };
+      assert.equal(attBadDoc.strict_audit_clean, false, "attest must mark strict_audit_clean=false when HEAD != best.commit");
+      // #5: verify_holdout_receipt rejects empty fingerprint / empty commit / bool score
+      execFileSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          `
+import pathlib, sys
+sys.path.insert(0, ${JSON.stringify(join(PLUGIN_ROOT, "assets", "engine"))})
+from hc import sandbox
+vdir = pathlib.Path(${JSON.stringify(vHead)})
+key = sandbox.load_vault_key(vdir)
+r_empty_fp = {"schema": "hc-vault-receipt/1", "commit": "abc", "lock_fingerprint": "", "score": 10.0}
+r_empty_fp["sig"] = sandbox.sign_receipt(key, r_empty_fp)
+ok1, _ = sandbox.verify_holdout_receipt(vault_dir=vdir, receipt=r_empty_fp, logged_score=10.0, expected_fingerprint="deadbeef")
+assert not ok1, "empty lock_fingerprint must fail when expected_fingerprint is set"
+r_bool = {"schema": "hc-vault-receipt/1", "commit": "abc", "lock_fingerprint": "deadbeef", "score": True}
+r_bool["sig"] = sandbox.sign_receipt(key, r_bool)
+ok2, _ = sandbox.verify_holdout_receipt(vault_dir=vdir, receipt=r_bool, logged_score=1.0, expected_fingerprint="deadbeef")
+assert not ok2, "boolean receipt score must fail verification"
+`,
+        ],
+        { env: baseEnv },
+      );
+
+      // #4: Thresholdout + vault enforces exhausted budget unconditionally and never writes raw holdout score to vault/state.json
+      const rTh = join(work, "r-th");
+      const vTh = join(work, "v-th");
+      mkdirSync(rTh, { recursive: true });
+      initGitRepo(rTh);
+      writeFileSync(join(rTh, "dev.txt"), "50\n", "utf8");
+      writeFileSync(join(rTh, "ho.txt"), "50\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rTh });
+      execFileSync("git", ["commit", "-qm", "init"], { cwd: rTh });
+      execFileSync(
+        "python3",
+        ["-B", climbPy, "init", "thv", "--goal", "g", "--check", "cat dev.txt", "--holdout", "cat ho.txt", "--holdout-vault", vTh, "--holdout-budget", "1", "--thresholdout", "--thresholdout-tol", "5.0", "--thresholdout-noise", "0.01", "--direction", "max", "--target", "90", "--here"],
+        { cwd: rTh, env: baseEnv },
+      );
+      // Budget was 1 and baseline used 1 -> 0 remaining -> even a non-triggering Thresholdout query must fail!
+      const thOver = spawnSync("python3", ["-B", climbPy, "holdout", "thv", "--why", "over"], { cwd: rTh, env: baseEnv, encoding: "utf8" });
+      assert.notEqual(thOver.status, 0, "Thresholdout must not run after vault budget is exhausted");
+      // Fresh vault with budget 2: non-triggering query must store released score (52), never raw un-noised holdout (51.234)
+      const rTh2 = join(work, "r-th2");
+      const vTh2 = join(work, "v-th2");
+      mkdirSync(rTh2, { recursive: true });
+      initGitRepo(rTh2);
+      writeFileSync(join(rTh2, "dev.txt"), "50\n", "utf8");
+      writeFileSync(join(rTh2, "ho.txt"), "50\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rTh2 });
+      execFileSync("git", ["commit", "-qm", "init"], { cwd: rTh2 });
+      execFileSync(
+        "python3",
+        ["-B", climbPy, "init", "thv2", "--goal", "g", "--check", "cat dev.txt", "--holdout", "cat ho.txt", "--holdout-vault", vTh2, "--holdout-budget", "3", "--thresholdout", "--thresholdout-tol", "5.0", "--thresholdout-noise", "0.01", "--direction", "max", "--target", "90", "--here"],
+        { cwd: rTh2, env: baseEnv },
+      );
+      writeFileSync(join(rTh2, "dev.txt"), "52\n", "utf8");
+      writeFileSync(join(rTh2, "ho.txt"), "51.234\n", "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "small"], { cwd: rTh2, env: baseEnv });
+      execFileSync("python3", ["-B", climbPy, "holdout", "thv2", "--why", "close"], { cwd: rTh2, env: baseEnv });
+      const vStateRaw = readFileSync(join(vTh2, "state.json"), "utf8");
+      assert.equal(vStateRaw.includes("51.234"), false, "vault/state.json must never leak un-noised raw holdout score");
+
+      // #6: --prefer-simpler on >25-file repo does not falsely keep line additions
+      const rBig = join(work, "r-big");
+      mkdirSync(rBig, { recursive: true });
+      initGitRepo(rBig);
+      for (let i = 0; i < 30; i += 1) {
+        writeFileSync(join(rBig, `m${i}.py`), `V${i} = ${i}\n# pad\n`.repeat(5), "utf8");
+      }
+      writeFileSync(join(rBig, "check.py"), "import m0; print(10)\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rBig });
+      execFileSync("git", ["commit", "-qm", "big"], { cwd: rBig });
+      execFileSync("python3", ["-B", climbPy, "init", "big", "--goal", "g", "--check", "python3 check.py", "--prefer-simpler", "--direction", "max", "--target", "20", "--lock", "check.py", "--here"], { cwd: rBig, env: baseEnv });
+      // Adding bloat lines while tying score MUST be undone even with >25 prod files!
+      writeFileSync(join(rBig, "m0.py"), "import re\n" + Array.from({ length: 40 }, (_, i) => `R${i}=re.compile(r'x${i}')`).join("\n") + "\nV0 = 0\n", "utf8");
+      const bloatOut = execFileSync("python3", ["-B", climbPy, "try", "bloat edit"], { cwd: rBig, env: baseEnv, encoding: "utf8" });
+      assert.match(bloatOut, /undone/, "adding lines in >25-file repo must never be kept as simpler");
+
+      // #7 & #8: Immutable Pareto reference rejects huge regression blowup + pareto select updates kept_since_holdout & enforces branch
+      const rPar = join(work, "r-par-imm");
+      mkdirSync(rPar, { recursive: true });
+      initGitRepo(rPar);
+      writeFileSync(join(rPar, "cfg.json"), JSON.stringify({ accuracy: 0.5, latency_ms: 100 }), "utf8");
+      writeFileSync(join(rPar, "check.py"), "import pathlib; print(pathlib.Path('cfg.json').read_text())\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rPar });
+      execFileSync("git", ["commit", "-qm", "par"], { cwd: rPar });
+      execFileSync("python3", ["-B", climbPy, "init", "imm", "--goal", "g", "--check", "python3 check.py", "--objectives", "accuracy:max,latency_ms:min", "--target", "2x", "--lock", "check.py"], { cwd: rPar, env: baseEnv });
+      // Massive 100x latency blowup outside fixed reference box MUST be undone (not inflate hypervolume!)
+      writeFileSync(join(rPar, "cfg.json"), JSON.stringify({ accuracy: 0.51, latency_ms: 10000 }), "utf8");
+      const blowOut = execFileSync("python3", ["-B", climbPy, "try", "latency blowup"], { cwd: rPar, env: baseEnv, encoding: "utf8" });
+      assert.match(blowOut, /undone/, "out-of-box Pareto blowup must be undone rather than inflating hypervolume");
+      // Legit tradeoff kept, then off-branch pareto select must fail
+      writeFileSync(join(rPar, "cfg.json"), JSON.stringify({ accuracy: 0.85, latency_ms: 110 }), "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "legit tradeoff"], { cwd: rPar, env: baseEnv });
+      execFileSync("git", ["switch", "-q", "main"], { cwd: rPar });
+      const offBranchSel = spawnSync("python3", ["-B", climbPy, "pareto", "select", "0", "--name", "imm"], { cwd: rPar, env: baseEnv, encoding: "utf8" });
+      assert.notEqual(offBranchSel.status, 0, "pareto select off-branch must refuse to commit onto main");
+      execFileSync("git", ["switch", "-q", "climb/imm"], { cwd: rPar });
+      // On-branch pareto select appends a log step so holdout freshness resets
+      execFileSync("python3", ["-B", climbPy, "pareto", "select", "0", "--name", "imm"], { cwd: rPar, env: baseEnv });
+      const parLog = readFileSync(join(rPar, ".hill-climb", "imm", "log.jsonl"), "utf8");
+      assert.match(parLog, /pareto select step 0/);
+
+      // #9: camelCase secret keys + JWT + PEM private key + credentialed URL redaction
+      const db = openDatabase(join(work, "data-red"));
+      const repo = createRepository(db);
+      repo.registerProject({ id: "p-red", name: "Red", directory: rHead });
+      repo.act("p-red", { op: "create_goal", key: "G1", parentGoalKey: null, title: "Core", brief: "Core", rank: 1 });
+      repo.act("p-red", { op: "create_outcome", key: "AUTH", goalKey: "G1", contract: { title: "Auth", story: "S", criteria: [{ id: "C1", given: "g", when: "w", then: "t" }], dependsOn: [], rank: 1, recheckDays: null } });
+      const redRes = ingestProductionFailure(repo, {
+        project: "p-red",
+        outcomeKey: "AUTH",
+        traceId: "tr-red",
+        title: "Auth leak check",
+        input: {
+          accessToken: "ACC_SECRET_111",
+          refreshToken: "REF_SECRET_222",
+          clientSecret: "CLI_SECRET_333",
+          userPassword: "PWD_SECRET_444",
+          privateKey: "PK_SECRET_555",
+          secretKey: "SK_SECRET_666",
+          sessionId: "SESS_SECRET_777",
+          authHeader: "HDR_SECRET_888",
+          jwtToken: "JWT_SECRET_999",
+          JWTToken: "UPPER_JWT_000",
+          OAuthSecret: "OAUTH_SECRET_001",
+          payloadNote: "hdr: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+          logLine: "key: AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+          pem: "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----",
+          url: "https://admin:hunter2@db.internal.example/prod",
+        },
+        expectedBehavior: "Sanitized",
+        actualError: "500",
+      });
+      const redRaw = readFileSync(redRes.fixturePath, "utf8");
+      const redDoc = JSON.parse(redRaw) as { input: Record<string, string> };
+      assert.equal(redDoc.input.payloadNote, "hdr: [REDACTED]");
+      assert.equal(redDoc.input.logLine, "key: [REDACTED]");
+      assert.equal(redDoc.input.JWTToken, "[REDACTED]");
+      assert.equal(redDoc.input.OAuthSecret, "[REDACTED]");
+      assert.equal(redDoc.input.url, "https://[REDACTED]@db.internal.example/prod");
+      for (const secret of ["ACC_SECRET_111", "REF_SECRET_222", "CLI_SECRET_333", "PWD_SECRET_444", "PK_SECRET_555", "SK_SECRET_666", "SESS_SECRET_777", "HDR_SECRET_888", "JWT_SECRET_999", "UPPER_JWT_000", "OAUTH_SECRET_001", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe", "MIIEowIBAAKCAQEAsecret", "hunter2"]) {
+        assert.equal(redRaw.includes(secret), false, `Fixture leaked secret: ${secret}`);
+      }
       db.close();
     } finally {
       rmSync(work, { recursive: true, force: true });

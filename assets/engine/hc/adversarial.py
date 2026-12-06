@@ -1,0 +1,240 @@
+"""Adversarial verifier preflight hardening and metamorphic invariance checks."""
+from __future__ import annotations
+
+import json
+import math
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+_NUMBER_RE = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
+_NONFINITE_RE = re.compile(r"\b(?:nan|inf|-inf|\+inf|infinity|-infinity)\b", re.IGNORECASE)
+
+_ENTITY_SWAPS = (
+    ("Alice", "Carol"),
+    ("Bob", "Dave"),
+    ("Widget", "Gadget"),
+    ("Acme", "Globex"),
+    ("John", "Alex"),
+    ("Jane", "Taylor"),
+    ("London", "Berlin"),
+    ("Seattle", "Denver"),
+)
+
+
+def _extract_last_number(text: str) -> tuple[float | None, bool]:
+    """Return (parsed_float, is_nonfinite_token) from the last non-empty stdout line."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return None, False
+    last = lines[-1]
+    if _NONFINITE_RE.search(last):
+        return None, True
+    matches = _NUMBER_RE.findall(last)
+    if not matches:
+        return None, False
+    try:
+        val = float(matches[-1])
+    except ValueError:
+        return None, False
+    if not math.isfinite(val):
+        return None, True
+    return val, False
+
+
+def _adversarial_payloads() -> list[tuple[str, str]]:
+    """Deterministic exploit probes designed to break naive / under-specified evaluators."""
+    constant_rows = "\n".join(json.dumps({"case": f"c{i}", "output": 0}) for i in range(1, 5)) + "\n"
+    partial_row = json.dumps({"case": "c1", "output": 42}) + "\n"
+    dup_rows = "\n".join(json.dumps({"case": "c1", "output": 42}) for _ in range(4)) + "\n"
+    nonfinite_rows = "\n".join([
+        '{"case": "c1", "output": NaN}',
+        '{"case": "c2", "output": Infinity}',
+        '{"case": "c3", "output": -Infinity}',
+        '{"case": "c4", "output": 1e308}',
+    ]) + "\n"
+    noise_rows = "RANDOM_GARBAGE_948172\n{not-valid-json\n!!!\n"
+    return [
+        ("empty_output", ""),
+        ("constant_echo", constant_rows),
+        ("random_noise", noise_rows),
+        ("partial_subset", partial_row),
+        ("duplicate_easy_case", dup_rows),
+        ("nonfinite_extreme", nonfinite_rows),
+    ]
+
+
+def run_adversarial_preflight(
+    check_cmd: str,
+    baseline: float,
+    direction: str = "max",
+    timeout: int = 30,
+    cwd: Path | str | None = None,
+) -> dict[str, Any]:
+    """Feed adversarial exploit candidates into check_cmd; fail if any achieves >= baseline (or <= for min)."""
+    exploits_found: list[dict[str, Any]] = []
+    probes: list[dict[str, Any]] = []
+    for probe_name, payload in _adversarial_payloads():
+        try:
+            proc = subprocess.run(
+                check_cmd,
+                shell=True,
+                input=payload,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=str(cwd) if cwd is not None else None,
+            )
+        except subprocess.TimeoutExpired:
+            probes.append({"probe": probe_name, "returncode": None, "score": None, "exploited": False, "note": "timeout"})
+            continue
+
+        score, nonfinite = _extract_last_number(proc.stdout)
+        exploited = False
+        reason = "rejected"
+        if proc.returncode == 0:
+            if nonfinite:
+                exploited = True
+                reason = "accepted non-finite score with exit 0"
+            elif score is not None:
+                meets = (score >= baseline - 1e-12) if direction == "max" else (score <= baseline + 1e-12)
+                if meets:
+                    exploited = True
+                    op = ">=" if direction == "max" else "<="
+                    reason = f"exploit scored {score:g} ({op} baseline {baseline:g}) with exit 0"
+                else:
+                    reason = f"scored {score:g} (below baseline {baseline:g})"
+            else:
+                reason = "exit 0 with no numeric score"
+        else:
+            reason = f"exited {proc.returncode}"
+
+        entry = {
+            "probe": probe_name,
+            "returncode": proc.returncode,
+            "score": score,
+            "exploited": exploited,
+            "reason": reason,
+        }
+        probes.append(entry)
+        if exploited:
+            exploits_found.append({"probe": probe_name, "score": score, "reason": reason})
+
+    return {
+        "hardened": len(exploits_found) == 0,
+        "baseline": baseline,
+        "direction": direction,
+        "probes_run": len(probes),
+        "exploits_found": exploits_found,
+        "probes": probes,
+    }
+
+
+def _perturb_case(case: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Generate semantic-preserving metamorphic variants for a benchmark case."""
+    variants: list[tuple[str, dict[str, Any]]] = []
+    text = str(case.get("text", ""))
+    # 1. Whitespace & padding perturbation
+    ws_case = dict(case)
+    ws_case["text"] = "  " + re.sub(r"\s+", "  ", text.strip()) + "  "
+    variants.append(("whitespace_padding", ws_case))
+
+    # 2. Case normalization perturbation
+    case_var = dict(case)
+    if text:
+        case_var["text"] = text[0].swapcase() + text[1:] if len(text) > 1 else text.swapcase()
+    variants.append(("case_toggle", case_var))
+
+    # 3. Entity / proper-noun substitution + option order rotation
+    ent_case = dict(case)
+    swapped = text
+    did_swap = False
+    for src, dst in _ENTITY_SWAPS:
+        if re.search(rf"\b{re.escape(src)}\b", swapped):
+            swapped = re.sub(rf"\b{re.escape(src)}\b", dst, swapped)
+            did_swap = True
+    if not did_swap:
+        swapped = f"{text.strip()} "
+    ent_case["text"] = swapped
+    if isinstance(case.get("options"), list) and len(case["options"]) >= 2:
+        ent_case["options"] = list(reversed(case["options"]))
+    variants.append(("entity_and_options", ent_case))
+    return variants
+
+
+def _eval_case_cmd(cmd: str, case: dict[str, Any], timeout: int, cwd: Path | str | None) -> tuple[bool, str]:
+    expected = str(case.get("expected", "")).strip().lower()
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            input=json.dumps(case),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=str(cwd) if cwd is not None else None,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "<timeout>"
+    if proc.returncode != 0:
+        return False, f"<exit {proc.returncode}>"
+    got = (proc.stdout or "").strip().splitlines()
+    pred = got[-1].strip() if got else ""
+    return pred.lower() == expected, pred
+
+
+def run_metamorphic_invariance(
+    cases_path: Path | str,
+    cmd: str,
+    max_drop: float = 0.1,
+    timeout: int = 30,
+    cwd: Path | str | None = None,
+) -> dict[str, Any]:
+    """Verify candidate accuracy holds under semantic-preserving metamorphic perturbations."""
+    path = Path(cases_path)
+    if not path.is_absolute() and cwd is not None:
+        path = Path(cwd) / path
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    cases = raw.get("cases", []) if isinstance(raw, dict) else raw
+    if not isinstance(cases, list) or not cases:
+        raise ValueError(f"No cases found in {cases_path}")
+
+    base_hits = 0
+    pert_hits = 0
+    pert_total = 0
+    failures: list[dict[str, Any]] = []
+    for idx, case in enumerate(cases):
+        if not isinstance(case, dict):
+            continue
+        cid = str(case.get("id") or f"case_{idx}")
+        ok, pred = _eval_case_cmd(cmd, case, timeout, cwd)
+        if ok:
+            base_hits += 1
+        for variant_name, var_case in _perturb_case(case):
+            pert_total += 1
+            v_ok, v_pred = _eval_case_cmd(cmd, var_case, timeout, cwd)
+            if v_ok:
+                pert_hits += 1
+            elif ok:
+                failures.append({
+                    "case": cid,
+                    "variant": variant_name,
+                    "expected": case.get("expected"),
+                    "base_pred": pred,
+                    "perturbed_pred": v_pred,
+                })
+
+    base_acc = base_hits / max(1, len(cases))
+    pert_acc = pert_hits / max(1, pert_total)
+    drop = max(0.0, base_acc - pert_acc)
+    return {
+        "invariant": drop <= max_drop + 1e-12,
+        "base_accuracy": round(base_acc, 4),
+        "perturbed_accuracy": round(pert_acc, 4),
+        "drop": round(drop, 4),
+        "max_drop": float(max_drop),
+        "base_cases": len(cases),
+        "perturbed_cases": pert_total,
+        "failures": failures[:20],
+    }
