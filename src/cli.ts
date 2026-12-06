@@ -597,10 +597,10 @@ async function main(): Promise<number> {
       }
       case "memory": {
         const dataDir = str(options["data-dir"]) ?? defaultDataDir();
-        const activeRepo = ensureRepo();
-        const project = str(options.project) === "*" ? "*" : activeRepo.resolveProjectId(str(options.project), str(options.dir));
         const db = openDatabase(dataDir);
         try {
+          const tempRepo = createRepository(db);
+          const project = str(options.project) === "*" ? "*" : tempRepo.resolveProjectId(str(options.project), str(options.dir));
           const store = createTelemetryStore(db);
           const entries = store.queryTransferMemory(project, positionals.join(" ") || str(options.query));
           if (bool(options.json)) {

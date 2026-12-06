@@ -336,13 +336,23 @@ export function checkEngineDrift(repoPath: string): {
     };
   }
   try {
-    const bundled = readEngineSource("climb.py").replace(/\r\n/g, "\n");
-    const local = installed.text.replace(/\r\n/g, "\n");
-    if (local === bundled) return { status: "current", hint: null };
-    return {
-      status: "diverged",
-      hint: "Note: .hill-climb/engine/climb.py differs from the bundled Hill Climb plugin engine (may be older or locally patched). Run hillclimb_setup if you want to upgrade it.",
-    };
+    const bundledFiles = bundledEngineFiles();
+    for (const file of bundledFiles) {
+      const installedFile = readLocalFile(joinPath(engineDir(repoPath), file.path));
+      if (installedFile.text === null) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/engine/${file.path} is missing compared to the bundled Hill Climb plugin engine. Run hillclimb_setup to upgrade it.`,
+        };
+      }
+      if (installedFile.text.replace(/\r\n/g, "\n") !== file.content.replace(/\r\n/g, "\n")) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/engine/${file.path} differs from the bundled Hill Climb plugin engine (may be older or locally patched). Run hillclimb_setup if you want to upgrade it.`,
+        };
+      }
+    }
+    return { status: "current", hint: null };
   } catch {
     return { status: "current", hint: null };
   }
@@ -722,7 +732,7 @@ export interface ScannedProjectClimbs {
   warnings: string[];
 }
 
-function readArchiveSummary(climbDir: string): ScannedArchiveSummary | null {
+function readArchiveSummary(climbDir: string, direction: "min" | "max" = "max"): ScannedArchiveSummary | null {
   try {
     const raw = JSON.parse(readFileSync(joinPath(climbDir, "archive.json"), "utf8")) as Record<string, unknown>;
     if (!raw || typeof raw !== "object" || !raw.cells || typeof raw.cells !== "object") return null;
@@ -740,7 +750,7 @@ function readArchiveSummary(climbDir: string): ScannedArchiveSummary | null {
           idea: typeof entry.idea === "string" ? redactSecrets(entry.idea) : null,
         };
       })
-      .sort((a, b) => b.score - a.score || a.cell.localeCompare(b.cell));
+      .sort((a, b) => (direction === "min" ? a.score - b.score : b.score - a.score) || a.cell.localeCompare(b.cell));
     return cells.length > 0 ? { cellCount: cells.length, cells } : null;
   } catch {
     return null;
@@ -834,10 +844,11 @@ function readAttestationSummary(climbDir: string): ScannedAttestationSummary | n
 }
 
 function readVaultStatus(card: Record<string, unknown>, rawRows: Array<Record<string, unknown>>): ScannedVaultStatus | null {
-  const vault = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0;
+  const explicitVault = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0;
   const budget = typeof card.holdout_budget === "number" && Number.isFinite(card.holdout_budget) ? card.holdout_budget : null;
+  const enabled = explicitVault || budget !== null;
   const thresholdout = card.thresholdout === true;
-  if (!vault && budget === null && !thresholdout) return null;
+  if (!enabled && !thresholdout) return null;
   let remaining: number | null = budget;
   for (const r of rawRows) {
     if (r.kind === "holdout" && r.receipt && typeof r.receipt === "object") {
@@ -845,7 +856,7 @@ function readVaultStatus(card: Record<string, unknown>, rawRows: Array<Record<st
       if (typeof rem === "number" && Number.isFinite(rem)) remaining = rem;
     }
   }
-  return { enabled: vault, budget, remaining, thresholdout };
+  return { enabled, budget, remaining, thresholdout };
 }
 
 function readParetoFront(climbDir: string): ScannedParetoFront | null {
@@ -1658,7 +1669,7 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         },
         breakdown,
         paretoFront: readParetoFront(climbDir),
-        archiveSummary: readArchiveSummary(climbDir),
+        archiveSummary: readArchiveSummary(climbDir, card.direction),
         telemetrySummary: readTelemetrySummary(climbDir),
         vaultStatus: readVaultStatus(card as unknown as Record<string, unknown>, allRows as unknown as Array<Record<string, unknown>>),
         attestation: readAttestationSummary(climbDir),

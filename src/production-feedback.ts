@@ -26,9 +26,17 @@ export interface ProductionFailureResult {
 }
 
 const SENSITIVE_KEY_RE =
-  /(?:^|[-_])(?:token|secret|password|passwd|passphrase|credential|cookie|bearer|auth|authorization|session|signature|sig|private)(?:[-_]|$)|(?:api|access|refresh|client|signing|encryption)[-_]?key/i;
+  /(?:^|[-_])(?:token|jwt|secret|password|passwd|passphrase|credential|cookie|bearer|auth|authorization|session|signature|sig|private)(?:[-_]|$)|(?:api|access|refresh|client|signing|encryption|private|secret)[-_]?key|(?:session|auth)[-_]?(?:id|header)/i;
+
+function isSensitiveKey(key: string): boolean {
+  const snake = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  return SENSITIVE_KEY_RE.test(snake);
+}
 
 const SECRET_VALUE_PATTERNS: RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+  /\b(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi,
   /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{8,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g,
@@ -40,7 +48,7 @@ const SECRET_VALUE_PATTERNS: RegExp[] = [
 function redactStringValue(text: string): string {
   let out = redactSecrets(text);
   for (const re of SECRET_VALUE_PATTERNS) {
-    out = out.replace(re, "[REDACTED]");
+    out = out.replace(re, (match, proto?: string) => (proto ? `${proto}[REDACTED]@` : "[REDACTED]"));
   }
   return out;
 }
@@ -52,7 +60,7 @@ function deepRedact(value: unknown, depth = 0): unknown {
   if (Array.isArray(value)) return value.map((item) => deepRedact(item, depth + 1));
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (SENSITIVE_KEY_RE.test(k)) {
+    if (isSensitiveKey(k)) {
       out[k] = "[REDACTED]";
     } else {
       out[k] = deepRedact(v, depth + 1);

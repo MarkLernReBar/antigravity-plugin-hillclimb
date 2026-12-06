@@ -19,8 +19,10 @@ jobs:
       - name: Verify signed Hill Climb attestation
         env:
           HILLCLIMB_ATTEST_KEY: ${{ secrets.HILLCLIMB_ATTEST_KEY }}
+          HILLCLIMB_ATTESTATION_PATH: ${{ vars.HILLCLIMB_ATTESTATION_PATH || 'hillclimb-attestation.json' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           node assets/ci/verify-attestation.mjs \
-            --attestation "${{ vars.HILLCLIMB_ATTESTATION_PATH || '.hill-climb/attestation.json' }}" \
-            --commit "${{ github.event.pull_request.head.sha }}" \
+            --attestation "$HILLCLIMB_ATTESTATION_PATH" \
+            --commit "$PR_HEAD_SHA" \
             --require-holdout

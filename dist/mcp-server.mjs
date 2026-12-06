@@ -42572,13 +42572,23 @@ function checkEngineDrift(repoPath) {
     };
   }
   try {
-    const bundled = readEngineSource("climb.py").replace(/\r\n/g, "\n");
-    const local = installed.text.replace(/\r\n/g, "\n");
-    if (local === bundled) return { status: "current", hint: null };
-    return {
-      status: "diverged",
-      hint: "Note: .hill-climb/engine/climb.py differs from the bundled Hill Climb plugin engine (may be older or locally patched). Run hillclimb_setup if you want to upgrade it."
-    };
+    const bundledFiles = bundledEngineFiles();
+    for (const file2 of bundledFiles) {
+      const installedFile = readLocalFile(joinPath(engineDir(repoPath), file2.path));
+      if (installedFile.text === null) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/engine/${file2.path} is missing compared to the bundled Hill Climb plugin engine. Run hillclimb_setup to upgrade it.`
+        };
+      }
+      if (installedFile.text.replace(/\r\n/g, "\n") !== file2.content.replace(/\r\n/g, "\n")) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/engine/${file2.path} differs from the bundled Hill Climb plugin engine (may be older or locally patched). Run hillclimb_setup if you want to upgrade it.`
+        };
+      }
+    }
+    return { status: "current", hint: null };
   } catch {
     return { status: "current", hint: null };
   }
@@ -42746,7 +42756,7 @@ function getClimbVerdict(repoPath, name) {
   const line = verdictLine(summary);
   return line === "" ? "CLIMBING" : line;
 }
-function readArchiveSummary(climbDir) {
+function readArchiveSummary(climbDir, direction = "max") {
   try {
     const raw = JSON.parse(readFileSync3(joinPath(climbDir, "archive.json"), "utf8"));
     if (!raw || typeof raw !== "object" || !raw.cells || typeof raw.cells !== "object") return null;
@@ -42761,7 +42771,7 @@ function readArchiveSummary(climbDir) {
         regexes: typeof comp.regexes === "number" ? comp.regexes : null,
         idea: typeof entry.idea === "string" ? redactSecrets(entry.idea) : null
       };
-    }).sort((a, b2) => b2.score - a.score || a.cell.localeCompare(b2.cell));
+    }).sort((a, b2) => (direction === "min" ? a.score - b2.score : b2.score - a.score) || a.cell.localeCompare(b2.cell));
     return cells.length > 0 ? { cellCount: cells.length, cells } : null;
   } catch {
     return null;
@@ -42849,10 +42859,11 @@ function readAttestationSummary(climbDir) {
   }
 }
 function readVaultStatus(card, rawRows) {
-  const vault = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0;
+  const explicitVault = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0;
   const budget = typeof card.holdout_budget === "number" && Number.isFinite(card.holdout_budget) ? card.holdout_budget : null;
+  const enabled = explicitVault || budget !== null;
   const thresholdout = card.thresholdout === true;
-  if (!vault && budget === null && !thresholdout) return null;
+  if (!enabled && !thresholdout) return null;
   let remaining = budget;
   for (const r2 of rawRows) {
     if (r2.kind === "holdout" && r2.receipt && typeof r2.receipt === "object") {
@@ -42860,7 +42871,7 @@ function readVaultStatus(card, rawRows) {
       if (typeof rem === "number" && Number.isFinite(rem)) remaining = rem;
     }
   }
-  return { enabled: vault, budget, remaining, thresholdout };
+  return { enabled, budget, remaining, thresholdout };
 }
 function readParetoFront(climbDir) {
   try {
@@ -43550,7 +43561,7 @@ function scanProjectClimbs(repoPath, opts) {
         },
         breakdown,
         paretoFront: readParetoFront(climbDir),
-        archiveSummary: readArchiveSummary(climbDir),
+        archiveSummary: readArchiveSummary(climbDir, card.direction),
         telemetrySummary: readTelemetrySummary(climbDir),
         vaultStatus: readVaultStatus(card, allRows),
         attestation: readAttestationSummary(climbDir),

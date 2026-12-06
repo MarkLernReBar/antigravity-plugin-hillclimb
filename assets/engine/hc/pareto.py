@@ -301,25 +301,21 @@ def evaluate_candidate(
     }
     next_frontier = kept_frontier + [new_entry]
     scales = state.get("scales") or {o["name"]: 1.0 for o in objectives}
-    eff_ref = ensure_reference_covers(
-        state["reference"],
-        scales,
-        existing_vals + [cand_values],
-        objectives,
-    )
-    old_hv_eff = compute_hypervolume(existing_vals, eff_ref, scales, objectives)
-    new_hv_eff = compute_hypervolume([pt["values"] for pt in next_frontier], eff_ref, scales, objectives)
+    # Keep reference point immutable after init so out-of-box objective blowups cannot inflate hypervolume.
+    fixed_ref = state["reference"]
+    old_hv_eff = compute_hypervolume(existing_vals, fixed_ref, scales, objectives)
+    new_hv_eff = compute_hypervolume([pt["values"] for pt in next_frontier], fixed_ref, scales, objectives)
     if new_hv_eff <= old_hv_eff + _EPS:
         return {
             "accepted": False,
-            "reason": "no hypervolume gain",
+            "reason": "no hypervolume gain within fixed reference box",
             "old_hv": old_hv_eff,
             "new_hv": new_hv_eff,
             "state": state,
         }
     new_state = {
         **state,
-        "reference": eff_ref,
+        "reference": fixed_ref,
         "hypervolume": new_hv_eff,
         "frontier": next_frontier,
         "updated_at": time.time(),

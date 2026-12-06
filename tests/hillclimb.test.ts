@@ -4882,4 +4882,222 @@ else:
       rmSync(work, { recursive: true, force: true });
     }
   });
+
+  it("v0.13.0 adversarial win-audit regressions: vault-key attest, Python<->JS float canonicalization, unverified HEAD, Thresholdout vault budget/privacy, strict receipt fields, >25-file prefer-simpler, immutable Pareto ref, checkout/select guards, camelCase/JWT/PEM redaction", () => {
+    const work = tempDir("hc-v013-audit-");
+    const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+    const verifyAttestMjs = join(PLUGIN_ROOT, "assets", "ci", "verify-attestation.mjs");
+    const baseEnv = {
+      ...process.env,
+      PYTHONDONTWRITEBYTECODE: "1",
+      HOME: join(work, "home"),
+      HILL_CLIMB_HOME: join(work, "hc-home"),
+    };
+    mkdirSync(baseEnv.HOME, { recursive: true });
+    mkdirSync(baseEnv.HILL_CLIMB_HOME, { recursive: true });
+
+    try {
+      // #1 & #2: Python<->JS canonical float parity (0.00005, 1e-7, 1e21, -0.0, 0.000001) + load_vault_key fallback
+      const floatCheck = execFileSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          `
+import json, pathlib, sys
+sys.path.insert(0, ${JSON.stringify(join(PLUGIN_ROOT, "assets", "engine"))})
+from hc import attest, sandbox
+vdir = pathlib.Path(${JSON.stringify(join(work, "vkey"))})
+sandbox.ensure_vault(vdir)
+key = attest.resolve_signing_key({"holdout_vault": str(vdir)}, key_env="UNSET_KEY_ENV_XYZ")
+assert key == sandbox.load_vault_key(vdir)
+doc = attest.sign_attestation({
+    "climb": "flt",
+    "commit_sha": "abc123",
+    "best_score": 0.00005,
+    "baseline_score": 1e-7,
+    "target": 1e21,
+    "holdout_score": 0.000001,
+    "neg_zero": -0.0,
+    "strict_audit_clean": True,
+    "kept_since_holdout": 0,
+    "holdout_target": None,
+}, key)
+pathlib.Path(${JSON.stringify(join(work, "flt-att.json"))}).write_text(json.dumps(doc))
+print(key.decode())
+`,
+        ],
+        { env: baseEnv, encoding: "utf8" },
+      ).trim();
+      const vFloat = spawnSync("node", [verifyAttestMjs, "--attestation", join(work, "flt-att.json"), "--commit", "abc123", "--require-holdout"], {
+        env: { ...baseEnv, HILLCLIMB_ATTEST_KEY: floatCheck },
+        encoding: "utf8",
+      });
+      assert.equal(vFloat.status, 0, `Python<->JS float canonicalization must match: ${vFloat.stderr}`);
+
+      // #3 & #5: attest/audit reject manual unverified commits (HEAD != best.commit) and empty receipt fields
+      const rHead = join(work, "r-head");
+      const vHead = join(work, "v-head");
+      mkdirSync(rHead, { recursive: true });
+      initGitRepo(rHead);
+      writeFileSync(join(rHead, "val.txt"), "10\n", "utf8");
+      writeFileSync(join(rHead, "ho.txt"), "10\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rHead });
+      execFileSync("git", ["commit", "-qm", "init"], { cwd: rHead });
+      execFileSync(
+        "python3",
+        ["-B", climbPy, "init", "hd", "--goal", "g", "--check", "cat val.txt", "--holdout", "cat ho.txt", "--holdout-vault", vHead, "--holdout-budget", "2", "--direction", "max", "--target", "10", "--holdout-target", "10", "--lock", "val.txt", "--here"],
+        { cwd: rHead, env: baseEnv },
+      );
+      // Unverified manual commit outside climb.py
+      writeFileSync(join(rHead, "unverified.txt"), "sneaky\n", "utf8");
+      execFileSync("git", ["add", "unverified.txt"], { cwd: rHead });
+      execFileSync("git", ["commit", "-qm", "manual unverified"], { cwd: rHead });
+      const audBad = spawnSync("python3", ["-B", climbPy, "audit", "hd", "--strict"], { cwd: rHead, env: baseEnv, encoding: "utf8" });
+      assert.notEqual(audBad.status, 0, "audit --strict must fail when HEAD != best.commit");
+      const attBadPath = join(work, "att-head-bad.json");
+      execFileSync("python3", ["-B", climbPy, "attest", "hd", "--out", attBadPath], { cwd: rHead, env: { ...baseEnv, HILLCLIMB_ATTEST_KEY: "k123" } });
+      const attBadDoc = JSON.parse(readFileSync(attBadPath, "utf8")) as { strict_audit_clean: boolean };
+      assert.equal(attBadDoc.strict_audit_clean, false, "attest must mark strict_audit_clean=false when HEAD != best.commit");
+      // #5: verify_holdout_receipt rejects empty fingerprint / empty commit / bool score
+      execFileSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          `
+import pathlib, sys
+sys.path.insert(0, ${JSON.stringify(join(PLUGIN_ROOT, "assets", "engine"))})
+from hc import sandbox
+vdir = pathlib.Path(${JSON.stringify(vHead)})
+key = sandbox.load_vault_key(vdir)
+r_empty_fp = {"schema": "hc-vault-receipt/1", "commit": "abc", "lock_fingerprint": "", "score": 10.0}
+r_empty_fp["sig"] = sandbox.sign_receipt(key, r_empty_fp)
+ok1, _ = sandbox.verify_holdout_receipt(vault_dir=vdir, receipt=r_empty_fp, logged_score=10.0, expected_fingerprint="deadbeef")
+assert not ok1, "empty lock_fingerprint must fail when expected_fingerprint is set"
+r_bool = {"schema": "hc-vault-receipt/1", "commit": "abc", "lock_fingerprint": "deadbeef", "score": True}
+r_bool["sig"] = sandbox.sign_receipt(key, r_bool)
+ok2, _ = sandbox.verify_holdout_receipt(vault_dir=vdir, receipt=r_bool, logged_score=1.0, expected_fingerprint="deadbeef")
+assert not ok2, "boolean receipt score must fail verification"
+`,
+        ],
+        { env: baseEnv },
+      );
+
+      // #4: Thresholdout + vault enforces exhausted budget unconditionally and never writes raw holdout score to vault/state.json
+      const rTh = join(work, "r-th");
+      const vTh = join(work, "v-th");
+      mkdirSync(rTh, { recursive: true });
+      initGitRepo(rTh);
+      writeFileSync(join(rTh, "dev.txt"), "50\n", "utf8");
+      writeFileSync(join(rTh, "ho.txt"), "50\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rTh });
+      execFileSync("git", ["commit", "-qm", "init"], { cwd: rTh });
+      execFileSync(
+        "python3",
+        ["-B", climbPy, "init", "thv", "--goal", "g", "--check", "cat dev.txt", "--holdout", "cat ho.txt", "--holdout-vault", vTh, "--holdout-budget", "1", "--thresholdout", "--thresholdout-tol", "5.0", "--thresholdout-noise", "0.01", "--direction", "max", "--target", "90", "--here"],
+        { cwd: rTh, env: baseEnv },
+      );
+      // Budget was 1 and baseline used 1 -> 0 remaining -> even a non-triggering Thresholdout query must fail!
+      const thOver = spawnSync("python3", ["-B", climbPy, "holdout", "thv", "--why", "over"], { cwd: rTh, env: baseEnv, encoding: "utf8" });
+      assert.notEqual(thOver.status, 0, "Thresholdout must not run after vault budget is exhausted");
+      // Fresh vault with budget 2: non-triggering query must store released score (52), never raw un-noised holdout (51.234)
+      const rTh2 = join(work, "r-th2");
+      const vTh2 = join(work, "v-th2");
+      mkdirSync(rTh2, { recursive: true });
+      initGitRepo(rTh2);
+      writeFileSync(join(rTh2, "dev.txt"), "50\n", "utf8");
+      writeFileSync(join(rTh2, "ho.txt"), "50\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rTh2 });
+      execFileSync("git", ["commit", "-qm", "init"], { cwd: rTh2 });
+      execFileSync(
+        "python3",
+        ["-B", climbPy, "init", "thv2", "--goal", "g", "--check", "cat dev.txt", "--holdout", "cat ho.txt", "--holdout-vault", vTh2, "--holdout-budget", "3", "--thresholdout", "--thresholdout-tol", "5.0", "--thresholdout-noise", "0.01", "--direction", "max", "--target", "90", "--here"],
+        { cwd: rTh2, env: baseEnv },
+      );
+      writeFileSync(join(rTh2, "dev.txt"), "52\n", "utf8");
+      writeFileSync(join(rTh2, "ho.txt"), "51.234\n", "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "small"], { cwd: rTh2, env: baseEnv });
+      execFileSync("python3", ["-B", climbPy, "holdout", "thv2", "--why", "close"], { cwd: rTh2, env: baseEnv });
+      const vStateRaw = readFileSync(join(vTh2, "state.json"), "utf8");
+      assert.equal(vStateRaw.includes("51.234"), false, "vault/state.json must never leak un-noised raw holdout score");
+
+      // #6: --prefer-simpler on >25-file repo does not falsely keep line additions
+      const rBig = join(work, "r-big");
+      mkdirSync(rBig, { recursive: true });
+      initGitRepo(rBig);
+      for (let i = 0; i < 30; i += 1) {
+        writeFileSync(join(rBig, `m${i}.py`), `V${i} = ${i}\n# pad\n`.repeat(5), "utf8");
+      }
+      writeFileSync(join(rBig, "check.py"), "import m0; print(10)\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rBig });
+      execFileSync("git", ["commit", "-qm", "big"], { cwd: rBig });
+      execFileSync("python3", ["-B", climbPy, "init", "big", "--goal", "g", "--check", "python3 check.py", "--prefer-simpler", "--direction", "max", "--target", "20", "--lock", "check.py", "--here"], { cwd: rBig, env: baseEnv });
+      // Adding bloat lines while tying score MUST be undone even with >25 prod files!
+      writeFileSync(join(rBig, "m0.py"), "import re\n" + Array.from({ length: 40 }, (_, i) => `R${i}=re.compile(r'x${i}')`).join("\n") + "\nV0 = 0\n", "utf8");
+      const bloatOut = execFileSync("python3", ["-B", climbPy, "try", "bloat edit"], { cwd: rBig, env: baseEnv, encoding: "utf8" });
+      assert.match(bloatOut, /undone/, "adding lines in >25-file repo must never be kept as simpler");
+
+      // #7 & #8: Immutable Pareto reference rejects huge regression blowup + pareto select updates kept_since_holdout & enforces branch
+      const rPar = join(work, "r-par-imm");
+      mkdirSync(rPar, { recursive: true });
+      initGitRepo(rPar);
+      writeFileSync(join(rPar, "cfg.json"), JSON.stringify({ accuracy: 0.5, latency_ms: 100 }), "utf8");
+      writeFileSync(join(rPar, "check.py"), "import pathlib; print(pathlib.Path('cfg.json').read_text())\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: rPar });
+      execFileSync("git", ["commit", "-qm", "par"], { cwd: rPar });
+      execFileSync("python3", ["-B", climbPy, "init", "imm", "--goal", "g", "--check", "python3 check.py", "--objectives", "accuracy:max,latency_ms:min", "--target", "2x", "--lock", "check.py"], { cwd: rPar, env: baseEnv });
+      // Massive 100x latency blowup outside fixed reference box MUST be undone (not inflate hypervolume!)
+      writeFileSync(join(rPar, "cfg.json"), JSON.stringify({ accuracy: 0.51, latency_ms: 10000 }), "utf8");
+      const blowOut = execFileSync("python3", ["-B", climbPy, "try", "latency blowup"], { cwd: rPar, env: baseEnv, encoding: "utf8" });
+      assert.match(blowOut, /undone/, "out-of-box Pareto blowup must be undone rather than inflating hypervolume");
+      // Legit tradeoff kept, then off-branch pareto select must fail
+      writeFileSync(join(rPar, "cfg.json"), JSON.stringify({ accuracy: 0.85, latency_ms: 110 }), "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "legit tradeoff"], { cwd: rPar, env: baseEnv });
+      execFileSync("git", ["switch", "-q", "main"], { cwd: rPar });
+      const offBranchSel = spawnSync("python3", ["-B", climbPy, "pareto", "select", "0", "--name", "imm"], { cwd: rPar, env: baseEnv, encoding: "utf8" });
+      assert.notEqual(offBranchSel.status, 0, "pareto select off-branch must refuse to commit onto main");
+      execFileSync("git", ["switch", "-q", "climb/imm"], { cwd: rPar });
+      // On-branch pareto select appends a log step so holdout freshness resets
+      execFileSync("python3", ["-B", climbPy, "pareto", "select", "0", "--name", "imm"], { cwd: rPar, env: baseEnv });
+      const parLog = readFileSync(join(rPar, ".hill-climb", "imm", "log.jsonl"), "utf8");
+      assert.match(parLog, /pareto select step 0/);
+
+      // #9: camelCase secret keys + JWT + PEM private key + credentialed URL redaction
+      const db = openDatabase(join(work, "data-red"));
+      const repo = createRepository(db);
+      repo.registerProject({ id: "p-red", name: "Red", directory: rHead });
+      repo.act("p-red", { op: "create_goal", key: "G1", parentGoalKey: null, title: "Core", brief: "Core", rank: 1 });
+      repo.act("p-red", { op: "create_outcome", key: "AUTH", goalKey: "G1", contract: { title: "Auth", story: "S", criteria: [{ id: "C1", given: "g", when: "w", then: "t" }], dependsOn: [], rank: 1, recheckDays: null } });
+      const redRes = ingestProductionFailure(repo, {
+        project: "p-red",
+        outcomeKey: "AUTH",
+        traceId: "tr-red",
+        title: "Auth leak check",
+        input: {
+          accessToken: "ACC_SECRET_111",
+          refreshToken: "REF_SECRET_222",
+          clientSecret: "CLI_SECRET_333",
+          userPassword: "PWD_SECRET_444",
+          privateKey: "PK_SECRET_555",
+          secretKey: "SK_SECRET_666",
+          sessionId: "SESS_SECRET_777",
+          authHeader: "HDR_SECRET_888",
+          jwtToken: "JWT_SECRET_999",
+          rawJwt: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+          pem: "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----",
+          url: "https://admin:hunter2@db.internal.example/prod",
+        },
+        expectedBehavior: "Sanitized",
+        actualError: "500",
+      });
+      const redRaw = readFileSync(redRes.fixturePath, "utf8");
+      for (const secret of ["ACC_SECRET_111", "REF_SECRET_222", "CLI_SECRET_333", "PWD_SECRET_444", "PK_SECRET_555", "SK_SECRET_666", "SESS_SECRET_777", "HDR_SECRET_888", "JWT_SECRET_999", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "MIIEowIBAAKCAQEAsecret", "hunter2"]) {
+        assert.equal(redRaw.includes(secret), false, `Fixture leaked secret: ${secret}`);
+      }
+      db.close();
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
 });

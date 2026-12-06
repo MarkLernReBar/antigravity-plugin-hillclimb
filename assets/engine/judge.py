@@ -318,11 +318,12 @@ def _parse_pairwise_reply(stdout_text):
     for obj in reversed(objs):
         raw_w = str(obj.get("winner", "")).strip().lower()
         if raw_w in ("first", "second", "tie", "a", "b"):
+            norm_w = {"a": "first", "b": "second"}.get(raw_w, raw_w)
             sf = obj.get("score_first")
             ss = obj.get("score_second")
             score_first = float(sf) if not isinstance(sf, bool) and isinstance(sf, (int, float)) and math.isfinite(float(sf)) else None
             score_second = float(ss) if not isinstance(ss, bool) and isinstance(ss, (int, float)) and math.isfinite(float(ss)) else None
-            return {"winner": raw_w, "score_first": score_first, "score_second": score_second, "raw": obj}
+            return {"winner": norm_w, "score_first": score_first, "score_second": score_second, "raw": obj}
     return None
 
 

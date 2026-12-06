@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import secrets
 import subprocess
@@ -98,6 +99,17 @@ def export_commit_snapshot(repo_root: Path, commit_sha: str, target_dir: Path) -
             tf.extractall(path=str(target_dir))
 
 
+def load_vault_key(vault_dir: Path) -> bytes:
+    """Read an existing vault HMAC signing key without creating or mutating vault files."""
+    key_path = Path(vault_dir).expanduser().resolve() / "vault.key"
+    if not key_path.is_file():
+        raise FileNotFoundError(f"Vault signing key not found at {key_path}")
+    raw = key_path.read_text(encoding="utf-8").strip()
+    if not raw:
+        raise ValueError(f"Vault signing key at {key_path} is empty")
+    return raw.encode("utf-8")
+
+
 def run_sandboxed_holdout(
     *,
     repo_root: Path,
@@ -109,12 +121,13 @@ def run_sandboxed_holdout(
     lock_fingerprint: str | None,
     parse_score: Callable[[str], float],
     charge_budget: bool = True,
-) -> tuple[float, dict]:
-    """Execute holdout_cmd inside an isolated snapshot dir, enforce query budget, and return (score, signed_receipt)."""
+    thresholdout_fn: Callable[[float, float | None], tuple[float, bool, float]] | None = None,
+) -> tuple[float, dict, bool | None]:
+    """Execute holdout_cmd inside an isolated snapshot dir, enforce query budget, and return (released_score, signed_receipt, thresholdout_triggered)."""
     key_bytes, state_path = ensure_vault(vault_dir)
     state = load_vault_state(vault_dir)
     used = int(state.get("queries_used", 0))
-    if budget is not None and charge_budget and used >= budget:
+    if budget is not None and used >= budget:
         raise SandboxError(
             f"Holdout query budget exhausted ({used}/{budget} queries used in vault {vault_dir}). "
             "No additional blind holdout queries are allowed without an explicit human budget increase."
@@ -144,21 +157,35 @@ def run_sandboxed_holdout(
             raise SandboxError(f"Sandboxed holdout timed out after {timeout}s") from None
         if proc.returncode != 0:
             raise SandboxError(f"Sandboxed holdout exited {proc.returncode}")
-        score = float(parse_score(proc.stdout))
+        raw_score = float(parse_score(proc.stdout))
 
-    new_used = used + 1 if charge_budget else used
+    triggered: bool | None = None
+    if thresholdout_fn is not None:
+        prev_hat = state.get("thresholdout_hat")
+        prev_hat_f = float(prev_hat) if isinstance(prev_hat, (int, float)) and not isinstance(prev_hat, bool) else None
+        score, trig, next_hat = thresholdout_fn(raw_score, prev_hat_f)
+        triggered = bool(trig)
+        state["thresholdout_hat"] = float(next_hat)
+        effective_charge = bool(triggered and charge_budget)
+    else:
+        score = raw_score
+        effective_charge = bool(charge_budget)
+
+    new_used = used + 1 if effective_charge else used
     remaining = (budget - new_used) if budget is not None else None
     receipt: dict = {
         "schema": "hc-vault-receipt/1",
         "commit": commit_sha,
         "lock_fingerprint": lock_fingerprint or "",
-        "score": score,
+        "score": float(score),
         "query_index": new_used,
         "budget": budget,
         "budget_remaining": remaining,
-        "charged": bool(charge_budget),
+        "charged": effective_charge,
         "issued_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if triggered is not None:
+        receipt["thresholdout_triggered"] = triggered
     receipt["sig"] = sign_receipt(key_bytes, receipt)
 
     state["queries_used"] = new_used
@@ -167,7 +194,7 @@ def run_sandboxed_holdout(
     receipts.append(receipt)
     state["receipts"] = receipts[-50:]
     _write_private_json(state_path, state)
-    return score, receipt
+    return float(score), receipt, triggered
 
 
 def record_vault_receipt(
@@ -226,11 +253,19 @@ def verify_holdout_receipt(
     expected_sig = sign_receipt(key_bytes, receipt)
     if not hmac.compare_digest(str(receipt.get("sig", "")), expected_sig):
         return False, "HMAC signature mismatch (holdout receipt tampered)"
-    if logged_score is not None and isinstance(receipt.get("score"), (int, float)):
-        if abs(float(receipt["score"]) - float(logged_score)) > 1e-9:
-            return False, f"logged score ({logged_score}) disagrees with signed receipt ({receipt['score']})"
-    if expected_fingerprint and receipt.get("lock_fingerprint") and receipt.get("lock_fingerprint") != expected_fingerprint:
-        return False, "signed receipt lock_fingerprint does not match current card fingerprint"
-    if expected_commit and receipt.get("commit") and receipt.get("commit") != expected_commit:
-        return False, f"signed receipt commit ({receipt['commit'][:8]}) does not match current HEAD ({expected_commit[:8]})"
+    if logged_score is not None:
+        raw_sc = receipt.get("score")
+        if isinstance(raw_sc, bool) or not isinstance(raw_sc, (int, float)) or not math.isfinite(float(raw_sc)):
+            return False, "signed receipt is missing a valid finite score"
+        if abs(float(raw_sc) - float(logged_score)) > 1e-9:
+            return False, f"logged score ({logged_score}) disagrees with signed receipt ({raw_sc})"
+    if expected_fingerprint:
+        rec_fp = receipt.get("lock_fingerprint")
+        if not isinstance(rec_fp, str) or not rec_fp or rec_fp != expected_fingerprint:
+            return False, "signed receipt lock_fingerprint is missing or does not match current card fingerprint"
+    if expected_commit:
+        rec_commit = receipt.get("commit")
+        if not isinstance(rec_commit, str) or not rec_commit or rec_commit != expected_commit:
+            got_c = rec_commit[:8] if isinstance(rec_commit, str) and rec_commit else "<missing>"
+            return False, f"signed receipt commit ({got_c}) does not match current HEAD ({expected_commit[:8]})"
     return True, "ok"

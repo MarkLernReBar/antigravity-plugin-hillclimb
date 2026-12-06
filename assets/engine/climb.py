@@ -1021,7 +1021,16 @@ def run_holdout(folder, card, reason, charge_budget=True):
 
     if vault_dir is not None:
         try:
-            raw_score, raw_receipt = hc_sandbox.run_sandboxed_holdout(
+            tol = float(card.get("thresholdout_tol") if card.get("thresholdout_tol") is not None else 0.02)
+            sigma = float(card.get("thresholdout_noise") if card.get("thresholdout_noise") is not None else 0.01)
+            th_fn = (
+                (lambda raw_sc, prev_hat: hc_stats.thresholdout_release_stateful(
+                    card["best"]["score"], raw_sc, tol=tol, sigma=sigma, noisy_threshold=prev_hat
+                ))
+                if use_thresholdout
+                else None
+            )
+            score, receipt, thresholdout_triggered = hc_sandbox.run_sandboxed_holdout(
                 repo_root=repo(),
                 holdout_cmd=card["holdout"],
                 vault_dir=vault_dir,
@@ -1030,22 +1039,9 @@ def run_holdout(folder, card, reason, charge_budget=True):
                 commit_sha=commit_sha,
                 lock_fingerprint=card.get("fingerprint"),
                 parse_score=_parse_out,
-                charge_budget=(False if use_thresholdout else charge_budget),
+                charge_budget=charge_budget,
+                thresholdout_fn=th_fn,
             )
-            if use_thresholdout:
-                tol = float(card.get("thresholdout_tol") if card.get("thresholdout_tol") is not None else 0.02)
-                sigma = float(card.get("thresholdout_noise") if card.get("thresholdout_noise") is not None else 0.01)
-                score, thresholdout_triggered = hc_stats.thresholdout_release(card["best"]["score"], raw_score, tol=tol, sigma=sigma)
-                receipt = hc_sandbox.record_vault_receipt(
-                    vault_dir=vault_dir,
-                    budget=card.get("holdout_budget"),
-                    commit_sha=commit_sha,
-                    lock_fingerprint=card.get("fingerprint"),
-                    score=score,
-                    charge_budget=bool(thresholdout_triggered and charge_budget),
-                )
-            else:
-                score, receipt = raw_score, raw_receipt
         except hc_sandbox.SandboxError as err:
             raise Fail(str(err)) from None
     else:
@@ -1079,8 +1075,11 @@ def cmd_init(args):
             objectives = hc_pareto.parse_objectives_spec(args.objectives)
         except ValueError as exc:
             raise Fail(str(exc))
-        if not args.direction:
-            args.direction = "max"
+        if args.direction == "min":
+            raise Fail("--objectives always maximizes Pareto hypervolume; omit --direction or use --direction max.")
+        if getattr(args, "stat_test", None):
+            raise Fail("--objectives cannot be combined with single-scalar --stat-test.")
+        args.direction = "max"
     elif not args.direction:
         raise Fail("--direction (max or min) is required unless --objectives is specified.")
     sel_mode = getattr(args, "select_on", None) or "dev"
@@ -1198,10 +1197,11 @@ def cmd_init(args):
     commit(roots, f"climb({args.name}): add the check")
     base = bases[0]
     eff_min_gain = args.min_gain
-    if getattr(args, "auto_min_gain", False) and init_meta.get("samples"):
+    if getattr(args, "auto_min_gain", False) and args.runs > 1 and init_meta.get("samples"):
         existing_gain = threshold(args.min_gain, score)
         calibrated = hc_stats.auto_min_gain_from_samples(init_meta["samples"], existing=existing_gain)
-        eff_min_gain = str(calibrated)
+        if calibrated > existing_gain + 1e-12:
+            eff_min_gain = str(calibrated)
     card = {
         "name": args.name,
         "goal": args.goal,
@@ -1329,7 +1329,7 @@ def cmd_init(args):
             f"{SLOW_STEP // 60} min: count the work instead of timing it, or score a sample, and move "
             f"the slow measure to --holdout. See 'Fast checks' in references/checks.md."
         )
-    if args.runs > 1 and spread > threshold(args.min_gain, score):
+    if args.runs > 1 and spread > threshold(eff_min_gain, score):
         percent = 100 * spread / abs(score) if score else 0
         print(
             f"Warning: the score moved {number(spread)} ({percent:.1f}%) between runs with no code change. "
@@ -1450,8 +1450,9 @@ def cmd_try(args):
             if card.get("paired"):
                 dev_score, row["pair"], dev_seconds = paired(folder, card, cache_env=cache_env)
             else:
+                es_incumbent = card["best"].get("dev_score", best)
                 es_cfg = (
-                    (best, card["direction"], threshold(card["min_gain"], best))
+                    (es_incumbent, card["direction"], threshold(card["min_gain"], es_incumbent))
                     if card.get("race_early_stop") and card["runs"] >= 3 and not args.fix and not objectives
                     else None
                 )
@@ -1513,12 +1514,9 @@ def cmd_try(args):
             raise Fail("--accept-drop requires --fix (reserved for human-approved anti-exploit / correctness fixes).")
         simpler_keep = False
         simpler_delta = None
-        if card.get("prefer_simpler") and not args.fix and held and not better(card, score, best):
-            before_comp = hc_archive.measure_complexity(
-                roots[0], locked=card.get("lock") or [], git_ref="HEAD", start_commit=card.get("start_commit")
-            )
-            after_comp = hc_archive.measure_complexity(
-                roots[0], locked=card.get("lock") or [], git_ref=None, start_commit=card.get("start_commit")
+        if card.get("prefer_simpler") and not args.fix and not objectives and held and not better(card, score, best):
+            before_comp, after_comp = hc_archive.measure_diff_complexity(
+                roots[0], locked=card.get("lock") or []
             )
             if hc_archive.is_strictly_simpler(before_comp, after_comp):
                 simpler_keep = True
@@ -2855,6 +2853,14 @@ def cmd_audit(args):
             "cannot claim victory until fresh blind holdout on current HEAD meets its target."
         )
 
+    head_sha = git("rev-parse", "HEAD")
+    head_mismatch_warn = None
+    best_commit = card.get("best", {}).get("commit")
+    if best_commit and head_sha != best_commit:
+        head_mismatch_warn = (
+            f"UNVERIFIED COMMIT WARNING: HEAD ({head_sha[:8]}) does not match last verified climb commit ({best_commit[:8]})."
+        )
+
     receipt_warn = None
     vault_dir = _vault_dir_for(card)
     if vault_dir is not None and holdouts:
@@ -2864,12 +2870,14 @@ def cmd_audit(args):
             receipt=latest_h.get("receipt"),
             logged_score=latest_h.get("score"),
             expected_fingerprint=card.get("fingerprint"),
-            expected_commit=card.get("best", {}).get("commit") if since_h == 0 else None,
+            expected_commit=head_sha if since_h == 0 else None,
         )
         if not ok_rec:
             receipt_warn = f"HOLDOUT RECEIPT SIGNATURE INVALID: {rec_reason}."
 
     findings = []
+    if head_mismatch_warn:
+        findings.append(head_mismatch_warn)
     if receipt_warn:
         findings.append(receipt_warn)
     if leaks:
@@ -3022,7 +3030,7 @@ def cmd_audit(args):
                 print(f"  {idx}. {act}")
         print("Next: run a fresh-context Adversarial Win Audit (read-only research subagent) verifying cross-category generalization against every outcome criterion before confirming or merging.")
     allow_low = getattr(args, "allow_low_transfer", False)
-    if args.strict and (receipt_warn or leaks or ht_unmet_warn or overfit_warn or (not allow_low and (low_tr_warn or bloat_warn or plateau_warn))):
+    if args.strict and (head_mismatch_warn or receipt_warn or leaks or ht_unmet_warn or overfit_warn or (not allow_low and (low_tr_warn or bloat_warn or plateau_warn))):
         raise Fail(
             "Strict audit failed: resolve case-ID leaks, unmet holdout target, overfit, low-transfer, holdout-plateau, or narrow-heuristic bloat warnings before shipping "
             "(or pass --allow-low-transfer only after explicit human sign-off)."
@@ -4095,6 +4103,8 @@ def cmd_race_graft(args):
         raise Fail(f"No race lane named {lane_b!r} for climb {card['name']}.")
 
     for lane_name, ldir, lmeta in ((lane_a, dir_a, meta_a), (lane_b, dir_b, meta_b)):
+        if _effective_lane_status(lmeta) == "running":
+            raise Fail(f"Lane {lane_name!r} is still running a check. Wait for it to finish before grafting.")
         wt = Path(lmeta["worktree"])
         pp = ldir / "patch.diff"
         if wt.is_dir() and dirty([wt]):
@@ -4200,6 +4210,10 @@ def cmd_archive(args):
             raise Fail(f"Archive cell {cell!r} not found. Available: {', '.join(sorted(cells)) or '(none)'}")
         if card.get("repos"):
             raise Fail("archive checkout currently supports single-repo climbs only.")
+        if git("branch", "--show-current", cwd=main_root) != card["branch"]:
+            raise Fail(f"Switch {main_root} to {card['branch']} first.")
+        if dirty([main_root]):
+            raise Fail("Working tree has uncommitted changes. Commit or discard them before archive checkout.")
         entry = cells[cell]
         tree_sha = entry.get("tree")
         if not tree_sha:
@@ -4217,11 +4231,19 @@ def cmd_archive(args):
 def cmd_attest(args):
     folder = resolve(args.name)
     card = load(folder)
+    roots = checkouts(card)
+    cur_branch = git("branch", "--show-current")
+    if cur_branch != card["branch"]:
+        raise Fail(f"Refusing to sign attestation off-branch: current branch is {cur_branch!r}, expected {card['branch']!r}.")
+    if dirty(roots):
+        raise Fail("Refusing to sign attestation on a dirty working tree. Commit or discard uncommitted changes first.")
     log = rows(folder)
     holdouts = [r for r in log if r["kind"] == "holdout"]
     since_h = kept_since_holdout(log)
     ht_met_now = holdout_reached(card, holdouts, log) if card.get("holdout_target") is not None else None
     head_sha = git("rev-parse", "HEAD")
+    best_commit = card.get("best", {}).get("commit")
+    head_mismatch = bool(best_commit and head_sha != best_commit)
 
     # Compute strict integrity flags consistent with cmd_audit --strict
     leaks = scan_case_id_leaks(card, folder)
@@ -4257,12 +4279,14 @@ def cmd_attest(args):
             receipt=latest_h.get("receipt"),
             logged_score=latest_h.get("score"),
             expected_fingerprint=card.get("fingerprint"),
-            expected_commit=card.get("best", {}).get("commit") if since_h == 0 else None,
+            expected_commit=head_sha if since_h == 0 else None,
         )
         if not ok_rec:
             receipt_warn = rec_reason
 
     strict_findings = []
+    if head_mismatch:
+        strict_findings.append(f"HEAD ({head_sha[:8]}) does not match verified best commit ({best_commit[:8]})")
     if lock_bad:
         strict_findings.append("locked files modified")
     if receipt_warn:
@@ -4282,8 +4306,8 @@ def cmd_attest(args):
             strict_findings.append("holdout plateau warning")
 
     try:
-        key = hc_attest.resolve_signing_key(card, key_env=args.key_env)
-    except ValueError as exc:
+        key = hc_attest.resolve_signing_key(card, key_env=args.key_env, vault_dir=vault_dir)
+    except (ValueError, FileNotFoundError) as exc:
         raise Fail(str(exc))
 
     payload = {
@@ -4408,6 +4432,8 @@ def cmd_pareto(args):
         if card.get("repos"):
             raise Fail("pareto select currently supports single-repo climbs only.")
         main_root = repo()
+        if git("branch", "--show-current", cwd=main_root) != card["branch"]:
+            raise Fail(f"Switch {main_root} to {card['branch']} first.")
         if dirty([main_root]):
             raise Fail("Working tree has uncommitted changes. Commit or discard them before pareto select.")
         target_sel = str(args.point).strip()
@@ -4425,11 +4451,30 @@ def cmd_pareto(args):
         git("clean", "-fdq", cwd=main_root)
         git("read-tree", "-u", "--reset", ref_tree, cwd=main_root)
         git("reset", "-q", cwd=main_root)
+        if card["lock"] and fingerprint(card["lock"], root=main_root) != card["fingerprint"]:
+            undo(card)
+            raise Fail(f"Frontier point step {match['step']} conflicts with current locked files; selection reverted.")
+        did_commit = False
         if dirty([main_root]):
             commit([main_root], f"climb({card['name']}): pareto select step {match['step']}")
-        card["best"]["commit"] = git("rev-parse", "HEAD", cwd=main_root)
+            did_commit = True
+        new_commit = git("rev-parse", "HEAD", cwd=main_root)
+        card["best"]["commit"] = new_commit
         card["best"]["values"] = match.get("values")
         save(folder, card)
+        if did_commit:
+            log_now = rows(folder)
+            next_step = sum(1 for r in log_now if r.get("kind") == "step") + 1
+            append(folder, {
+                "kind": "step",
+                "step": next_step,
+                "result": "kept",
+                "score": card["best"]["score"],
+                "values": match.get("values"),
+                "commit": new_commit,
+                "idea": f"pareto select step {match['step']}",
+                "gain": False,
+            })
         vals = hc_pareto.format_values(match.get("values") or {}, objectives)
         print(f"Selected Pareto frontier step {match['step']} ({vals}).")
         return

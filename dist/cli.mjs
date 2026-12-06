@@ -24825,13 +24825,23 @@ function checkEngineDrift(repoPath) {
     };
   }
   try {
-    const bundled = readEngineSource("climb.py").replace(/\r\n/g, "\n");
-    const local = installed.text.replace(/\r\n/g, "\n");
-    if (local === bundled) return { status: "current", hint: null };
-    return {
-      status: "diverged",
-      hint: "Note: .hill-climb/engine/climb.py differs from the bundled Hill Climb plugin engine (may be older or locally patched). Run hillclimb_setup if you want to upgrade it."
-    };
+    const bundledFiles = bundledEngineFiles();
+    for (const file2 of bundledFiles) {
+      const installedFile = readLocalFile(joinPath(engineDir(repoPath), file2.path));
+      if (installedFile.text === null) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/engine/${file2.path} is missing compared to the bundled Hill Climb plugin engine. Run hillclimb_setup to upgrade it.`
+        };
+      }
+      if (installedFile.text.replace(/\r\n/g, "\n") !== file2.content.replace(/\r\n/g, "\n")) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/engine/${file2.path} differs from the bundled Hill Climb plugin engine (may be older or locally patched). Run hillclimb_setup if you want to upgrade it.`
+        };
+      }
+    }
+    return { status: "current", hint: null };
   } catch {
     return { status: "current", hint: null };
   }
@@ -24999,7 +25009,7 @@ function getClimbVerdict(repoPath, name) {
   const line = verdictLine(summary);
   return line === "" ? "CLIMBING" : line;
 }
-function readArchiveSummary(climbDir) {
+function readArchiveSummary(climbDir, direction = "max") {
   try {
     const raw = JSON.parse(readFileSync3(joinPath(climbDir, "archive.json"), "utf8"));
     if (!raw || typeof raw !== "object" || !raw.cells || typeof raw.cells !== "object") return null;
@@ -25014,7 +25024,7 @@ function readArchiveSummary(climbDir) {
         regexes: typeof comp.regexes === "number" ? comp.regexes : null,
         idea: typeof entry.idea === "string" ? redactSecrets(entry.idea) : null
       };
-    }).sort((a, b2) => b2.score - a.score || a.cell.localeCompare(b2.cell));
+    }).sort((a, b2) => (direction === "min" ? a.score - b2.score : b2.score - a.score) || a.cell.localeCompare(b2.cell));
     return cells.length > 0 ? { cellCount: cells.length, cells } : null;
   } catch {
     return null;
@@ -25102,10 +25112,11 @@ function readAttestationSummary(climbDir) {
   }
 }
 function readVaultStatus(card, rawRows) {
-  const vault = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0;
+  const explicitVault = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0;
   const budget = typeof card.holdout_budget === "number" && Number.isFinite(card.holdout_budget) ? card.holdout_budget : null;
+  const enabled = explicitVault || budget !== null;
   const thresholdout = card.thresholdout === true;
-  if (!vault && budget === null && !thresholdout) return null;
+  if (!enabled && !thresholdout) return null;
   let remaining = budget;
   for (const r of rawRows) {
     if (r.kind === "holdout" && r.receipt && typeof r.receipt === "object") {
@@ -25113,7 +25124,7 @@ function readVaultStatus(card, rawRows) {
       if (typeof rem === "number" && Number.isFinite(rem)) remaining = rem;
     }
   }
-  return { enabled: vault, budget, remaining, thresholdout };
+  return { enabled, budget, remaining, thresholdout };
 }
 function readParetoFront(climbDir) {
   try {
@@ -25803,7 +25814,7 @@ function scanProjectClimbs(repoPath, opts) {
         },
         breakdown,
         paretoFront: readParetoFront(climbDir),
-        archiveSummary: readArchiveSummary(climbDir),
+        archiveSummary: readArchiveSummary(climbDir, card.direction),
         telemetrySummary: readTelemetrySummary(climbDir),
         vaultStatus: readVaultStatus(card, allRows),
         attestation: readAttestationSummary(climbDir),
@@ -33245,8 +33256,15 @@ function createTelemetryStore(db) {
 // src/production-feedback.ts
 import { mkdirSync as mkdirSync4, writeFileSync as writeFileSync3 } from "node:fs";
 import { join as join9 } from "node:path";
-var SENSITIVE_KEY_RE = /(?:^|[-_])(?:token|secret|password|passwd|passphrase|credential|cookie|bearer|auth|authorization|session|signature|sig|private)(?:[-_]|$)|(?:api|access|refresh|client|signing|encryption)[-_]?key/i;
+var SENSITIVE_KEY_RE = /(?:^|[-_])(?:token|jwt|secret|password|passwd|passphrase|credential|cookie|bearer|auth|authorization|session|signature|sig|private)(?:[-_]|$)|(?:api|access|refresh|client|signing|encryption|private|secret)[-_]?key|(?:session|auth)[-_]?(?:id|header)/i;
+function isSensitiveKey(key2) {
+  const snake = key2.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  return SENSITIVE_KEY_RE.test(snake);
+}
 var SECRET_VALUE_PATTERNS = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+  /\b(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi,
   /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{8,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g,
@@ -33257,7 +33275,7 @@ var SECRET_VALUE_PATTERNS = [
 function redactStringValue(text3) {
   let out = redactSecrets(text3);
   for (const re of SECRET_VALUE_PATTERNS) {
-    out = out.replace(re, "[REDACTED]");
+    out = out.replace(re, (match, proto) => proto ? `${proto}[REDACTED]@` : "[REDACTED]");
   }
   return out;
 }
@@ -33268,7 +33286,7 @@ function deepRedact(value, depth = 0) {
   if (Array.isArray(value)) return value.map((item) => deepRedact(item, depth + 1));
   const out = {};
   for (const [k, v] of Object.entries(value)) {
-    if (SENSITIVE_KEY_RE.test(k)) {
+    if (isSensitiveKey(k)) {
       out[k] = "[REDACTED]";
     } else {
       out[k] = deepRedact(v, depth + 1);
@@ -34121,10 +34139,10 @@ async function main() {
       }
       case "memory": {
         const dataDir = str(options["data-dir"]) ?? defaultDataDir();
-        const activeRepo = ensureRepo();
-        const project = str(options.project) === "*" ? "*" : activeRepo.resolveProjectId(str(options.project), str(options.dir));
         const db = openDatabase(dataDir);
         try {
+          const tempRepo = createRepository(db);
+          const project = str(options.project) === "*" ? "*" : tempRepo.resolveProjectId(str(options.project), str(options.dir));
           const store = createTelemetryStore(db);
           const entries = store.queryTransferMemory(project, positionals.join(" ") || str(options.query));
           if (bool(options.json)) {

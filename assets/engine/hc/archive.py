@@ -250,6 +250,37 @@ def record_archive_candidate(
     return {"stored": True, "cell": cell_key, "entry": entry, "total_cells": len(cells)}
 
 
+def measure_diff_complexity(root: Path, locked: list[str] | None = None) -> tuple[dict[str, int], dict[str, int]]:
+    """Measure (before_HEAD, after_working_tree) complexity over the exact identical set of changed prod files."""
+    d_mod = _git_output(["diff", "--name-only", "HEAD"], root, check=False)
+    d_untracked = _git_output(["ls-files", "--others", "--exclude-standard"], root, check=False)
+    changed = sorted({ln.strip() for ln in (d_mod + "\n" + d_untracked).splitlines() if ln.strip()})
+    prod = [p for p in changed if _is_prod_file(p, locked or [])]
+
+    before = {"files": len(prod), "lines": 0, "nonblank_lines": 0, "regexes": 0}
+    after = {"files": len(prod), "lines": 0, "nonblank_lines": 0, "regexes": 0}
+    for rel in prod:
+        res = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=str(root), capture_output=True)
+        if res.returncode == 0 and len(res.stdout) <= 2_000_000:
+            b_txt = res.stdout.decode("utf-8", errors="replace")
+            b_lines = b_txt.splitlines()
+            before["lines"] += len(b_lines)
+            before["nonblank_lines"] += sum(1 for ln in b_lines if ln.strip())
+            before["regexes"] += len(_REGEX_RE.findall(b_txt))
+        p = root / rel
+        if p.is_file():
+            try:
+                if p.stat().st_size <= 2_000_000:
+                    a_txt = p.read_text(encoding="utf-8", errors="replace")
+                    a_lines = a_txt.splitlines()
+                    after["lines"] += len(a_lines)
+                    after["nonblank_lines"] += sum(1 for ln in a_lines if ln.strip())
+                    after["regexes"] += len(_REGEX_RE.findall(a_txt))
+            except OSError:
+                pass
+    return before, after
+
+
 def is_strictly_simpler(before: dict[str, int], after: dict[str, int]) -> bool:
     """Return True iff after has strictly fewer lines or regexes and does not worsen either."""
     b_lines, a_lines = int(before.get("lines", 0)), int(after.get("lines", 0))

@@ -175,6 +175,26 @@ def _laplace(scale: float, rng: random.Random) -> float:
     return -scale * sign * math.log(max(1e-12, 1.0 - 2.0 * abs(u)))
 
 
+def thresholdout_release_stateful(
+    dev_score: float,
+    true_holdout: float,
+    tol: float = 0.02,
+    sigma: float = 0.01,
+    noisy_threshold: float | None = None,
+    seed: int | None = None,
+) -> tuple[float, bool, float]:
+    """Dwork et al. Thresholdout with persistent noisy threshold T_hat = tol + Lap(2*sigma),
+    resampled ONLY when triggered. Returns (released_score, triggered, next_noisy_threshold)."""
+    rng = random.Random(seed) if seed is not None else random.SystemRandom()
+    t_hat = float(noisy_threshold) if noisy_threshold is not None else (float(tol) + _laplace(2.0 * sigma, rng))
+    gamma = _laplace(4.0 * sigma, rng)
+    if abs(dev_score - true_holdout) <= t_hat + gamma:
+        return float(dev_score), False, t_hat
+    xi = _laplace(sigma, rng)
+    next_t_hat = float(tol) + _laplace(2.0 * sigma, rng)
+    return round(float(true_holdout) + xi, 6), True, next_t_hat
+
+
 def thresholdout_release(
     dev_score: float,
     true_holdout: float,
@@ -182,11 +202,8 @@ def thresholdout_release(
     sigma: float = 0.01,
     seed: int | None = None,
 ) -> tuple[float, bool]:
-    """Dwork et al. Thresholdout: return dev_score with 0 budget cost when |dev-holdout| <= tol + Lap(2*sigma),
-    else charge budget and return holdout + Lap(sigma)."""
-    rng = random.Random(seed) if seed is not None else random.SystemRandom()
-    eta = _laplace(2.0 * sigma, rng)
-    if abs(dev_score - true_holdout) <= tol + eta:
-        return float(dev_score), False
-    xi = _laplace(sigma, rng)
-    return round(float(true_holdout) + xi, 6), True
+    """Single-shot wrapper around Thresholdout release."""
+    released, triggered, _ = thresholdout_release_stateful(
+        dev_score, true_holdout, tol=tol, sigma=sigma, noisy_threshold=None, seed=seed,
+    )
+    return released, triggered
