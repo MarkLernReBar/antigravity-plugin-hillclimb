@@ -489,7 +489,6 @@ def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE
             output.write_text(attempt_text)
         if None in results:
             raise Fail(f"check timed out after {timeout}s: {checks[results.index(None)]}")
-        run_outputs.append(attempt_text)
         if objectives:
             for r in results:
                 if r.returncode:
@@ -502,6 +501,7 @@ def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE
             if not use_early_stop and runs > 1 and attempt == 0:
                 seconds.pop()
                 continue
+            run_outputs.append(attempt_text)
             obj_samples.append(vec)
             scores.append(0.0)
             continue
@@ -514,6 +514,7 @@ def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE
         if not use_early_stop and runs > 1 and attempt == 0:
             seconds.pop()
             continue
+        run_outputs.append(attempt_text)
         scores.append(score)
         if use_early_stop and len(scores) >= 2 and len(scores) < runs:
             incumbent, direction, min_gain_val = early_stop
@@ -868,10 +869,13 @@ def save_kit(folder, card):
         "card.json", "log.jsonl", "last.txt", "best.txt", "pending-tree",
         "running.json", "running.log", "attestation.json", "archive.json",
         "pareto.json", "cases.jsonl", "candidate-cache.json",
+        "noise-last.txt", "last-base.txt",
     }
-    _runtime_dirs = {"data", "lanes", "frontier_outputs"}
+    _runtime_dirs = {"data", "lanes", "frontier_outputs", "__pycache__"}
     names += [str(path.relative_to(root)) for path in sorted(folder.rglob("*"))
               if path.name not in _runtime_files
+              and not path.name.endswith((".tmp", ".pyc"))
+              and "__pycache__" not in path.parts
               and not (set(path.relative_to(folder).parts[:1]) & _runtime_dirs)]
     files = [name for name in dict.fromkeys(names) if (root / name).is_file() and (root / name).stat().st_size <= FILE_LIMIT]
     meta = {key: card.get(key) for key in KIT_KEYS}
@@ -953,7 +957,6 @@ def init_command(meta):
         ("--val", "val"),
         ("--holdout", "holdout"),
         ("--holdout-every", "holdout_every"),
-        ("--holdout-vault", "holdout_vault"),
         ("--holdout-budget", "holdout_budget"),
         ("--stat-test", "stat_test"),
         ("--max-steps", "max_steps"),
@@ -1056,10 +1059,10 @@ def run_holdout(folder, card, reason, charge_budget=True):
     holdout_mode = ["scalar"]
     holdout_values = [None]
 
-    def _parse_out(stdout_text):
+    def _parse_out(stdout_text, stderr_text=""):
         if objectives and pstate is not None:
             try:
-                vec = hc_pareto.parse_objective_values(stdout_text, objectives)
+                vec = hc_pareto.parse_objective_values((stdout_text or "") + "\n" + (stderr_text or ""), objectives)
                 holdout_mode[0] = "hypervolume"
                 holdout_values[0] = vec
                 return float(hc_pareto.compute_hypervolume([vec], pstate["reference"], pstate.get("scales") or {}, objectives))
@@ -1067,7 +1070,7 @@ def run_holdout(folder, card, reason, charge_budget=True):
                 pass
         holdout_mode[0] = "scalar"
         return read_score(
-            subprocess.CompletedProcess(args=card["holdout"], returncode=0, stdout=stdout_text, stderr=""),
+            subprocess.CompletedProcess(args=card["holdout"], returncode=0, stdout=stdout_text or "", stderr=stderr_text or ""),
             None,
             score_mode(card),
         )
@@ -1105,8 +1108,8 @@ def run_holdout(folder, card, reason, charge_budget=True):
             if res is None:
                 raise Fail(f"holdout timed out after {card['timeout']}s")
             if res.returncode != 0:
-                raise Fail(f"holdout failed (exit {res.returncode}): {tail(res.stdout + res.stderr)}")
-            raw_score = float(_parse_out((res.stdout or "") + "\n" + (res.stderr or "")))
+                raise Fail(f"holdout failed (exit {res.returncode}; blind output redacted)")
+            raw_score = float(_parse_out(res.stdout or "", res.stderr or ""))
         else:
             raw_score, _, _ = measure([card["holdout"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache)
         if use_thresholdout:
@@ -1161,6 +1164,15 @@ def cmd_init(args):
         raise Fail(f"--stat-test tests per-case dev stdout and cannot be combined with --select-on {sel_mode} (blind val).")
     if args.paired and sel_mode != "dev":
         raise Fail("--paired is only supported with --select-on dev")
+    if getattr(args, "holdout_budget", None) is not None:
+        if args.holdout_budget < 1:
+            raise Fail("--holdout-budget must be a positive integer >= 1")
+        if not args.holdout:
+            raise Fail("--holdout-budget requires --holdout")
+    if getattr(args, "holdout_vault", None) and not args.holdout:
+        raise Fail("--holdout-vault requires --holdout")
+    if getattr(args, "thresholdout", False) and not args.holdout:
+        raise Fail("--thresholdout requires --holdout")
     if args.holdout_every is not None:
         if args.holdout_every < 1:
             raise Fail("--holdout-every must be at least 1")
@@ -1545,7 +1557,8 @@ def cmd_try(args):
                 if pstate is None:
                     raise Fail("pareto.json is missing for a multi-objective climb.")
                 pareto_eval = hc_pareto.evaluate_candidate(pstate, cand_vals, step, args.idea)
-                dev_score = float(pareto_eval["new_hv"])
+                cand_single_hv = float(hc_pareto.compute_hypervolume([cand_vals], pstate["reference"], pstate.get("scales") or {}, objectives))
+                dev_score = float(pareto_eval["new_hv"]) if pareto_eval["accepted"] else cand_single_hv
                 row["values"] = cand_vals
                 row["hypervolume"] = dev_score
             if measure_meta.get("early_stopped"):
@@ -1623,7 +1636,13 @@ def cmd_try(args):
                     f"(p={stat_res['p_value']:.4f} > alpha={card.get('alpha', 0.05)}{ci_part}, n={stat_res['n']})"
                 )
         pareto_ok = bool(pareto_eval and pareto_eval["accepted"]) if objectives else False
-        should_keep = (pareto_ok or (args.fix and accept_drop)) if objectives else (better(card, score, best) or simpler_keep or (args.fix and (held or accept_drop)))
+        pareto_held = bool(
+            objectives
+            and row.get("values")
+            and card["best"].get("values")
+            and hc_pareto.vectors_equal(row["values"], card["best"]["values"], objectives)
+        )
+        should_keep = (pareto_ok or (args.fix and (pareto_held or accept_drop))) if objectives else (better(card, score, best) or simpler_keep or (args.fix and (held or accept_drop)))
         if stat_rejected or not should_keep:
             try:
                 hc_telemetry.record_run_outputs(
@@ -1732,13 +1751,22 @@ def cmd_try(args):
     if val_score is not None:
         best_obj["dev_score"] = dev_score
         best_obj["val_score"] = val_score
-    if objectives and pareto_eval is not None and pareto_eval["accepted"]:
+    if objectives and pareto_eval is not None and (pareto_eval["accepted"] or (args.fix and accept_drop)):
         head_tree = git("rev-parse", "HEAD^{tree}")
-        new_pstate = pareto_eval["state"]
-        for pt in new_pstate["frontier"]:
-            if pt["step"] == step and not pt.get("commit"):
-                pt["commit"] = head_commit
-                pt["tree"] = head_tree
+        if pareto_eval["accepted"]:
+            new_pstate = pareto_eval["state"]
+            for pt in new_pstate["frontier"]:
+                if pt["step"] == step and not pt.get("commit"):
+                    pt["commit"] = head_commit
+                    pt["tree"] = head_tree
+        else:
+            new_pstate = hc_pareto.init_pareto_state(
+                objectives, row.get("values") or {}, commit=head_commit, tree=head_tree, idea=args.idea,
+            )
+            if new_pstate.get("frontier"):
+                new_pstate["frontier"][0]["step"] = step
+            score = float(new_pstate["hypervolume"])
+            best_obj["score"] = score
         git("update-ref", f"refs/hillclimb/{card['name']}/pareto/step-{step}", head_commit)
         hc_pareto.save_pareto(folder, new_pstate)
         if (folder / "best.txt").is_file():
@@ -1792,8 +1820,11 @@ def cmd_try(args):
     if sel_reached and (not has_ht or not prev_sel_reached):
         if card.get("holdout") and not card.get("holdout_once"):
             _set_running(folder, "holdout", phase="holdout", step=step, idea="bar reached holdout check")
+        holdout = None
         try:
             holdout = None if card.get("holdout_once") else run_holdout(folder, card, "bar reached")
+        except Fail as exc:
+            print(f"Holdout check at bar failed ({exc}) — kept step stands; run `climb.py holdout {card['name']} --why final` once resolved.")
         finally:
             _clear_running(folder)
         log_now = rows(folder)
@@ -2104,30 +2135,44 @@ def audit_codebase_heuristic_density(touched_prod_files):
 
 
 def _split_scale_info(card, holdouts):
-    """Determine whether Dev and Holdout share a raw unit, have distinct target spans, or have incommensurable HV vs scalar units."""
+    """Determine whether Dev and Holdout share a raw unit, have distinct target/baseline spans, or have incommensurable HV vs scalar units."""
     if not holdouts:
         return {"mode": "raw", "dev_span": None, "ho_span": None}
+    direction = card.get("direction") or "max"
     baseline = card.get("baseline")
     target = card.get("target")
     ho_target = card.get("holdout_target")
     h0 = holdouts[0].get("score")
+    v0 = holdouts[0].get("visible")
+    if not isinstance(v0, (int, float)):
+        v0 = baseline
     if (
         isinstance(baseline, (int, float))
         and isinstance(target, (int, float))
         and isinstance(ho_target, (int, float))
         and isinstance(h0, (int, float))
     ):
-        dev_span = abs(float(target) - float(baseline))
-        ho_span = abs(float(ho_target) - float(h0))
-        if dev_span > 1e-9 and ho_span > 1e-9:
-            rel_diff = abs(dev_span - ho_span) / max(dev_span, ho_span)
+        dev_dir_span = (float(target) - float(baseline)) if direction == "max" else (float(baseline) - float(target))
+        ho_dir_span = (float(ho_target) - float(h0)) if direction == "max" else (float(h0) - float(ho_target))
+        if dev_dir_span > 1e-9 and ho_dir_span > 1e-9:
+            rel_diff = abs(dev_dir_span - ho_dir_span) / max(dev_dir_span, ho_dir_span)
             if rel_diff > 0.15:
-                return {"mode": "target_normalized", "dev_span": dev_span, "ho_span": ho_span}
+                return {"mode": "target_normalized", "dev_span": dev_dir_span, "ho_span": ho_dir_span}
     if card.get("objectives"):
-        modes = {row.get("holdout_mode") for row in holdouts if row.get("holdout_mode")}
-        # If holdout emitted scalar values (or legacy holdout without objective values) while Dev is hypervolume, units are incommensurable.
-        if "hypervolume" not in modes:
+        modes = {row.get("holdout_mode") for row in holdouts}
+        if modes != {"hypervolume"}:
             return {"mode": "incommensurable_hv_scalar", "dev_span": None, "ho_span": None}
+    if (
+        ho_target is None
+        and isinstance(v0, (int, float))
+        and isinstance(h0, (int, float))
+        and abs(float(v0)) > 1e-9
+        and abs(float(h0)) > 1e-9
+        and (float(v0) * float(h0) > 0)
+    ):
+        ratio_mag = max(abs(float(v0)), abs(float(h0))) / min(abs(float(v0)), abs(float(h0)))
+        if ratio_mag >= 1.5:
+            return {"mode": "baseline_normalized", "dev_span": abs(float(v0)), "ho_span": abs(float(h0))}
     return {"mode": "raw", "dev_span": None, "ho_span": None}
 
 
@@ -2138,7 +2183,7 @@ def _normalized_transfer_ratio(card, holdouts, win_dev_gain, h_gain):
     scale = _split_scale_info(card, holdouts)
     if scale["mode"] == "incommensurable_hv_scalar":
         return None
-    if scale["mode"] == "target_normalized":
+    if scale["mode"] in ("target_normalized", "baseline_normalized"):
         dev_prog = win_dev_gain / scale["dev_span"]
         ho_prog = h_gain / scale["ho_span"]
         return round(ho_prog / dev_prog, 3) if dev_prog > 1e-9 else None
@@ -2190,7 +2235,7 @@ def holdout_trajectory_introspection(card, holdouts):
         seg_h = norm(pt["holdout"], pts[idx - 1]["holdout"]) if idx > 0 else 0.0
         cum_dev = norm(pt["visible"], v0)
         cum_h = norm(pt["holdout"], h0)
-        if scale["mode"] == "target_normalized":
+        if scale["mode"] in ("target_normalized", "baseline_normalized"):
             seg_dev_u = seg_dev / scale["dev_span"]
             seg_h_u = seg_h / scale["ho_span"]
             cum_dev_u = cum_dev / scale["dev_span"]
@@ -2234,7 +2279,7 @@ def holdout_trajectory_introspection(card, holdouts):
             after_dev = norm(last_pt["visible"], pts[i]["visible"])
             after_h = norm(last_pt["holdout"], pts[i]["holdout"])
             if early_h > 1e-9 and after_dev >= sat_floor:
-                if scale["mode"] == "target_normalized":
+                if scale["mode"] in ("target_normalized", "baseline_normalized"):
                     inc_tr = (after_h / scale["ho_span"]) / (after_dev / scale["dev_span"])
                 elif scale["mode"] == "incommensurable_hv_scalar":
                     # Only flag plateau on incommensurable HV vs scalar when holdout actually stalled/regressed.
@@ -2269,10 +2314,10 @@ def holdout_trajectory_introspection(card, holdouts):
     current_gap = checkpoints[-1]["gap"]
     gap_delta = round(current_gap - start_gap, 6)
     gap_widening_warning = None
-    if scale["mode"] == "target_normalized":
+    if scale["mode"] in ("target_normalized", "baseline_normalized"):
         if current_gap >= 0.15 and gap_delta >= 0.05:
             gap_widening_warning = (
-                f"DEV-HOLDOUT GAP WIDENING WARNING: target-normalized visible-vs-holdout gap widened from "
+                f"DEV-HOLDOUT GAP WIDENING WARNING: scale-normalized visible-vs-holdout gap widened from "
                 f"{round(start_gap * 100)}% -> {round(current_gap * 100)}% "
                 f"(visible {number(last_pt['visible'])} vs holdout {number(last_pt['holdout'])}). "
                 "Stop squeezing the same Dev split — diagnose baseline Dev privilege or architectural asymmetry."
@@ -2808,6 +2853,7 @@ def cmd_raise(args):
         raise Fail("Reach the current bar before you raise it.")
     old = card["target"]
     card["target"] = bar(args.target, card["best"]["score"], card["direction"])
+    card["target_text"] = number(card["target"])
     if reached(card, card["best"]["score"]):
         raise Fail("The new bar is already met. Pick a harder one.")
     old_label = number(old) if old is not None else "none"
@@ -2846,13 +2892,8 @@ def cmd_relock(args):
         )
         if objectives:
             relock_values = relock_meta.get("objective_values") or {}
-            pstate = hc_pareto.load_pareto(folder)
-            if pstate is not None:
-                dev_score = float(hc_pareto.compute_hypervolume([relock_values], pstate["reference"], pstate.get("scales") or {}, objectives))
-            else:
-                new_p = hc_pareto.init_pareto_state(objectives, relock_values, commit="", tree="", idea=f"relock: {args.why[:80]}")
-                hc_pareto.save_pareto(folder, new_p)
-                dev_score = float(new_p["hypervolume"])
+            preview_p = hc_pareto.init_pareto_state(objectives, relock_values, commit="", tree="", idea=f"relock: {args.why[:80]}")
+            dev_score = float(preview_p["hypervolume"])
         if card.get("val"):
             _set_running(folder, "relock", phase="val", idea=args.why)
             val_score, _ = measure_val(card)
@@ -2864,8 +2905,24 @@ def cmd_relock(args):
         cache_path.unlink(missing_ok=True)
         _clear_running(folder)
     new_head = git("rev-parse", "HEAD")
+    cur_step = len([r for r in rows(folder) if r["kind"] == "step"])
+    if objectives and relock_values is not None:
+        new_tree = git("rev-parse", "HEAD^{tree}")
+        new_p = hc_pareto.init_pareto_state(
+            objectives, relock_values, commit=new_head, tree=new_tree, idea=f"relock: {args.why[:80]}",
+        )
+        if new_p.get("frontier"):
+            new_p["frontier"][0]["step"] = cur_step
+        hc_pareto.save_pareto(folder, new_p)
+        git("update-ref", f"refs/hillclimb/{card['name']}/pareto/step-{cur_step}", new_head)
+        if (folder / "best.txt").is_file():
+            f_dir = folder / "frontier_outputs"
+            f_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(folder / "best.txt", f_dir / f"step-{cur_step}.txt")
+        dev_score = float(new_p["hypervolume"])
+        score = select_score(card, dev_score, val_score)
     card["fingerprint"] = fingerprint(card["lock"])
-    best_obj = {"score": score, "commit": new_head, "step": len([r for r in rows(folder) if r["kind"] == "step"])}
+    best_obj = {"score": score, "commit": new_head, "step": cur_step}
     if val_score is not None:
         best_obj["dev_score"] = dev_score
         best_obj["val_score"] = val_score
@@ -3278,6 +3335,8 @@ def cmd_budget(args):
             card["holdout_target_text"] = raw_ht
             changes.append(f"holdout_target={number(ht_val)}")
     if getattr(args, "holdout_budget", None) is not None:
+        if not card.get("holdout"):
+            raise Fail("--holdout-budget requires --holdout on this climb")
         if args.holdout_budget < 1:
             raise Fail("--holdout-budget must be a positive integer >= 1")
         card["holdout_budget"] = int(args.holdout_budget)
@@ -3848,6 +3907,9 @@ def cmd_race_start(args):
             "why": None,
             "delta_summary": None,
             "seed_patch": str(seed_patch) if seed_patch else None,
+            "clone_paths": clone_paths,
+            "link_paths": link_paths,
+            "exclude_globs": exclude_globs,
             "created_at": time.time(),
             "started_at": None,
             "finished_at": None,
@@ -4007,7 +4069,8 @@ def cmd_race_check(args):
                 if pstate is None:
                     raise Fail("pareto.json is missing for a multi-objective climb.")
                 pareto_eval = hc_pareto.evaluate_candidate(pstate, cand_vals, 0, args.idea)
-                dev_score = float(pareto_eval["new_hv"])
+                cand_single_hv = float(hc_pareto.compute_hypervolume([cand_vals], pstate["reference"], pstate.get("scales") or {}, objectives))
+                dev_score = float(pareto_eval["new_hv"]) if pareto_eval["accepted"] else cand_single_hv
                 meta["values"] = cand_vals
                 meta["hypervolume"] = dev_score
             if lane_measure_meta.get("early_stopped"):
@@ -4089,7 +4152,16 @@ def cmd_race_check(args):
         _export_worktree_patch(worktree, lane_dir / "patch.diff")
         delta_block, delta_summary = diff_check_outputs(folder / "best.txt", last_out, card["direction"])
         is_winner = bool(pareto_eval and pareto_eval["accepted"]) if objectives else better(card, score, best)
-        held = score >= best if card["direction"] == "max" else score <= best
+        if objectives:
+            held = bool(
+                meta.get("values")
+                and card["best"].get("values")
+                and hc_pareto.vectors_equal(meta["values"], card["best"]["values"], objectives)
+            )
+            why_no_win = None if is_winner else (pareto_eval.get("reason") if pareto_eval else "dominated")
+        else:
+            held = score >= best if card["direction"] == "max" else score <= best
+            why_no_win = None if is_winner else ("held best" if held else "no gain")
         meta.update({
             "status": "winner" if is_winner else "checked",
             "phase": "done",
@@ -4104,7 +4176,7 @@ def cmd_race_check(args):
             "files": files_changed,
             "diff_lines": diff_lines,
             "delta_summary": delta_summary,
-            "why": None if is_winner else ("held best" if held else "no gain"),
+            "why": why_no_win,
             "finished_at": time.time(),
             "pid": None,
         })
@@ -4131,6 +4203,8 @@ def cmd_race_status(args):
     best = card["best"]["score"]
     direction = card["direction"]
     lanes = _list_lanes(folder)
+    objectives = card.get("objectives")
+    pstate_now = hc_pareto.load_pareto(folder) if objectives else None
     enriched = []
     for meta in lanes:
         eff = _effective_lane_status(meta)
@@ -4139,7 +4213,10 @@ def cmd_race_status(args):
             elapsed = round(max(0.0, time.time() - meta["started_at"]), 1)
         score = meta.get("score")
         delta = (score - best) if isinstance(score, (int, float)) else None
-        beats = better(card, score, best) if isinstance(score, (int, float)) and meta.get("guards_ok") is not False else False
+        if objectives and pstate_now is not None and isinstance(meta.get("values"), dict) and meta.get("guards_ok") is not False:
+            beats = bool(hc_pareto.evaluate_candidate(pstate_now, meta["values"], 0, "")["accepted"])
+        else:
+            beats = better(card, score, best) if isinstance(score, (int, float)) and meta.get("guards_ok") is not False else False
         enriched.append({**meta, "effective_status": eff, "elapsed": elapsed, "delta_vs_current_best": delta, "beats_current_best": beats})
 
     def sort_key(m):
@@ -4359,7 +4436,9 @@ def cmd_race_graft(args):
     graft_wt = wt_root / f"_graft_{lane_a}_{lane_b}_{uuid.uuid4().hex[:6]}"
     graft_out = graft_dir / "last.txt"
     graft_patch = graft_dir / "patch.diff"
+    graft_patch_tmp = graft_dir / f".patch-{uuid.uuid4().hex[:8]}.tmp"
     graft_cache = graft_dir / "candidate-cache.json"
+    graft_lock = _lane_lock(graft_dir)
     best = card["best"]["score"]
     objectives = card.get("objectives")
     pareto_eval = None
@@ -4368,101 +4447,126 @@ def cmd_race_graft(args):
     graft_files = []
     graft_lines = 0
     graft_meta_out = {}
-    git("worktree", "add", "--detach", str(graft_wt), base_commit, cwd=main_root)
+    eff_clone = list(dict.fromkeys((card.get("race_clone") or []) + (meta_a.get("clone_paths") or []) + (meta_b.get("clone_paths") or [])))
+    eff_link = list(dict.fromkeys((card.get("race_link") or []) + (meta_a.get("link_paths") or []) + (meta_b.get("link_paths") or [])))
+    eff_excl = list(dict.fromkeys((card.get("race_exclude") or []) + (meta_a.get("exclude_globs") or []) + (meta_b.get("exclude_globs") or [])))
     try:
-        _hydrate_lane_worktree(
-            main_root, card, graft_wt,
-            card.get("race_clone") or [], card.get("race_link") or [], card.get("race_exclude") or [],
-        )
-        for lane_name, patch_file in ((lane_a, dir_a / "patch.diff"), (lane_b, dir_b / "patch.diff")):
-            ap = subprocess.run(
-                ["git", "apply", "--3way", "--whitespace=nowarn", str(patch_file)],
-                cwd=graft_wt, capture_output=True, text=True,
-            )
-            unmerged = subprocess.run(["git", "ls-files", "-u"], cwd=graft_wt, capture_output=True, text=True).stdout.strip()
-            if ap.returncode != 0 or unmerged:
-                raise Fail(
-                    f"Graft conflict applying {lane_name!r} onto {lane_a}+{lane_b}: "
-                    f"{(ap.stderr or ap.stdout or 'merge conflict').strip()}"
-                )
-            git("reset", "-q", cwd=graft_wt)
-        if card["lock"] and fingerprint(card["lock"], root=graft_wt) != card["fingerprint"]:
-            raise Fail("Grafted patches modified locked files.")
-        graft_files, graft_lines = diff_stats([graft_wt], base_root=graft_wt)
-        _export_worktree_patch(graft_wt, graft_patch)
-        graft_env = {
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "HILLCLIMB_LANE": graft_lane,
-            "HILLCLIMB_CACHE_FILE": str(graft_cache),
-            "HILLCLIMB_CACHE_TOKEN": uuid.uuid4().hex,
-        }
-        es_incumbent = card["best"].get("dev_score", best)
-        es_cfg = (
-            (es_incumbent, card["direction"], threshold(card["min_gain"], es_incumbent))
-            if card.get("race_early_stop") and card["runs"] >= 3 and not objectives
-            else None
-        )
-        dev_score, _, dev_seconds = measure(
-            card["check"], card["runs"], card["timeout"], graft_out, card["score"], score_mode(card),
-            env=graft_env, cwd=graft_wt, early_stop=es_cfg, meta_out=graft_meta_out, objectives=objectives,
-        )
-        if objectives:
-            cand_vals = graft_meta_out.get("objective_values") or {}
-            pstate = hc_pareto.load_pareto(folder)
-            if pstate is None:
-                raise Fail("pareto.json is missing for a multi-objective climb.")
-            pareto_eval = hc_pareto.evaluate_candidate(pstate, cand_vals, 0, f"graft {lane_a} + {lane_b}")
-            dev_score = float(pareto_eval["new_hv"])
+        git("worktree", "add", "--detach", str(graft_wt), base_commit, cwd=main_root)
         try:
-            hc_telemetry.record_run_outputs(
-                graft_dir, graft_meta_out.get("run_outputs") or [],
-                step=0, commit=base_commit, lane=graft_lane,
-            )
-        except Exception:
-            pass
-        val_seconds = 0.0
-        if card.get("val"):
-            val_score, val_seconds = measure_val(card, cwd=graft_wt)
-        score = select_score(card, dev_score, val_score)
-        seconds = dev_seconds + val_seconds
-        failed = failing_guards(card["guards"], card["timeout"], env=graft_env, cwd=graft_wt)
-        if failed:
-            raise Fail(f"Grafted candidate failed guard: {failed[0]}\n{failed[1]}")
-    finally:
-        graft_cache.unlink(missing_ok=True)
-        _remove_lane_worktree(main_root, graft_wt)
+            _hydrate_lane_worktree(main_root, card, graft_wt, eff_clone, eff_link, eff_excl)
+            for lane_name, patch_file in ((lane_a, dir_a / "patch.diff"), (lane_b, dir_b / "patch.diff")):
+                ap = subprocess.run(
+                    ["git", "apply", "--3way", "--whitespace=nowarn", str(patch_file)],
+                    cwd=graft_wt, capture_output=True, text=True,
+                )
+                unmerged = subprocess.run(["git", "ls-files", "-u"], cwd=graft_wt, capture_output=True, text=True).stdout.strip()
+                if ap.returncode != 0 or unmerged:
+                    raise Fail(
+                        f"Graft conflict applying {lane_name!r} onto {lane_a}+{lane_b}: "
+                        f"{(ap.stderr or ap.stdout or 'merge conflict').strip()}"
+                    )
+                git("reset", "-q", cwd=graft_wt)
+            if card["lock"] and fingerprint(card["lock"], root=graft_wt) != card["fingerprint"]:
+                raise Fail("Grafted patches modified locked files.")
+            graft_files, graft_lines = diff_stats([graft_wt], base_root=graft_wt)
+            _export_worktree_patch(graft_wt, graft_patch_tmp)
+            graft_env = {
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "HILLCLIMB_LANE": graft_lane,
+                "HILLCLIMB_CACHE_FILE": str(graft_cache),
+                "HILLCLIMB_CACHE_TOKEN": uuid.uuid4().hex,
+            }
+            if card.get("paired"):
+                dev_score, _, dev_seconds = paired(
+                    graft_dir, card, cache_env=graft_env, roots=[graft_wt],
+                    last_out=graft_out, meta_out=graft_meta_out,
+                )
+            else:
+                es_incumbent = card["best"].get("dev_score", best)
+                es_cfg = (
+                    (es_incumbent, card["direction"], threshold(card["min_gain"], es_incumbent))
+                    if card.get("race_early_stop") and card["runs"] >= 3 and not objectives
+                    else None
+                )
+                dev_score, _, dev_seconds = measure(
+                    card["check"], card["runs"], card["timeout"], graft_out, card["score"], score_mode(card),
+                    env=graft_env, cwd=graft_wt, early_stop=es_cfg, meta_out=graft_meta_out, objectives=objectives,
+                )
+            if objectives:
+                cand_vals = graft_meta_out.get("objective_values") or {}
+                pstate = hc_pareto.load_pareto(folder)
+                if pstate is None:
+                    raise Fail("pareto.json is missing for a multi-objective climb.")
+                pareto_eval = hc_pareto.evaluate_candidate(pstate, cand_vals, 0, f"graft {lane_a} + {lane_b}")
+                cand_single_hv = float(hc_pareto.compute_hypervolume([cand_vals], pstate["reference"], pstate.get("scales") or {}, objectives))
+                dev_score = float(pareto_eval["new_hv"]) if pareto_eval["accepted"] else cand_single_hv
+            try:
+                hc_telemetry.record_run_outputs(
+                    graft_dir, graft_meta_out.get("run_outputs") or [],
+                    step=0, commit=base_commit, lane=graft_lane,
+                )
+            except Exception:
+                pass
+            val_seconds = 0.0
+            if card.get("val"):
+                val_score, val_seconds = measure_val(card, cwd=graft_wt)
+            score = select_score(card, dev_score, val_score)
+            seconds = dev_seconds + val_seconds
+            failed = failing_guards(card["guards"], card["timeout"], env=graft_env, cwd=graft_wt)
+            if failed:
+                raise Fail(f"Grafted candidate failed guard: {failed[0]}\n{failed[1]}")
+            os.replace(graft_patch_tmp, graft_patch)
+        finally:
+            graft_patch_tmp.unlink(missing_ok=True)
+            graft_cache.unlink(missing_ok=True)
+            _remove_lane_worktree(main_root, graft_wt)
 
-    delta = score - best
-    is_winner = bool(pareto_eval and pareto_eval["accepted"]) if objectives else better(card, score, best)
-    held = score >= best if card["direction"] == "max" else score <= best
-    _, delta_summary = diff_check_outputs(folder / "best.txt", graft_out, card["direction"])
-    graft_meta = {
-        "lane": graft_lane,
-        "climb": card["name"],
-        "worktree": str(graft_wt),
-        "base_commit": base_commit,
-        "idea": f"graft({lane_a} + {lane_b})",
-        "status": "winner" if is_winner else "checked",
-        "phase": "done",
-        "score": score,
-        "dev_score": dev_score if val_score is not None else None,
-        "val_score": val_score,
-        "delta": round(delta, 6),
-        "beats_best": is_winner,
-        "held": held,
-        "guards_ok": True,
-        "seconds": round(seconds, 2),
-        "files": graft_files,
-        "diff_lines": graft_lines,
-        "delta_summary": delta_summary,
-        "graft_parents": [lane_a, lane_b],
-        "finished_at": time.time(),
-        "pid": None,
-    }
-    if objectives and graft_meta_out.get("objective_values"):
-        graft_meta["values"] = graft_meta_out["objective_values"]
-        graft_meta["hypervolume"] = dev_score
-    _write_lane_meta(graft_dir, graft_meta)
+        delta = score - best
+        is_winner = bool(pareto_eval and pareto_eval["accepted"]) if objectives else better(card, score, best)
+        if objectives:
+            held = bool(
+                graft_meta_out.get("objective_values")
+                and card["best"].get("values")
+                and hc_pareto.vectors_equal(graft_meta_out["objective_values"], card["best"]["values"], objectives)
+            )
+            why_no_win = None if is_winner else (pareto_eval.get("reason") if pareto_eval else "dominated")
+        else:
+            held = score >= best if card["direction"] == "max" else score <= best
+            why_no_win = None if is_winner else ("held best" if held else "no gain")
+        _, delta_summary = diff_check_outputs(folder / "best.txt", graft_out, card["direction"])
+        graft_meta = {
+            "lane": graft_lane,
+            "climb": card["name"],
+            "worktree": str(graft_wt),
+            "base_commit": base_commit,
+            "idea": f"graft({lane_a} + {lane_b})",
+            "status": "winner" if is_winner else "checked",
+            "phase": "done",
+            "score": score,
+            "dev_score": dev_score if val_score is not None else None,
+            "val_score": val_score,
+            "delta": round(delta, 6),
+            "beats_best": is_winner,
+            "held": held,
+            "guards_ok": True,
+            "why": why_no_win,
+            "seconds": round(seconds, 2),
+            "files": graft_files,
+            "diff_lines": graft_lines,
+            "delta_summary": delta_summary,
+            "graft_parents": [lane_a, lane_b],
+            "clone_paths": eff_clone,
+            "link_paths": eff_link,
+            "exclude_globs": eff_excl,
+            "finished_at": time.time(),
+            "pid": None,
+        }
+        if objectives and graft_meta_out.get("objective_values"):
+            graft_meta["values"] = graft_meta_out["objective_values"]
+            graft_meta["hypervolume"] = dev_score
+        _write_lane_meta(graft_dir, graft_meta)
+    finally:
+        graft_lock.close()
 
     result = {
         "lane": graft_lane,
@@ -4868,7 +4972,7 @@ def parse(argv):
                       help="external 0700 directory for process-isolated holdout signing key & query budget state")
     init.add_argument("--holdout-budget", type=int,
                       help="maximum blind holdout queries allowed across the climb (enforced cryptographically in vault)")
-    init.add_argument("--stat-test", choices=["bootstrap", "permutation"],
+    init.add_argument("--stat-test", choices=["bootstrap", "permutation", "mcnemar", "wilcoxon"],
                       help="require paired case-level statistical significance before keeping a gain")
     init.add_argument("--alpha", type=float, default=0.05,
                       help="significance threshold for --stat-test (default: 0.05)")
