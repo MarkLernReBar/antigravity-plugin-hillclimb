@@ -25,7 +25,7 @@ import { kitById, RigEditor } from "./ui/RigEditor.js";
 import { TreeView } from "./ui/TreeView.js";
 import { OutcomeDrawer } from "./ui/OutcomeDrawer.js";
 import { Portfolio, type PromotionPreviewRow } from "./ui/Portfolio.js";
-import { RepoClimbsView, type RepoClimbsPayload } from "./ui/RepoClimbsView.js";
+import { RepoClimbsView, type ClimbSteerRequest, type RepoClimbsPayload } from "./ui/RepoClimbsView.js";
 import { InsightsView } from "./ui/InsightsView.js";
 import { ReportsView } from "./ui/ReportsView.js";
 import { InlineDecisionCard, type InlineDecisionPayload } from "./ui/InlineDecisionCard.js";
@@ -479,6 +479,36 @@ function HillClimbApp() {
       }
     },
     [project, track, callTool],
+  );
+
+  const handleSteerClimb = useCallback(
+    async (req: ClimbSteerRequest): Promise<{ ok: boolean; message: string }> => {
+      if (!project) return { ok: false, message: "Select a project first." };
+      try {
+        const res = await callTool<{
+          ok: boolean;
+          action: string;
+          message: string;
+          repoClimbs?: RepoClimbsPayload;
+        }>("app_climb_steer", {
+          projectId: project,
+          climbName: req.climbName,
+          action: req.action,
+          target: req.target,
+          secondary: req.secondary,
+          directory: req.directory,
+        });
+        if (res.repoClimbs) setRepoClimbs(res.repoClimbs);
+        const msg = res.message || `${req.action} completed.`;
+        setNotice(msg);
+        return { ok: Boolean(res.ok), message: msg };
+      } catch (e) {
+        const msg = `${req.action} failed: ${errMsg(e)}`;
+        setNotice(msg);
+        return { ok: false, message: msg };
+      }
+    },
+    [project, callTool],
   );
 
   const handleOpenOutcomeFromClimb = useCallback((outcomeKey: string) => {
@@ -1585,6 +1615,7 @@ function HillClimbApp() {
                 attachedContextId={attachedContext?.id ?? null}
                 onAttachContext={canAttachContext ? handleAttachContext : undefined}
                 onOpenFile={handleOpenFile}
+                onSteerClimb={handleSteerClimb}
               />
             ) : page === "insights" ? (
               <InsightsView

@@ -548,14 +548,21 @@ function ParallelRaceTrack({
   climb,
   selectedSource,
   onSelectSource,
+  onSteerClimb,
 }: {
   climb: ScannedClimb;
   selectedSource: string;
   onSelectSource: (source: string) => void;
+  onSteerClimb?: (req: ClimbSteerRequest) => Promise<{ ok: boolean; message: string }>;
 }) {
   const lanes = climb.raceLanes ?? [];
   const hasRunning = lanes.some((l) => l.status === "running");
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
+  const checkedLanes = lanes.filter((l) => l.status === "checked" || l.status === "winner");
+  const [graftA, setGraftA] = useState("");
+  const [graftB, setGraftB] = useState("");
+  const [graftBusy, setGraftBusy] = useState(false);
+  const [graftMsg, setGraftMsg] = useState<{ ok: boolean; text: string } | null>(null);
   useEffect(() => {
     if (!hasRunning) return;
     const id = window.setInterval(() => setNowSec(Date.now() / 1000), 1000);
@@ -568,6 +575,31 @@ function ParallelRaceTrack({
   const winnerCount = lanes.filter((l) => l.beatsBest && l.status !== "promoted").length;
   const phases = lanePhases(climb);
   const isMin = climb.direction === "min";
+  const laneA = graftA && checkedLanes.some((l) => l.lane === graftA) ? graftA : checkedLanes[0]?.lane ?? "";
+  const laneB =
+    graftB && graftB !== laneA && checkedLanes.some((l) => l.lane === graftB)
+      ? graftB
+      : checkedLanes.find((l) => l.lane !== laneA)?.lane ?? "";
+
+  const handleGraft = async () => {
+    if (!onSteerClimb || !laneA || !laneB || laneA === laneB) return;
+    setGraftBusy(true);
+    setGraftMsg(null);
+    try {
+      const res = await onSteerClimb({
+        climbName: climb.name,
+        directory: climb.directory,
+        action: "race_graft",
+        target: laneA,
+        secondary: laneB,
+      });
+      setGraftMsg({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setGraftMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setGraftBusy(false);
+    }
+  };
 
   return (
     <section className="cl-race-wrap" aria-label="Parallel Race Track">
@@ -592,6 +624,36 @@ function ParallelRaceTrack({
           </span>
         ) : null}
       </div>
+
+      {onSteerClimb && checkedLanes.length >= 2 ? (
+        <div className="cl-small" style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", marginBottom: 8 }}>
+          <span className="cl-muted">Graft lanes:</span>
+          <select aria-label="Graft lane A" value={laneA} onChange={(e) => setGraftA(e.target.value)}>
+            {checkedLanes.map((l) => (
+              <option key={l.lane} value={l.lane}>{l.lane}</option>
+            ))}
+          </select>
+          <span className="cl-muted">+</span>
+          <select aria-label="Graft lane B" value={laneB} onChange={(e) => setGraftB(e.target.value)}>
+            {checkedLanes.map((l) => (
+              <option key={l.lane} value={l.lane}>{l.lane}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="hill-action-btn"
+            disabled={graftBusy || !laneA || !laneB || laneA === laneB}
+            onClick={() => void handleGraft()}
+          >
+            {graftBusy ? "Grafting…" : "Graft lanes"}
+          </button>
+          {graftMsg ? (
+            <span className={graftMsg.ok ? "cl-split-delta-ok" : "cl-split-delta-warn"} role="status">
+              {graftMsg.text}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="cl-race-grid">
         {lanes.map((lane) => {
@@ -1633,6 +1695,16 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
       diffMeta: string;
       skeptic: string | null;
       time: string;
+      devScore?: number | null;
+      valScore?: number | null;
+      statTest?: ScannedClimbRow["statTest"];
+      earlyStopped?: boolean;
+      runsSaved?: number | null;
+      simpler?: boolean;
+      complexityDelta?: { lines: number; regexes: number } | null;
+      archiveCell?: string | null;
+      thresholdoutTriggered?: boolean | null;
+      values?: Record<string, number> | null;
     }> = [];
     let stepNum = 0;
     for (const row of climb.rows) {
@@ -1691,6 +1763,15 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
           diffMeta,
           skeptic: null,
           time: relativeTime(row.time),
+          devScore: row.devScore ?? null,
+          valScore: row.valScore ?? null,
+          statTest: row.statTest ?? null,
+          earlyStopped: row.earlyStopped === true,
+          runsSaved: row.runsSaved ?? null,
+          simpler: row.simpler === true,
+          complexityDelta: row.complexityDelta ?? null,
+          archiveCell: row.archiveCell ?? null,
+          values: row.values ?? null,
         });
         continue;
       }
@@ -1719,6 +1800,7 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
           diffMeta: "",
           skeptic: null,
           time: relativeTime(row.time),
+          thresholdoutTriggered: row.thresholdoutTriggered ?? null,
         });
         continue;
       }
@@ -1749,6 +1831,7 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
           diffMeta: "",
           skeptic: null,
           time: relativeTime(row.time),
+          thresholdoutTriggered: row.thresholdoutTriggered ?? null,
         });
         continue;
       }
@@ -1833,10 +1916,53 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
               <div className="cl-event-head">
                 <span className={`cl-pill cl-pill-${e.tone}`}>{e.badge}</span>
                 {e.skeptic ? <span className="cl-pill cl-pill-ok">Skeptic-audited</span> : null}
+                {e.simpler ? (
+                  <span className="cl-pill cl-pill-ok">
+                    Simpler
+                    {e.complexityDelta
+                      ? ` (${e.complexityDelta.lines >= 0 ? `+${e.complexityDelta.lines}` : e.complexityDelta.lines}L${
+                          e.complexityDelta.regexes !== 0
+                            ? `, ${e.complexityDelta.regexes >= 0 ? `+${e.complexityDelta.regexes}` : e.complexityDelta.regexes} regex`
+                            : ""
+                        })`
+                      : ""}
+                  </span>
+                ) : null}
+                {e.statTest ? (
+                  <span className={`cl-pill ${e.statTest.significant ? "cl-pill-ok" : "cl-pill-warn"}`}>
+                    {e.statTest.method ?? "stat"}
+                    {typeof e.statTest.pValue === "number" ? ` p=${fmtNum(e.statTest.pValue)}` : ""}
+                    {typeof e.statTest.n === "number" ? ` (n=${e.statTest.n})` : ""}
+                  </span>
+                ) : null}
+                {e.thresholdoutTriggered ? <span className="cl-pill cl-pill-info">Thresholdout DP</span> : null}
                 <span className="cl-event-score">
                   {e.score !== null ? <strong>{fmtNum(e.score)}</strong> : null}
                   {e.delta ? <span className="cl-delta"> ({e.delta})</span> : null}
                 </span>
+                {typeof e.devScore === "number" || typeof e.valScore === "number" ? (
+                  <span className="cl-meta-chip">
+                    {typeof e.devScore === "number" ? `dev ${fmtNum(e.devScore)}` : ""}
+                    {typeof e.devScore === "number" && typeof e.valScore === "number" ? " / " : ""}
+                    {typeof e.valScore === "number" ? `val ${fmtNum(e.valScore)}` : ""}
+                  </span>
+                ) : null}
+                {e.earlyStopped ? (
+                  <span className="cl-meta-chip">
+                    Early-stopped
+                    {typeof e.runsSaved === "number" && e.runsSaved > 0
+                      ? ` · saved ${e.runsSaved} run${e.runsSaved === 1 ? "" : "s"}`
+                      : ""}
+                  </span>
+                ) : null}
+                {e.archiveCell ? <span className="cl-meta-chip">Archive: {e.archiveCell}</span> : null}
+                {e.values && Object.keys(e.values).length > 0 ? (
+                  <span className="cl-meta-chip">
+                    {Object.entries(e.values)
+                      .map(([k, v]) => `${k}=${fmtNum(v)}`)
+                      .join(" · ")}
+                  </span>
+                ) : null}
                 {e.duration ? <span className="cl-meta-chip">{e.duration}</span> : null}
                 {e.diffMeta ? <span className="cl-meta-chip">{e.diffMeta}</span> : null}
                 {e.time ? <span className="cl-muted cl-event-time">{e.time}</span> : null}
@@ -2264,6 +2390,7 @@ export function RepoClimbsView({
                     climb={chosen}
                     selectedSource={chosenLogSource}
                     onSelectSource={setChosenLogSource}
+                    onSteerClimb={onSteerClimb}
                   />
                 ) : null}
 
@@ -2447,6 +2574,49 @@ export function RepoClimbsView({
                         ) : null}
                         <dt>Direction</dt>
                         <dd>{chosen.direction === "min" ? "Lower is better" : "Higher is better"} ({chosen.scoreMode ?? "failure-count"})</dd>
+                        {chosen.objectives && chosen.objectives.length > 0 ? (
+                          <>
+                            <dt>Pareto objectives</dt>
+                            <dd>
+                              <code>{chosen.objectives.map((o) => `${o.name}:${o.direction}`).join(", ")}</code>
+                            </dd>
+                          </>
+                        ) : null}
+                        {chosen.statTest ? (
+                          <>
+                            <dt>Statistical test</dt>
+                            <dd>
+                              <code>{chosen.statTest}</code>
+                              {typeof chosen.alpha === "number" ? <span className="cl-muted"> (alpha {chosen.alpha})</span> : null}
+                            </dd>
+                          </>
+                        ) : null}
+                        {chosen.preferSimpler || chosen.raceEarlyStop || chosen.autoMinGain ? (
+                          <>
+                            <dt>Selection policies</dt>
+                            <dd>
+                              {[
+                                chosen.preferSimpler ? "prefer-simpler (parsimony)" : null,
+                                chosen.raceEarlyStop ? "race early-stop" : null,
+                                chosen.autoMinGain ? "auto min-gain" : null,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </dd>
+                          </>
+                        ) : null}
+                        {chosen.vaultStatus ? (
+                          <>
+                            <dt>Holdout vault</dt>
+                            <dd>
+                              {chosen.vaultStatus.enabled ? "Isolated vault" : "Local holdout"}
+                              {chosen.vaultStatus.budget !== null
+                                ? ` · budget ${chosen.vaultStatus.remaining ?? chosen.vaultStatus.budget}/${chosen.vaultStatus.budget}`
+                                : ""}
+                              {chosen.vaultStatus.thresholdout ? " · Thresholdout DP" : ""}
+                            </dd>
+                          </>
+                        ) : null}
                         <dt>Regression guards</dt>
                         <dd><code>{chosen.guards.join(" ; ") || "none"}</code></dd>
                         <dt>Holdout check</dt>
