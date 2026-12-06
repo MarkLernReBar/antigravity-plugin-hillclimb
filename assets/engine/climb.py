@@ -1356,10 +1356,11 @@ def run_holdout(folder, card, reason, charge_budget=True):
     entry = {"kind": "holdout", "score": score, "visible": card["best"]["score"], "why": reason}
     if objectives:
         entry["holdout_mode"] = holdout_mode[0]
-        if holdout_values[0] is not None:
-            entry["values"] = holdout_values[0]
-        if holdout_single_hv[0] is not None:
-            entry["single_point_hv"] = holdout_single_hv[0]
+        if not use_thresholdout:
+            if holdout_values[0] is not None:
+                entry["values"] = holdout_values[0]
+            if holdout_single_hv[0] is not None:
+                entry["single_point_hv"] = holdout_single_hv[0]
     if receipt is not None:
         entry["receipt"] = receipt
     if thresholdout_triggered is not None:
@@ -1816,11 +1817,15 @@ def cmd_try(args):
                     raise Fail("pareto.json is missing for a multi-objective climb.")
                 pareto_eval = hc_pareto.evaluate_candidate(pstate, cand_vals, step, args.idea)
                 cand_single_hv = float(hc_pareto.compute_hypervolume([cand_vals], pstate["reference"], pstate.get("scales") or {}, objectives))
-                if not card["paired"]:
-                    if select_mode(card) != "dev":
+                if select_mode(card) != "dev":
+                    if not card["paired"]:
                         dev_score = cand_single_hv
-                    else:
-                        dev_score = float(pareto_eval["new_hv"]) if pareto_eval["accepted"] else cand_single_hv
+                elif pareto_eval["accepted"]:
+                    dev_score = float(pareto_eval["new_hv"])
+                elif args.fix and card["best"].get("values") and hc_pareto.vectors_equal(cand_vals, card["best"]["values"], objectives):
+                    dev_score = float(pstate["hypervolume"])
+                elif not card["paired"]:
+                    dev_score = cand_single_hv
                 row["values"] = cand_vals
                 row["hypervolume"] = dev_score
             if measure_meta.get("early_stopped"):
@@ -2020,7 +2025,7 @@ def cmd_try(args):
         best_obj["val_score"] = val_score
     if objectives and row.get("values") is not None:
         best_obj["values"] = row.get("values")
-    if objectives and pareto_eval is not None and (pareto_eval["accepted"] or (args.fix and accept_drop) or select_mode(card) != "dev"):
+    if objectives and pareto_eval is not None and (pareto_eval["accepted"] or (args.fix and (accept_drop or pareto_held)) or select_mode(card) != "dev"):
         head_tree = git("rev-parse", "HEAD^{tree}")
         if pareto_eval["accepted"]:
             new_pstate = pareto_eval["state"]
@@ -2028,6 +2033,20 @@ def cmd_try(args):
                 if pt["step"] == step and not pt.get("commit"):
                     pt["commit"] = head_commit
                     pt["tree"] = head_tree
+        elif args.fix and pareto_held and select_mode(card) == "dev":
+            new_pstate = hc_pareto.load_pareto(folder)
+            if new_pstate is not None:
+                for pt in new_pstate.get("frontier") or []:
+                    if hc_pareto.vectors_equal(pt.get("values") or {}, row.get("values") or {}, objectives):
+                        pt["commit"] = head_commit
+                        pt["tree"] = head_tree
+                        pt["step"] = step
+                        break
+                dev_score = float(new_pstate["hypervolume"])
+                score = select_score(card, dev_score, val_score)
+                row["score"] = score
+                row["hypervolume"] = dev_score
+                best_obj["score"] = score
         elif args.fix and accept_drop:
             cur_p = hc_pareto.load_pareto(folder) or {}
             ref_vec = cur_p.get("reference")
@@ -4402,11 +4421,13 @@ def cmd_race_check(args):
                     raise Fail("pareto.json is missing for a multi-objective climb.")
                 pareto_eval = hc_pareto.evaluate_candidate(pstate, cand_vals, 0, args.idea)
                 cand_single_hv = float(hc_pareto.compute_hypervolume([cand_vals], pstate["reference"], pstate.get("scales") or {}, objectives))
-                if not card["paired"]:
-                    if select_mode(card) != "dev":
+                if select_mode(card) != "dev":
+                    if not card["paired"]:
                         dev_score = cand_single_hv
-                    else:
-                        dev_score = float(pareto_eval["new_hv"]) if pareto_eval["accepted"] else cand_single_hv
+                elif pareto_eval["accepted"]:
+                    dev_score = float(pareto_eval["new_hv"])
+                elif not card["paired"]:
+                    dev_score = cand_single_hv
                 meta["values"] = cand_vals
                 meta["hypervolume"] = dev_score
             if lane_measure_meta.get("early_stopped"):
@@ -4845,11 +4866,13 @@ def cmd_race_graft(args):
                     raise Fail("pareto.json is missing for a multi-objective climb.")
                 pareto_eval = hc_pareto.evaluate_candidate(pstate, cand_vals, 0, f"graft {lane_a} + {lane_b}")
                 cand_single_hv = float(hc_pareto.compute_hypervolume([cand_vals], pstate["reference"], pstate.get("scales") or {}, objectives))
-                if not card["paired"]:
-                    if select_mode(card) != "dev":
+                if select_mode(card) != "dev":
+                    if not card["paired"]:
                         dev_score = cand_single_hv
-                    else:
-                        dev_score = float(pareto_eval["new_hv"]) if pareto_eval["accepted"] else cand_single_hv
+                elif pareto_eval["accepted"]:
+                    dev_score = float(pareto_eval["new_hv"])
+                elif not card["paired"]:
+                    dev_score = cand_single_hv
             try:
                 hc_telemetry.record_run_outputs(
                     graft_dir, graft_meta_out.get("run_outputs") or [],
