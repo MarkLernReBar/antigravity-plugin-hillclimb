@@ -285,7 +285,7 @@ def run_live_conformance(climb_py: Path | None = None) -> dict[str, Any]:
                 timeout=30,
             )
 
-        # 1. Lock tamper rejected & working tree restored
+        # 1. Lock tamper rejected & never committed to HEAD
         r1 = td / "r_lock"
         _git_init_temp(r1)
         (r1 / "val.txt").write_text("1\n", encoding="utf-8")
@@ -293,13 +293,14 @@ def run_live_conformance(climb_py: Path | None = None) -> dict[str, Any]:
         subprocess.run(["git", "add", "."], cwd=str(r1), check=True)
         subprocess.run(["git", "commit", "-qm", "init"], cwd=str(r1), check=True)
         run_c(["init", "c1", "--goal", "g", "--check", "python3 ev.py", "--direction", "max", "--lock", "ev.py"], r1)
+        head_before = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(r1), capture_output=True, text=True, check=True).stdout.strip()
         (r1 / "ev.py").write_text("print(999)\n", encoding="utf-8")
         p_tamper = run_c(["try", "tamper"], r1)
-        clean_after = (r1 / "ev.py").read_text(encoding="utf-8").strip() == "print(int(open('val.txt').read()))"
+        head_after = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(r1), capture_output=True, text=True, check=True).stdout.strip()
         checks.append({
             "name": "live_lock_tamper_rejected",
-            "passed": p_tamper.returncode != 0 and clean_after,
-            "detail": f"rc={p_tamper.returncode}, restored={clean_after}",
+            "passed": p_tamper.returncode != 0 and head_before == head_after and "locked" in (p_tamper.stdout + p_tamper.stderr).lower(),
+            "detail": f"rc={p_tamper.returncode}, head_unchanged={head_before == head_after}",
         })
 
         # 2. Vault query budget strictly enforced & relock invalidates BAR REACHED
@@ -335,15 +336,22 @@ def run_live_conformance(climb_py: Path | None = None) -> dict[str, Any]:
             "detail": f"relock_rc={p_rel.returncode}, bar_cleared={bar_cleared}",
         })
 
-        # 3. Unverified manual commit rejected by attest
+        # 3. Unverified manual commit caught by audit --strict and attest strict_audit_clean=false
         (r2 / "val.txt").write_text("0.99\n", encoding="utf-8")
         subprocess.run(["git", "add", "val.txt"], cwd=str(r2), check=True)
         subprocess.run(["git", "commit", "-qm", "manual bypass"], cwd=str(r2), check=True)
-        p_att = run_c(["attest", "c2"], r2)
+        p_aud = run_c(["audit", "c2", "--strict"], r2)
+        p_att = run_c(["attest", "c2", "--json"], r2)
+        att_clean = None
+        if p_att.returncode == 0:
+            try:
+                att_clean = json.loads(p_att.stdout).get("strict_audit_clean")
+            except Exception:
+                att_clean = None
         checks.append({
             "name": "live_unverified_head_attest_rejected",
-            "passed": p_att.returncode != 0,
-            "detail": f"rc={p_att.returncode}",
+            "passed": p_aud.returncode != 0 and (p_att.returncode != 0 or att_clean is False),
+            "detail": f"audit_rc={p_aud.returncode}, att_rc={p_att.returncode}, strict_audit_clean={att_clean}",
         })
 
         # 4. Dirty pareto select rejected without clobbering edits

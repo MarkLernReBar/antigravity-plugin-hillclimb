@@ -119,7 +119,10 @@ def _stage_locked_paths(repo_root: Path, snap_dir: Path, extra_locked_paths: lis
     snap_res = snap_dir.resolve()
     staged_files: list[Path] = []
     for raw in extra_locked_paths:
-        rel = str(raw).replace("\\", "/").strip().lstrip("./")
+        rel = str(raw).replace("\\", "/").strip()
+        while rel.startswith("./"):
+            rel = rel[2:]
+        rel = rel.lstrip("/")
         if not rel or rel.startswith(".."):
             continue
         src = (root_res / rel).resolve()

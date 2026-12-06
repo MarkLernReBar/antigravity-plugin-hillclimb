@@ -36,7 +36,10 @@ def compute_content_tree_sha(
         if p_read.returncode != 0:
             raise RuntimeError(f"git read-tree {ref} failed: {p_read.stderr.strip()}")
         for raw in exclude_paths or []:
-            rel = str(raw).replace("\\", "/").lstrip("./")
+            rel = str(raw).replace("\\", "/").strip()
+            while rel.startswith("./"):
+                rel = rel[2:]
+            rel = rel.lstrip("/")
             if not rel or rel.startswith("..") or rel.startswith(".git/") or rel.startswith(".hill-climb/"):
                 continue
             subprocess.run(

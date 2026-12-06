@@ -859,10 +859,15 @@ def save_kit(folder, card):
     root = repo()
     inside = [lock for lock in card["lock"] if not lock.startswith("..")]
     names = git("ls-files", "--", *inside).splitlines() if inside else []
+    _runtime_files = {
+        "card.json", "log.jsonl", "last.txt", "best.txt", "pending-tree",
+        "running.json", "running.log", "attestation.json", "archive.json",
+        "pareto.json", "cases.jsonl", "candidate-cache.json",
+    }
+    _runtime_dirs = {"data", "lanes", "frontier_outputs"}
     names += [str(path.relative_to(root)) for path in sorted(folder.rglob("*"))
-              if path.name not in ("card.json", "log.jsonl", "last.txt", "best.txt", "pending-tree", "running.json", "running.log")
-              and "data" not in path.relative_to(folder).parts[:1]
-              and "lanes" not in path.relative_to(folder).parts[:1]]
+              if path.name not in _runtime_files
+              and not (set(path.relative_to(folder).parts[:1]) & _runtime_dirs)]
     files = [name for name in dict.fromkeys(names) if (root / name).is_file() and (root / name).stat().st_size <= FILE_LIMIT]
     meta = {key: card.get(key) for key in KIT_KEYS}
     meta["repos"] = [{"path": os.path.relpath(extra["path"], root)} for extra in card.get("repos", [])]
@@ -921,7 +926,12 @@ def find_kit(spec):
 
 
 def init_command(meta):
-    words = ["python3", os.path.abspath(__file__), "init", meta["name"], "--goal", meta["goal"], "--direction", meta["direction"]]
+    words = ["python3", os.path.abspath(__file__), "init", meta["name"], "--goal", meta["goal"]]
+    if meta.get("objectives"):
+        spec = ",".join(f"{o['name']}:{o['direction']}" for o in meta["objectives"])
+        words += ["--objectives", spec]
+    else:
+        words += ["--direction", meta["direction"]]
     for check in [meta["check"]] if isinstance(meta["check"], str) else meta["check"]:
         words += ["--check", check]
     for guard in meta["guards"]:
@@ -938,15 +948,26 @@ def init_command(meta):
         ("--val", "val"),
         ("--holdout", "holdout"),
         ("--holdout-every", "holdout_every"),
+        ("--holdout-vault", "holdout_vault"),
+        ("--holdout-budget", "holdout_budget"),
+        ("--stat-test", "stat_test"),
         ("--max-steps", "max_steps"),
         ("--max-hours", "max_hours"),
     ):
         if meta.get(key) is not None:
             words += [flag, str(meta[key])]
+    if meta.get("stat_test") and meta.get("alpha") is not None:
+        words += ["--alpha", str(meta["alpha"])]
+    if meta.get("thresholdout"):
+        words.append("--thresholdout")
+        if meta.get("thresholdout_tol") is not None:
+            words += ["--thresholdout-tol", str(meta["thresholdout_tol"])]
+        if meta.get("thresholdout_noise") is not None:
+            words += ["--thresholdout-noise", str(meta["thresholdout_noise"])]
     if meta.get("select_on") and meta.get("select_on") != "dev":
         words += ["--select-on", str(meta["select_on"])]
     words += ["--after", meta["after"], "--runs", str(meta["runs"]), "--min-gain", str(meta["min_gain"]), "--timeout", str(meta["timeout"])]
-    for flag in ("paired", "hard", "holdout_once"):
+    for flag in ("paired", "hard", "holdout_once", "prefer_simpler", "race_early_stop", "auto_min_gain"):
         if meta.get(flag):
             words.append(f"--{flag.replace('_', '-')}")
     for lock in meta["lock"]:
@@ -1003,6 +1024,20 @@ def _vault_dir_for(card):
     return None
 
 
+def _vault_budget_status(card):
+    """Return (used, budget, remaining) when a vault query budget is configured, else None."""
+    budget = card.get("holdout_budget")
+    vault_dir = _vault_dir_for(card)
+    if vault_dir is None or budget is None:
+        return None
+    try:
+        st = hc_sandbox.load_vault_state(vault_dir)
+        used = int(st.get("queries_used", 0))
+        return used, int(budget), max(0, int(budget) - used)
+    except Exception:
+        return 0, int(budget), int(budget)
+
+
 def run_holdout(folder, card, reason, charge_budget=True):
     if not card["holdout"]:
         return None
@@ -1011,8 +1046,21 @@ def run_holdout(folder, card, reason, charge_budget=True):
     use_thresholdout = bool(card.get("thresholdout")) and reason != "baseline"
     thresholdout_triggered = None
     commit_sha = card.get("best", {}).get("commit") or git("rev-parse", "HEAD")
+    objectives = card.get("objectives")
+    pstate = hc_pareto.load_pareto(folder) if objectives else None
+    holdout_mode = ["scalar"]
+    holdout_values = [None]
 
     def _parse_out(stdout_text):
+        if objectives and pstate is not None:
+            try:
+                vec = hc_pareto.parse_objective_values(stdout_text, objectives)
+                holdout_mode[0] = "hypervolume"
+                holdout_values[0] = vec
+                return float(hc_pareto.hypervolume([vec], objectives, pstate["reference"], pstate.get("scales")))
+            except ValueError:
+                pass
+        holdout_mode[0] = "scalar"
         return read_score(
             subprocess.CompletedProcess(args=card["holdout"], returncode=0, stdout=stdout_text, stderr=""),
             None,
@@ -1041,12 +1089,21 @@ def run_holdout(folder, card, reason, charge_budget=True):
                 parse_score=_parse_out,
                 charge_budget=charge_budget,
                 thresholdout_fn=th_fn,
+                extra_locked_paths=card.get("lock") or [],
             )
         except hc_sandbox.SandboxError as err:
             raise Fail(str(err)) from None
     else:
         no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
-        raw_score, _, _ = measure([card["holdout"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache)
+        if objectives and pstate is not None:
+            res, out, err = _run(card["holdout"], card["timeout"], env=no_cache)
+            if res is None:
+                raise Fail(f"holdout timed out after {card['timeout']}s")
+            if res.returncode != 0:
+                raise Fail(f"holdout failed (exit {res.returncode}): {tail(res.stdout + res.stderr)}")
+            raw_score = float(_parse_out((res.stdout or "") + "\n" + (res.stderr or "")))
+        else:
+            raw_score, _, _ = measure([card["holdout"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache)
         if use_thresholdout:
             tol = float(card.get("thresholdout_tol") if card.get("thresholdout_tol") is not None else 0.02)
             sigma = float(card.get("thresholdout_noise") if card.get("thresholdout_noise") is not None else 0.01)
@@ -1054,6 +1111,10 @@ def run_holdout(folder, card, reason, charge_budget=True):
         else:
             score = raw_score
     entry = {"kind": "holdout", "score": score, "visible": card["best"]["score"], "why": reason}
+    if objectives:
+        entry["holdout_mode"] = holdout_mode[0]
+        if holdout_values[0] is not None:
+            entry["values"] = holdout_values[0]
     if receipt is not None:
         entry["receipt"] = receipt
     if thresholdout_triggered is not None:
@@ -1318,7 +1379,9 @@ def cmd_init(args):
     print(save_kit(folder, card))
     print(f"Baseline {number(score)} ({args.direction}){_split_tag(card, dev_score, val_score)}, check takes {seconds:.1f}s.")
     if holdout is not None:
-        print(f"Holdout baseline {number(holdout)}.")
+        vb = _vault_budget_status(card)
+        vb_note = f" (vault budget: {vb[2]}/{vb[1]} remaining)" if vb is not None else ""
+        print(f"Holdout baseline {number(holdout)}.{vb_note}")
     elif holdout_error is not None:
         print(f"Warning: holdout baseline failed ({holdout_error}). Dev baseline is saved.")
         print(f"Do not inspect holdout files; record the blind baseline first with: climb.py holdout {args.name} --why baseline")
@@ -1790,14 +1853,14 @@ def _signed_delta(delta):
 
 
 def kept_since_holdout(log):
-    """Count kept steps since the last holdout run (or since start if no holdout run yet)."""
+    """Count kept steps or relocks since the last holdout run (or since start if no holdout run yet)."""
     last_h_idx = -1
     for idx, row in enumerate(log):
         if row.get("kind") == "holdout":
             last_h_idx = idx
     return sum(
         1 for row in log[last_h_idx + 1:]
-        if row.get("kind") == "step" and row.get("result") == "kept"
+        if (row.get("kind") == "step" and row.get("result") == "kept") or row.get("kind") == "relock"
     )
 
 
@@ -2009,6 +2072,48 @@ def audit_codebase_heuristic_density(touched_prod_files):
     }
 
 
+def _split_scale_info(card, holdouts):
+    """Determine whether Dev and Holdout share a raw unit, have distinct target spans, or have incommensurable HV vs scalar units."""
+    if not holdouts:
+        return {"mode": "raw", "dev_span": None, "ho_span": None}
+    baseline = card.get("baseline")
+    target = card.get("target")
+    ho_target = card.get("holdout_target")
+    h0 = holdouts[0].get("score")
+    if (
+        isinstance(baseline, (int, float))
+        and isinstance(target, (int, float))
+        and isinstance(ho_target, (int, float))
+        and isinstance(h0, (int, float))
+    ):
+        dev_span = abs(float(target) - float(baseline))
+        ho_span = abs(float(ho_target) - float(h0))
+        if dev_span > 1e-9 and ho_span > 1e-9:
+            rel_diff = abs(dev_span - ho_span) / max(dev_span, ho_span)
+            if rel_diff > 0.15:
+                return {"mode": "target_normalized", "dev_span": dev_span, "ho_span": ho_span}
+    if card.get("objectives"):
+        modes = {row.get("holdout_mode") for row in holdouts if row.get("holdout_mode")}
+        # If holdout emitted scalar values (or legacy holdout without objective values) while Dev is hypervolume, units are incommensurable.
+        if "hypervolume" not in modes:
+            return {"mode": "incommensurable_hv_scalar", "dev_span": None, "ho_span": None}
+    return {"mode": "raw", "dev_span": None, "ho_span": None}
+
+
+def _normalized_transfer_ratio(card, holdouts, win_dev_gain, h_gain):
+    """Return scale-aware transfer ratio (None when units are incommensurable HV vs scalar without dual targets)."""
+    if h_gain is None or win_dev_gain <= 1e-9:
+        return None
+    scale = _split_scale_info(card, holdouts)
+    if scale["mode"] == "incommensurable_hv_scalar":
+        return None
+    if scale["mode"] == "target_normalized":
+        dev_prog = win_dev_gain / scale["dev_span"]
+        ho_prog = h_gain / scale["ho_span"]
+        return round(ho_prog / dev_prog, 3) if dev_prog > 1e-9 else None
+    return round(h_gain / win_dev_gain, 3)
+
+
 def holdout_trajectory_introspection(card, holdouts):
     """Analyze checkpoint-by-checkpoint transfer, post-peak Dev saturation, and widening Dev-Holdout gaps."""
     direction = card["direction"]
@@ -2045,6 +2150,7 @@ def holdout_trajectory_introspection(card, holdouts):
             "post_plateau_transfer": None,
         }
 
+    scale = _split_scale_info(card, holdouts)
     h0 = pts[0]["holdout"]
     v0 = pts[0]["visible"]
     checkpoints = []
@@ -2053,9 +2159,22 @@ def holdout_trajectory_introspection(card, holdouts):
         seg_h = norm(pt["holdout"], pts[idx - 1]["holdout"]) if idx > 0 else 0.0
         cum_dev = norm(pt["visible"], v0)
         cum_h = norm(pt["holdout"], h0)
-        seg_tr = round(seg_h / seg_dev, 3) if idx > 0 and seg_dev > 1e-9 else None
-        cum_tr = round(cum_h / cum_dev, 3) if idx > 0 and cum_dev > 1e-9 else None
-        gap = (pt["visible"] - pt["holdout"]) if direction == "max" else (pt["holdout"] - pt["visible"])
+        if scale["mode"] == "target_normalized":
+            seg_dev_u = seg_dev / scale["dev_span"]
+            seg_h_u = seg_h / scale["ho_span"]
+            cum_dev_u = cum_dev / scale["dev_span"]
+            cum_h_u = cum_h / scale["ho_span"]
+            seg_tr = round(seg_h_u / seg_dev_u, 3) if idx > 0 and seg_dev_u > 1e-9 else None
+            cum_tr = round(cum_h_u / cum_dev_u, 3) if idx > 0 and cum_dev_u > 1e-9 else None
+            gap = cum_dev_u - cum_h_u
+        elif scale["mode"] == "incommensurable_hv_scalar":
+            seg_tr = None
+            cum_tr = None
+            gap = 0.0
+        else:
+            seg_tr = round(seg_h / seg_dev, 3) if idx > 0 and seg_dev > 1e-9 else None
+            cum_tr = round(cum_h / cum_dev, 3) if idx > 0 and cum_dev > 1e-9 else None
+            gap = (pt["visible"] - pt["holdout"]) if direction == "max" else (pt["holdout"] - pt["visible"])
         checkpoints.append({
             "index": idx,
             "why": pt["why"],
@@ -2084,7 +2203,13 @@ def holdout_trajectory_introspection(card, holdouts):
             after_dev = norm(last_pt["visible"], pts[i]["visible"])
             after_h = norm(last_pt["holdout"], pts[i]["holdout"])
             if early_h > 1e-9 and after_dev >= sat_floor:
-                inc_tr = after_h / after_dev
+                if scale["mode"] == "target_normalized":
+                    inc_tr = (after_h / scale["ho_span"]) / (after_dev / scale["dev_span"])
+                elif scale["mode"] == "incommensurable_hv_scalar":
+                    # Only flag plateau on incommensurable HV vs scalar when holdout actually stalled/regressed.
+                    inc_tr = 0.0 if after_h <= 1e-9 else 1.0
+                else:
+                    inc_tr = after_h / after_dev
                 if inc_tr < 0.15:
                     if best_cand is None or after_dev > best_cand["after_dev"]:
                         best_cand = {
@@ -2113,13 +2238,22 @@ def holdout_trajectory_introspection(card, holdouts):
     current_gap = checkpoints[-1]["gap"]
     gap_delta = round(current_gap - start_gap, 6)
     gap_widening_warning = None
-    scale_ref = max(abs(last_pt["visible"]), abs(baseline), 1e-6)
-    if current_gap >= max(0.08, scale_ref * 0.10) and gap_delta >= max(0.01, scale_ref * 0.015):
-        gap_widening_warning = (
-            f"DEV-HOLDOUT GAP WIDENING WARNING: visible-vs-holdout gap widened from {number(start_gap)} -> {number(current_gap)} "
-            f"({_signed_delta(gap_delta)} wider; visible {number(last_pt['visible'])} vs holdout {number(last_pt['holdout'])}). "
-            "Stop squeezing the same Dev split — diagnose baseline Dev privilege or architectural asymmetry."
-        )
+    if scale["mode"] == "target_normalized":
+        if current_gap >= 0.15 and gap_delta >= 0.05:
+            gap_widening_warning = (
+                f"DEV-HOLDOUT GAP WIDENING WARNING: target-normalized visible-vs-holdout gap widened from "
+                f"{round(start_gap * 100)}% -> {round(current_gap * 100)}% "
+                f"(visible {number(last_pt['visible'])} vs holdout {number(last_pt['holdout'])}). "
+                "Stop squeezing the same Dev split — diagnose baseline Dev privilege or architectural asymmetry."
+            )
+    elif scale["mode"] == "raw":
+        scale_ref = max(abs(last_pt["visible"]), abs(baseline), 1e-6)
+        if current_gap >= max(0.08, scale_ref * 0.10) and gap_delta >= max(0.01, scale_ref * 0.015):
+            gap_widening_warning = (
+                f"DEV-HOLDOUT GAP WIDENING WARNING: visible-vs-holdout gap widened from {number(start_gap)} -> {number(current_gap)} "
+                f"({_signed_delta(gap_delta)} wider; visible {number(last_pt['visible'])} vs holdout {number(last_pt['holdout'])}). "
+                "Stop squeezing the same Dev split — diagnose baseline Dev privilege or architectural asymmetry."
+            )
 
     return {
         "checkpoints": checkpoints,
@@ -2129,6 +2263,7 @@ def holdout_trajectory_introspection(card, holdouts):
         "current_gap": current_gap,
         "gap_delta": gap_delta,
         "post_plateau_transfer": post_plateau_transfer,
+        "scale_mode": scale["mode"],
     }
 
 
@@ -2189,8 +2324,8 @@ def low_transfer_warning(card, holdouts, min_ratio=LOW_TRANSFER_RATIO):
     floor = max(min_g * 2.0, target_span * 0.15) if (min_g > 0 or target_span > 0) else max(0.02, abs(baseline) * 0.03)
     if win_dev_gain < floor:
         return None
-    ratio = h_gain / win_dev_gain
-    if ratio >= min_ratio:
+    ratio = _normalized_transfer_ratio(card, holdouts, win_dev_gain, h_gain)
+    if ratio is None or ratio >= min_ratio:
         return None
     pct = round(ratio * 100)
     return (
@@ -2517,6 +2652,10 @@ def cmd_status(args):
         if row["kind"] == "raise":
             print(f"Raised {row['why']}")
     holdouts = [row for row in log if row["kind"] == "holdout"]
+    vb = _vault_budget_status(card)
+    if vb is not None:
+        th_lbl = " | Thresholdout ON" if card.get("thresholdout") else ""
+        print(f"Vault budget: {vb[2]}/{vb[1]} queries remaining ({vb[0]} used){th_lbl}.")
     if holdouts:
         print("Holdout " + ", ".join(f"{number(row['score'])} ({row['why']})" for row in holdouts))
         warn = holdout_transfer_warning(card, holdouts) or low_transfer_warning(card, holdouts)
@@ -2573,7 +2712,7 @@ def cmd_status(args):
                 else (number(holdouts[-1]["score"]) if holdouts else "not yet run")
             )
             print(
-                f"SELECTION BAR REACHED ({number(card['best']['score'])} meets {number(card['target'])}), "
+                f"SELECTION TARGET MET ({number(card['best']['score'])} meets {number(card['target'])}), "
                 f"BUT HOLDOUT TARGET NOT MET ({h_cur} vs {number(card['holdout_target'])}). Keep generalizing."
             )
         if stuck:
@@ -2612,6 +2751,9 @@ def cmd_holdout(args):
             print(warn)
     else:
         print(f"Holdout {number(score)}, visible best {number(card['best']['score'])}.")
+    vb = _vault_budget_status(card)
+    if vb is not None:
+        print(f"Vault budget: {vb[2]}/{vb[1]} queries remaining ({vb[0]} used).")
     if card.get("holdout_target") is not None:
         ht = card["holdout_target"]
         if bar_fully_reached(card, card["best"]["score"], holdouts, log_after):
@@ -2800,7 +2942,7 @@ def cmd_audit(args):
         v1 = holdouts[-1].get("visible")
         if isinstance(v0, (int, float)) and isinstance(v1, (int, float)) and abs(v1 - v0) > 1e-9:
             win_dev_gain = (v1 - v0) if card["direction"] == "max" else (v0 - v1)
-    transfer_ratio = round(h_gain / win_dev_gain, 3) if (h_gain is not None and win_dev_gain > 1e-9) else None
+    transfer_ratio = _normalized_transfer_ratio(card, holdouts, win_dev_gain, h_gain)
     bloat_warn = None
     if (
         transfer_ratio is not None
@@ -3075,6 +3217,11 @@ def cmd_budget(args):
             card["holdout_target"] = ht_val
             card["holdout_target_text"] = raw_ht
             changes.append(f"holdout_target={number(ht_val)}")
+    if getattr(args, "holdout_budget", None) is not None:
+        if args.holdout_budget < 1:
+            raise Fail("--holdout-budget must be a positive integer >= 1")
+        card["holdout_budget"] = int(args.holdout_budget)
+        changes.append(f"holdout_budget={card['holdout_budget']}")
     if getattr(args, "race_clone", None) is not None:
         cleaned = [p.strip().rstrip("/") for p in args.race_clone if p.strip()]
         card["race_clone"] = cleaned or None
@@ -4262,7 +4409,7 @@ def cmd_attest(args):
         v0, v1 = holdouts[0].get("visible"), holdouts[-1].get("visible")
         if isinstance(v0, (int, float)) and isinstance(v1, (int, float)) and abs(v1 - v0) > 1e-9:
             win_dev_gain = (v1 - v0) if card["direction"] == "max" else (v0 - v1)
-    transfer_ratio = round(h_gain / win_dev_gain, 3) if (h_gain is not None and win_dev_gain > 1e-9) else None
+    transfer_ratio = _normalized_transfer_ratio(card, holdouts, win_dev_gain, h_gain)
     bloat_warn = (
         transfer_ratio is not None
         and transfer_ratio < 0.40
@@ -4310,11 +4457,23 @@ def cmd_attest(args):
     except (ValueError, FileNotFoundError) as exc:
         raise Fail(str(exc))
 
+    out_path = Path(args.out).expanduser().resolve() if args.out else (folder / "attestation.json")
+    repo_res = repo().resolve()
+    rel_out = None
+    try:
+        cand_rel = out_path.relative_to(repo_res).as_posix()
+        if cand_rel and not cand_rel.startswith(".hill-climb/") and not cand_rel.startswith(".git/"):
+            rel_out = cand_rel
+    except ValueError:
+        rel_out = None
+    content_tree_sha = hc_attest.compute_content_tree_sha(repo_res, exclude_paths=[rel_out] if rel_out else None, ref=head_sha)
+
     payload = {
         "repo": repo().name,
         "climb": card["name"],
         "branch": card.get("branch"),
         "commit_sha": head_sha,
+        "content_tree_sha": content_tree_sha,
         "base_sha": card.get("start_commit"),
         "lock_fingerprint": card.get("fingerprint"),
         "direction": card.get("direction"),
@@ -4329,8 +4488,9 @@ def cmd_attest(args):
         "audit_findings_count": len(strict_findings),
         "audit_findings": strict_findings,
     }
+    if rel_out is not None:
+        payload["attestation_path"] = rel_out
     signed = hc_attest.sign_attestation(payload, key)
-    out_path = Path(args.out).expanduser().resolve() if args.out else (folder / "attestation.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
     if getattr(args, "json", False):
@@ -4590,6 +4750,7 @@ def parse(argv):
     budget.add_argument("--probe", help="set or update fast (<15s) pre-check probe command (pass '' to clear)")
     budget.add_argument("--holdout-every", type=int, help="set automatic blind holdout cadence in kept steps (0 to disable)")
     budget.add_argument("--holdout-target", help="set or update required blind holdout bar (pass '' or 'none' to clear)")
+    budget.add_argument("--holdout-budget", type=int, help="increase or set maximum blind holdout vault queries")
     budget.add_argument("--race-clone", action="append", help="default gitignored dir/file to CoW-clone into parallel race lanes (repeatable; pass '' to clear)")
     budget.add_argument("--race-link", action="append", help="default gitignored dir/file to symlink into parallel race lanes (repeatable; pass '' to clear)")
     budget.add_argument("--race-exclude", action="append", help="default glob to prune inside cloned race dirs, e.g. '*holdout*' (repeatable; pass '' to clear)")
