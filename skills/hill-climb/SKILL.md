@@ -101,7 +101,7 @@ Work toward a measurable goal in small steps. Each step prints a bare number; `c
 
 ### Setup (once per repo)
 
-Call **`hillclimb_setup`** (or `hillclimb setup --dir /abs/path/to/repo`). This writes `climb.py` and `judge.py` to `<repo>/.hill-climb/engine/`, copies the 5 benchmark kits to `<repo>/.hill-climb/kits/`, and adds `/.hill-climb/` to `.git/info/exclude`.
+Call **`hillclimb_setup`** (or `hillclimb setup --dir /abs/path/to/repo`). This writes `climb.py` and `judge.py` to `<repo>/.hill-climb/engine/`, deploys `verify-attestation.mjs` to `<repo>/.hill-climb/ci/`, copies the 6 benchmark kits to `<repo>/.hill-climb/kits/`, and adds `/.hill-climb/` to `.git/info/exclude`.
 
 Run every state-changing `climb.py` command directly in your own shell inside the repo:
 
@@ -264,7 +264,7 @@ Blockers: <exact blocker, or "none">
 | `pareto list\|select <step>` | Inspect multi-objective Pareto frontier (exact HSO hypervolume) and switch operating points |
 | `preflight-adversarial` / `check-invariance` | Red-team a check against deterministic exploit payloads and verify metamorphic invariance before locking |
 | `telemetry [name] [--json]` | Inspect structured `cases.jsonl` telemetry: flaky quarantine, failure clusters, and complementary lanes |
-| `attest [name] --out <file>` | Emit HMAC-SHA256 signed PR attestation (`hc-attest/1`) verified by `assets/ci/verify-attestation.mjs` |
+| `attest [name] --out <file>` | Emit HMAC-SHA256 signed PR attestation (`hc-attest/1` with `content_tree_sha`) verified by `.hill-climb/ci/verify-attestation.mjs --verify-tree` |
 | `drop [name]` | Abandon climb, preserve branch, restore base checkout |
 | `list` | List climbs in this repo |
 | `save [name]` | Save kit tarball |
@@ -277,7 +277,7 @@ Blockers: <exact blocker, or "none">
 | --- | --- | --- |
 | `hillclimb_open` | — | Open interactive UI (`tree` / `climbs` / `inbox` / `roadmap` / `flows` / `insights` / `reports`) |
 | `hillclimb_design` | — | Chat-first Design with Agents: scan repo UI components/tokens (`kit`), propose inline visual flow mockups/screenshots (`propose`), inspect approved flows (`inspect`), resolve visual pins (`resolve_pin`) |
-| `hillclimb_setup` | `setup [--dir]` | Install `climb.py`, `judge.py`, and 5 kits into `.hill-climb/` |
+| `hillclimb_setup` | `setup [--dir]` | Install `climb.py`, `judge.py`, CI verifier, and 6 kits into `.hill-climb/` |
 | `hillclimb_status` | `status [--name] [--dir] [--last N] [--json]` | Read `card.json` + `log.jsonl` (score, bar, trail, verdict) |
 | `hillclimb_card` | `card [--name] [--dir] [--json]` | Read rig, guards, holdout, lock hash, fingerprint |
 | `hillclimb_list` | `list [--dir] [--json]` | List climbs across repo and linked worktrees |
@@ -294,13 +294,14 @@ Blockers: <exact blocker, or "none">
 | `hillclimb_add_evidence` / `hillclimb_set_status` | `act` (`add_evidence`) | Version-scoped criterion evidence (with optional `attachments`) & evidence-backed `verified`/`broken` status |
 | `hillclimb_sync` | `sync [--project] [--dir] [--watch]` | Export read-only `.hillclimb/` mirror (`goals/`, `outcomes/`, `plans/`, `flows/`, `reports/`, `climbs/`, `tree.json`) |
 | `hillclimb_search` | `search <query> [--project] [--type]` | SQLite FTS5 full-text search across goals, outcomes, criteria, plans, evidence, comments, flows, artifacts, and climbs |
-| `hillclimb_insights` | `insights [--project] [--days N]` | Verified-per-day throughput, streak, actor provenance, and inner-loop climb keep rate / holdout gap telemetry |
-| `hillclimb_artifact` | `artifact list\|get\|generate\|save` / `export` | Evidence-backed Markdown reports (5 templates, citations, locks, history) & self-contained HTML/Markdown snapshot export |
+| `hillclimb_insights` | `insights [--project] [--days N] [--query]` | Verified-per-day throughput, streak, actor provenance, cross-climb transfer memory (`memory`), and inner-loop climb telemetry |
+| `hillclimb_artifact` | `artifact list\|get\|generate\|save\|delete` / `export` | Evidence-backed Markdown reports (5 templates, citations, locks, history) & self-contained HTML/Markdown snapshot export |
 | `hillclimb_import` | `import --blueprint <id> \| --file <md>` | Seed contracts from 5 blueprints or Markdown stories with 22-rule lint preview (`--propose` for Inbox review) |
 | `hillclimb_rig` / `hillclimb_search_start` / `hillclimb_search_status` / `hillclimb_search_summit` | — | Manage version-bound rigs (`repo`/`search`), dispatch workers, read live MAP-Elites grid, verify receipts |
-| `hillclimb_ingest_junit` / `hillclimb_post_test_evidence` | `ingest-junit` / `post-test-evidence` / `ingest-alert` | Dry-run or apply CI test evidence (`assets/ci/hillclimb-evidence.mjs`) or monitoring alerts (`denies` evidence) |
+| `hillclimb_ingest_junit` / `hillclimb_post_test_evidence` | `ingest-junit` / `post-test-evidence` / `ingest-alert` / `ingest-failure` | Dry-run or apply CI test evidence (`assets/ci/hillclimb-evidence.mjs`), monitoring alerts, or redacted production regression fixtures |
 | `hillclimb_study_preview` / `hillclimb_study_report` | `study-preview` / `study-report` | Equal-budget study spec matrix & result reports |
-| — | `serve [--port 4189] [--token <secret>]` | Opt-in loopback-only (`127.0.0.1`) Bearer-authenticated local REST API |
+| — | `memory [--project] [--query] [--json]` | Query SQLite cross-climb dev-to-holdout transfer memory (auto-syncs `cases.jsonl` and holdout windows) |
+| — | `serve [--port 4318] [--token <secret>]` | Opt-in loopback-only (`127.0.0.1`) Bearer-authenticated local REST API |
 
 ---
 
