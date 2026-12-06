@@ -645,16 +645,21 @@ export function validateDraft(draft: Draft, outcome: Outcome, kit: KitMeta | nul
 
   if (draft.engine === 'repo') {
     const runs = integer(draft.runs)
-    if (draft.runs.trim() !== '' && (runs === null || runs < 1)) need('runs', 'Runs is a whole number of measurements per score, at least 1.')
+    if (draft.runs.trim() !== '' && (runs === null || runs < 1 || runs > 1000)) need('runs', 'Runs is a whole number between 1 and 1000.')
     if (draft.minGain.trim() !== '' && !MIN_GAIN.test(draft.minGain.trim())) need('minGain', 'Minimum gain is a number or a percentage, like 1.5 or 2%.')
     if (draft.paired && runs !== null && runs < 2) need('runs', 'Paired measurement alternates candidate and incumbent, so it needs at least 2 runs per score.')
-    if (draft.maxSteps.trim() !== '' && (integer(draft.maxSteps) ?? 0) < 1) need('maxSteps', 'Max steps is a whole number, at least 1.')
-    if (draft.maxHours.trim() !== '' && (numeric(draft.maxHours) ?? 0) <= 0) need('maxHours', 'Max hours is a positive number.')
+    const maxStepsNum = integer(draft.maxSteps)
+    if (draft.maxSteps.trim() !== '' && (maxStepsNum === null || maxStepsNum < 1 || maxStepsNum > 100_000)) need('maxSteps', 'Max steps is a whole number between 1 and 100000.')
+    const maxHoursNum = numeric(draft.maxHours)
+    if (draft.maxHours.trim() !== '' && (maxHoursNum === null || maxHoursNum <= 0 || maxHoursNum > 8760)) need('maxHours', 'Max hours is a positive number up to 8760.')
     if (draft.hard && draft.maxSteps.trim() === '' && draft.maxHours.trim() === '') need('maxSteps', 'A hard stop needs a step or an hour limit to stop at.')
     if (draft.holdoutTarget.trim() !== '' && numeric(draft.holdoutTarget) === null) need('holdoutTarget', 'Holdout target must be a number.')
-    if (draft.holdoutBudget.trim() !== '' && (integer(draft.holdoutBudget) ?? 0) < 1) need('holdoutBudget', 'Holdout budget is a whole number, at least 1.')
-    if (draft.thresholdoutTol.trim() !== '' && (numeric(draft.thresholdoutTol) ?? 0) <= 0) need('thresholdoutTol', 'Thresholdout tolerance must be a positive number.')
-    if (draft.thresholdoutNoise.trim() !== '' && (numeric(draft.thresholdoutNoise) ?? -1) < 0) need('thresholdoutNoise', 'Thresholdout noise scale must be a non-negative number.')
+    const hbNum = integer(draft.holdoutBudget)
+    if (draft.holdoutBudget.trim() !== '' && (hbNum === null || hbNum < 1 || hbNum > 1000)) need('holdoutBudget', 'Holdout budget is a whole number between 1 and 1000.')
+    const thTolNum = numeric(draft.thresholdoutTol)
+    if (draft.thresholdoutTol.trim() !== '' && (thTolNum === null || thTolNum <= 0 || thTolNum > 1000)) need('thresholdoutTol', 'Thresholdout tolerance must be a positive number up to 1000.')
+    const thNoiseNum = numeric(draft.thresholdoutNoise)
+    if (draft.thresholdoutNoise.trim() !== '' && (thNoiseNum === null || thNoiseNum < 0 || thNoiseNum > 1000)) need('thresholdoutNoise', 'Thresholdout noise scale must be between 0 and 1000.')
     if (draft.alpha.trim() !== '') {
       const a = numeric(draft.alpha)
       if (a === null || a <= 0 || a >= 0.5) need('alpha', 'Significance alpha must be between 0 and 0.5 (e.g. 0.05).')
@@ -665,11 +670,29 @@ export function validateDraft(draft: Draft, outcome: Outcome, kit: KitMeta | nul
     if (draft.paired && (draft.selectOn === 'val' || draft.selectOn === 'min')) {
       need('selectOn', 'Paired measurement is only supported with select-on dev.')
     }
-    if (draft.objectives.trim() !== '' && draft.direction === 'min') {
-      need('objectives', 'Multi-objective Pareto mode always maximizes hypervolume; set direction to max.')
-    }
-    if (draft.objectives.trim() !== '' && draft.statTest !== '') {
-      need('objectives', 'Multi-objective Pareto mode cannot combine with single-scalar stat-test.')
+    if (draft.objectives.trim() !== '') {
+      const parts = draft.objectives.split(',').map((s) => s.trim()).filter(Boolean)
+      const seenObj = new Set<string>()
+      let badObj = false
+      for (const p of parts) {
+        const idx = p.indexOf(':')
+        const nm = idx > 0 ? p.slice(0, idx).trim() : ''
+        const dr = idx > 0 ? p.slice(idx + 1).trim() : ''
+        if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(nm) || (dr !== 'max' && dr !== 'min') || seenObj.has(nm)) {
+          badObj = true
+          break
+        }
+        seenObj.add(nm)
+      }
+      if (badObj || seenObj.size < 2) {
+        need('objectives', 'Objectives must list at least 2 unique <name>:max|min pairs (e.g. accuracy:max,latency_ms:min).')
+      }
+      if (draft.direction === 'min') {
+        need('objectives', 'Multi-objective Pareto mode always maximizes hypervolume; set direction to max.')
+      }
+      if (draft.statTest !== '') {
+        need('objectives', 'Multi-objective Pareto mode cannot combine with single-scalar stat-test.')
+      }
     }
   } else {
     if (!PROBLEM_ID.test(draft.problemId.trim())) need('problemId', 'Problem id is lowercase letters, digits, dot, dash or underscore.')
@@ -1075,9 +1098,11 @@ function SotaControls(props: {
   draft: Draft
   errors: readonly FieldError[]
   onChange: (patch: Partial<Draft>) => void
+  allowObjectives?: boolean
 }): React.ReactElement {
-  const { draft, errors, onChange } = props
+  const { draft, errors, onChange, allowObjectives = true } = props
   const openByDefault = draft.showAdvanced === true || hasSotaValues(draft) || errors.some((e) => SOTA_ERROR_FIELDS.has(e.field))
+  const visibleFields = allowObjectives ? SOTA_FIELDS : SOTA_FIELDS.filter((spec) => spec.key !== 'objectives')
   return (
     <details className="hc-disclosure-box" open={openByDefault ? true : undefined} style={{ marginTop: 10 }}>
       <summary>
@@ -1085,7 +1110,7 @@ function SotaControls(props: {
         <span className="hc-hint">{hasSotaValues(draft) ? 'configured' : 'optional'}</span>
       </summary>
       <div className="hc-grid" style={{ marginTop: 8 }}>
-        {SOTA_FIELDS.map((spec) => (
+        {visibleFields.map((spec) => (
           <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
         ))}
       </div>
@@ -1375,7 +1400,7 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
               errors={errors}
               onChange={onChange}
             />
-            <SotaControls draft={draft} errors={errors} onChange={onChange} />
+            <SotaControls draft={draft} errors={errors} onChange={onChange} allowObjectives={false} />
             <dl className="hc-commands" style={{ marginTop: 8 }}>
               {generated.map(([label, command]) => (
                 <div key={label}>

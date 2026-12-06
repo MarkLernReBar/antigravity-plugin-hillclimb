@@ -58,7 +58,7 @@ async function postWebhookWithRetry(hook: HookRecord, payload: HookPayload): Pro
   const body = JSON.stringify(payload);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    "User-Agent": "antigravity-plugin-hillclimb/0.5.0",
+    "User-Agent": "antigravity-plugin-hillclimb/0.14.0",
     "X-Hillclimb-Event": payload.event,
   };
   if (hook.secret) {

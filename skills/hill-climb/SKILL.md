@@ -249,7 +249,7 @@ Blockers: <exact blocker, or "none">
 
 | Command | Does |
 | --- | --- |
-| `init <name> --goal --check --direction min\|max` | Create card, baseline, `climb/<name>` branch, saved kit, structured `notes.md`. Flags: `--check` (repeat), `--probe` (fast <15s pre-check), `--val` (blind steering validation cmd), `--select-on dev\|val\|min`, `--objectives "a:max,b:min"`, `--prefer-simpler`, `--stat-test bootstrap\|permutation`, `--alpha`, `--race-early-stop`, `--auto-min-gain`, `--thresholdout`, `--holdout-vault <dir>`, `--holdout-budget N`, `--score`, `--score-mode failure-count`, `--repo` (repeat), `--guard` (repeat), `--target`, `--holdout-target`, `--after stop\|raise`, `--runs`, `--paired`, `--min-gain`, `--timeout`, `--holdout`, `--holdout-every N`, `--holdout-once`, `--lock` (repeat), `--max-hours`, `--max-steps`, `--hard`, `--here` |
+| `init <name> --goal --check --direction min\|max` | Create card, baseline, `climb/<name>` branch, saved kit, structured `notes.md`. Flags: `--check` (repeat), `--probe` (fast <15s pre-check), `--val` (blind steering validation cmd), `--select-on dev\|val\|min`, `--objectives "a:max,b:min"`, `--prefer-simpler`, `--stat-test bootstrap\|permutation\|mcnemar\|wilcoxon`, `--alpha`, `--race-early-stop`, `--auto-min-gain`, `--thresholdout`, `--holdout-vault <dir>`, `--holdout-budget N`, `--score`, `--score-mode failure-count`, `--repo` (repeat), `--guard` (repeat), `--target`, `--holdout-target`, `--after stop\|raise`, `--runs`, `--paired`, `--min-gain`, `--timeout`, `--holdout`, `--holdout-every N`, `--holdout-once`, `--lock` (repeat), `--max-hours`, `--max-steps`, `--hard`, `--here` |
 | `try "<idea>" [--fix] [--accept-drop] [--probe "<cmd>"] [--guards-first]` | Run pre-check guards/probe + full check (+ blind `--val` when set), commit win or undo with per-case delta/cancel-out/thrash diagnostics & auto holdout checkpoints |
 | `status [name]` | Score, split breakdown (`dev`/`val`), trail, last steps, `STALL` / `THRASH DETECTED` / `HOLDOUT CHECKPOINT DUE` / `Notes warning` / `PLATEAU` / `STUCK` / `STORAGE` |
 | `holdout --why "..."` | Run unseen blind holdout check, compute transfer ratio, and verify `--holdout-target` |
@@ -271,7 +271,7 @@ Blockers: <exact blocker, or "none">
 | `kits [words]` | Search saved kits across repos |
 | `reuse <name or repo/name>` | Restore kit and print its `init` command |
 
-### Plugin MCP tools (34) & CLI (`hillclimb <cmd>`)
+### Plugin MCP tools (35) & CLI (`hillclimb <cmd>`)
 
 | MCP Tool | CLI Equivalent | Purpose |
 | --- | --- | --- |
@@ -298,7 +298,7 @@ Blockers: <exact blocker, or "none">
 | `hillclimb_artifact` | `artifact list\|get\|generate\|save\|delete` / `export` | Evidence-backed Markdown reports (5 templates, citations, locks, history) & self-contained HTML/Markdown snapshot export |
 | `hillclimb_import` | `import --blueprint <id> \| --file <md>` | Seed contracts from 5 blueprints or Markdown stories with 22-rule lint preview (`--propose` for Inbox review) |
 | `hillclimb_rig` / `hillclimb_search_start` / `hillclimb_search_status` / `hillclimb_search_summit` | — | Manage version-bound rigs (`repo`/`search`), dispatch workers, read live MAP-Elites grid, verify receipts |
-| `hillclimb_ingest_junit` / `hillclimb_post_test_evidence` | `ingest-junit` / `post-test-evidence` / `ingest-alert` / `ingest-failure` | Dry-run or apply CI test evidence (`assets/ci/hillclimb-evidence.mjs`), monitoring alerts, or redacted production regression fixtures |
+| `hillclimb_ingest_junit` / `hillclimb_post_test_evidence` / `hillclimb_ingest_failure` | `ingest-junit` / `post-test-evidence` / `ingest-alert` / `ingest-failure` | Dry-run or apply CI test evidence (`assets/ci/hillclimb-evidence.mjs`), monitoring alerts, or secret-redacted production regression fixtures |
 | `hillclimb_study_preview` / `hillclimb_study_report` | `study-preview` / `study-report` | Equal-budget study spec matrix & result reports |
 | — | `memory [--project] [--query] [--json]` | Query SQLite cross-climb dev-to-holdout transfer memory (auto-syncs `cases.jsonl` and holdout windows) |
 | — | `serve [--port 4318] [--token <secret>]` | Opt-in loopback-only (`127.0.0.1`) Bearer-authenticated local REST API |

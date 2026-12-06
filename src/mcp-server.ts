@@ -1688,6 +1688,12 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
         const pid = repo.resolveProjectId(projectId, directory);
         if (rig) {
           const parsedRig = rigSchema.parse(rig);
+          if (parsedRig.engine !== engine) {
+            throw new HillClimbError(
+              `rig.engine (${parsedRig.engine}) does not match engine (${engine})`,
+              { code: "engine_mismatch" },
+            );
+          }
           const outcome = outcomeOf(repo.read(pid), key);
           const saved = runtime.saveRig(pid, key, outcome.version, parsedRig);
           return jsonResult({ projectId: pid, key, saved, rig: runtime.getRig(pid, key, engine) });
@@ -1915,11 +1921,12 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_ingest_failure",
     {
-      description: "Ingest production failure fixture and denies evidence.",
+      description: "Ingest failure fixture and denies evidence.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
         outcomeKey: z.string(),
+        criterionIds: z.array(z.string()).optional(),
         traceId: z.string(),
         title: z.string(),
         expectedBehavior: z.string(),
@@ -1937,6 +1944,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
           project: pid,
           directory: input.directory,
           outcomeKey: input.outcomeKey,
+          criterionIds: input.criterionIds,
           traceId: input.traceId,
           title: input.title,
           expectedBehavior: input.expectedBehavior,
@@ -3469,7 +3477,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     async ({ projectId, climbName, action, target, secondary, directory }) => {
       try {
         const name = (climbName ?? "").trim();
-        if (action !== "verify_invariants" && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) {
+        if (action !== "verify_invariants" && action !== "check_invariance" && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) {
           throw new Error(`Invalid climb name: ${climbName ?? ""}`);
         }
         const projDir = repo.getProject(projectId)?.directory ?? null;

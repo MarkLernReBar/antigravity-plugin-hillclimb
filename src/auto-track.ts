@@ -1037,112 +1037,117 @@ export function createAutoTracker(repo: Repository) {
       if (holdoutIndices.length < 2) continue;
       const isMin = climb.direction === "min";
       const gainOf = (next: number, prev: number) => (isMin ? prev - next : next - prev);
-      const firstHoRow = fullRows[holdoutIndices[0]!]!;
-      const hBase = firstHoRow.score!;
-      const vBase =
-        typeof firstHoRow.visible === "number" && Number.isFinite(firstHoRow.visible)
-          ? firstHoRow.visible
-          : typeof climb.baseline === "number"
-            ? climb.baseline
-            : null;
-      let devSpan: number | null = null;
-      let hoSpan: number | null = null;
-      if (
-        typeof climb.baseline === "number" &&
-        typeof climb.target === "number" &&
-        typeof climb.holdoutTarget === "number"
-      ) {
-        const dSpan = gainOf(climb.target, climb.baseline);
-        const hSpan = gainOf(climb.holdoutTarget, hBase);
-        if (dSpan > 1e-9 && hSpan > 1e-9 && Math.abs(dSpan - hSpan) / Math.max(dSpan, hSpan) > 0.15) {
-          devSpan = dSpan;
-          hoSpan = hSpan;
-        }
-      } else if (
-        climb.holdoutTarget === null &&
-        vBase !== null &&
-        Math.abs(vBase) > 1e-9 &&
-        Math.abs(hBase) > 1e-9 &&
-        Math.max(Math.abs(vBase), Math.abs(hBase)) > 1 &&
-        vBase * hBase > 0 &&
-        Math.max(Math.abs(vBase), Math.abs(hBase)) / Math.min(Math.abs(vBase), Math.abs(hBase)) >= 1.5
-      ) {
-        devSpan = Math.abs(vBase);
-        hoSpan = Math.abs(hBase);
-      }
-      const isIncommensurableMo =
-        Boolean(climb.objectives && climb.objectives.length > 0) &&
-        devSpan === null &&
-        holdoutIndices.some((idx) => {
-          const hr = fullRows[idx];
-          return hr?.holdoutMode !== "hypervolume" && !hr?.values;
-        });
-      if (isIncommensurableMo) continue;
-
-      for (let h = 1; h < holdoutIndices.length; h += 1) {
-        const prevIdx = holdoutIndices[h - 1]!;
-        const curIdx = holdoutIndices[h]!;
-        const windowRows = fullRows.slice(prevIdx + 1, curIdx);
-        if (windowRows.some((r) => r.kind === "relock")) {
-          continue;
-        }
-        const prevHo = fullRows[prevIdx]!;
-        const curHo = fullRows[curIdx]!;
-        const h0 = prevHo.score!;
-        const h1 = curHo.score!;
-        const hoDelta = Number(gainOf(h1, h0).toFixed(6));
-        const v0 =
-          typeof prevHo.visible === "number" && Number.isFinite(prevHo.visible)
-            ? prevHo.visible
-            : h === 1 && typeof climb.baseline === "number"
-              ? climb.baseline
-              : null;
-        const v1 =
-          typeof curHo.visible === "number" && Number.isFinite(curHo.visible)
-            ? curHo.visible
-            : typeof climb.best === "number"
-              ? climb.best
-              : null;
-        const devDelta = v0 !== null && v1 !== null ? Number(gainOf(v1, v0).toFixed(6)) : 0;
-        const keptInWindow = windowRows.filter((r) => r.kind === "step" && r.result === "kept");
-        if (keptInWindow.length === 0) {
-          continue;
-        }
-        const rep = keptInWindow[keptInWindow.length - 1]!;
-        const stepNum = rep.step ?? h;
-        const idea =
-          keptInWindow.length > 1
-            ? keptInWindow
-                .map((r) => r.idea ?? `step ${r.step ?? "?"}`)
-                .join(" + ")
-                .slice(0, 240)
-            : (rep.idea ?? curHo.why ?? `checkpoint ${h}`);
-        const files = [...new Set(keptInWindow.flatMap((r) => r.files ?? []))];
-        let ratio: number;
-        if (devDelta > 1e-9) {
-          if (devSpan !== null && hoSpan !== null) {
-            const devProg = devDelta / devSpan;
-            const hoProg = hoDelta / hoSpan;
-            ratio = devProg > 1e-9 ? Number((hoProg / devProg).toFixed(3)) : 0;
-          } else {
-            ratio = Number((hoDelta / devDelta).toFixed(3));
+      const visibleAtOrBefore = (rowIdx: number, fallback: number | null): number | null => {
+        const row = fullRows[rowIdx];
+        if (row && typeof row.visible === "number" && Number.isFinite(row.visible)) return row.visible;
+        for (let k = rowIdx - 1; k >= 0; k -= 1) {
+          const prev = fullRows[k];
+          if (!prev) continue;
+          if ((prev.kind === "baseline" || prev.kind === "relock" || (prev.kind === "step" && prev.result === "kept")) && typeof prev.score === "number" && Number.isFinite(prev.score)) {
+            return prev.score;
           }
-        } else {
-          ratio = hoDelta > 0 ? 1 : 0;
         }
-        try {
-          telemetryStore.recordTransferEntry(projectId, {
-            climbName: climb.name,
-            step: stepNum,
-            idea,
-            files,
-            failureClusters: clusters,
-            devDelta,
-            holdoutDelta: hoDelta,
-            transferRatio: ratio,
+        return fallback;
+      };
+
+      const segments: number[][] = [];
+      let curSeg: number[] = [];
+      for (const idx of holdoutIndices) {
+        if (curSeg.length > 0) {
+          const prevIdx = curSeg[curSeg.length - 1]!;
+          if (fullRows.slice(prevIdx + 1, idx).some((r) => r.kind === "relock")) {
+            segments.push(curSeg);
+            curSeg = [];
+          }
+        }
+        curSeg.push(idx);
+      }
+      if (curSeg.length > 0) segments.push(curSeg);
+
+      for (const seg of segments) {
+        if (seg.length < 2) continue;
+        const firstIdx = seg[0]!;
+        const firstHoRow = fullRows[firstIdx]!;
+        const hBase = firstHoRow.score!;
+        const vBase = visibleAtOrBefore(firstIdx, typeof climb.baseline === "number" ? climb.baseline : null);
+        let devSpan: number | null = null;
+        let hoSpan: number | null = null;
+        if (vBase !== null && typeof climb.target === "number" && typeof climb.holdoutTarget === "number") {
+          const dSpan = gainOf(climb.target, vBase);
+          const hSpan = gainOf(climb.holdoutTarget, hBase);
+          if (dSpan > 1e-9 && hSpan > 1e-9 && Math.abs(dSpan - hSpan) / Math.max(dSpan, hSpan) > 0.15) {
+            devSpan = dSpan;
+            hoSpan = hSpan;
+          }
+        } else if (
+          (climb.target === null || climb.holdoutTarget === null) &&
+          vBase !== null &&
+          Math.abs(vBase) > 1e-9 &&
+          Math.abs(hBase) > 1e-9 &&
+          Math.max(Math.abs(vBase), Math.abs(hBase)) > 1 &&
+          vBase * hBase > 0 &&
+          Math.max(Math.abs(vBase), Math.abs(hBase)) / Math.min(Math.abs(vBase), Math.abs(hBase)) >= 1.5
+        ) {
+          devSpan = Math.abs(vBase);
+          hoSpan = Math.abs(hBase);
+        }
+        const isIncommensurableMo =
+          Boolean(climb.objectives && climb.objectives.length > 0) &&
+          devSpan === null &&
+          seg.some((idx) => {
+            const hr = fullRows[idx];
+            return hr?.holdoutMode !== "hypervolume" && !hr?.values;
           });
-        } catch {
-          // ignore duplicate/locked DB edge during read-only scan
+        if (isIncommensurableMo) continue;
+
+        for (let h = 1; h < seg.length; h += 1) {
+          const prevIdx = seg[h - 1]!;
+          const curIdx = seg[h]!;
+          const windowRows = fullRows.slice(prevIdx + 1, curIdx);
+          const prevHo = fullRows[prevIdx]!;
+          const curHo = fullRows[curIdx]!;
+          const h0 = prevHo.score!;
+          const h1 = curHo.score!;
+          const hoDelta = Number(gainOf(h1, h0).toFixed(6));
+          const v0 = visibleAtOrBefore(prevIdx, typeof climb.baseline === "number" ? climb.baseline : null);
+          const v1 = visibleAtOrBefore(curIdx, typeof climb.best === "number" ? climb.best : null);
+          const devDelta = v0 !== null && v1 !== null ? Number(gainOf(v1, v0).toFixed(6)) : 0;
+          if (Math.abs(devDelta) <= 1e-9 && Math.abs(hoDelta) <= 1e-9) continue;
+          const keptInWindow = windowRows.filter((r) => r.kind === "step" && r.result === "kept");
+          if (keptInWindow.length === 0) continue;
+          const rep = keptInWindow[keptInWindow.length - 1]!;
+          const stepNum = rep.step ?? h;
+          const idea =
+            keptInWindow.length > 1
+              ? keptInWindow.map((r) => r.idea ?? `step ${r.step ?? "?"}`).join(" + ").slice(0, 240)
+              : (rep.idea ?? curHo.why ?? `checkpoint ${h}`);
+          const files = [...new Set(keptInWindow.flatMap((r) => r.files ?? []))];
+          let ratio: number;
+          if (devDelta > 1e-9) {
+            if (devSpan !== null && hoSpan !== null) {
+              const devProg = devDelta / devSpan;
+              const hoProg = hoDelta / hoSpan;
+              ratio = devProg > 1e-9 ? Number((hoProg / devProg).toFixed(3)) : 0;
+            } else {
+              ratio = Number((hoDelta / devDelta).toFixed(3));
+            }
+          } else {
+            ratio = hoDelta > 0 ? 1 : 0;
+          }
+          try {
+            telemetryStore.recordTransferEntry(projectId, {
+              climbName: climb.name,
+              step: stepNum,
+              idea,
+              files,
+              failureClusters: clusters,
+              devDelta,
+              holdoutDelta: hoDelta,
+              transferRatio: ratio,
+            });
+          } catch {
+            // ignore duplicate/locked DB edge during read-only scan
+          }
         }
       }
     }

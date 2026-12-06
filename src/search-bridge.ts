@@ -69,6 +69,10 @@ export type BridgeErrorCode =
   | "bad_runs"
   | "bad_min_gain"
   | "bad_preflight"
+  | "missing_val"
+  | "bad_paired"
+  | "bad_objectives"
+  | "bad_stat_test"
   | "missing_rig";
 
 export class BridgeError extends Error {
@@ -788,6 +792,35 @@ function validate(outcome: Outcome, rig: Rig): void {
     }
     if (rig.preflight !== undefined && rig.preflight.trim() === "") {
       throw new BridgeError("bad_preflight", "rig.preflight must name a command that verifies the check, or be omitted");
+    }
+    const sel = rig.selectOn ?? "dev";
+    if ((sel === "val" || sel === "min") && (!rig.val || rig.val.trim() === "")) {
+      throw new BridgeError("missing_val", `rig.selectOn "${sel}" requires rig.val`);
+    }
+    if (rig.paired && sel !== "dev") {
+      throw new BridgeError("bad_paired", 'rig.paired is only supported with rig.selectOn "dev"');
+    }
+    if (rig.objectives !== undefined) {
+      const parts = rig.objectives.split(",").map((s) => s.trim()).filter(Boolean);
+      const seenObj = new Set<string>();
+      for (const part of parts) {
+        const idx = part.indexOf(":");
+        const name = idx > 0 ? part.slice(0, idx).trim() : "";
+        const dir = idx > 0 ? part.slice(idx + 1).trim() : "";
+        if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(name) || (dir !== "max" && dir !== "min") || seenObj.has(name)) {
+          throw new BridgeError("bad_objectives", `invalid rig.objectives entry ${JSON.stringify(part)}; expected unique <name>:max|min pairs`);
+        }
+        seenObj.add(name);
+      }
+      if (seenObj.size < 2) {
+        throw new BridgeError("bad_objectives", "rig.objectives requires at least 2 unique <name>:max|min pairs");
+      }
+      if (rig.direction === "min") {
+        throw new BridgeError("bad_direction", 'rig.objectives always maximizes Pareto hypervolume; set rig.direction to "max"');
+      }
+      if (rig.statTest !== undefined) {
+        throw new BridgeError("bad_stat_test", "rig.objectives cannot be combined with single-scalar rig.statTest");
+      }
     }
   } else {
     if (!PROBLEM_ID.test(rig.problemId)) {
@@ -1731,6 +1764,14 @@ function receiptText(marker: Marker, state: LiveState, line: ReceiptLine): strin
   const best = state.live.best === null ? "n/a" : formatNumber(state.live.best);
   const visible = state.live.baseline === null ? "" : ` (baseline ${formatNumber(state.live.baseline)})`;
   const target = marker.rig.target;
+  const holdoutBar =
+    marker.rig.engine === "repo" && marker.rig.holdoutTarget !== undefined ? marker.rig.holdoutTarget : target;
+  const higher =
+    marker.rig.engine === "repo"
+      ? marker.rig.objectives !== undefined
+        ? true
+        : marker.rig.direction === "max"
+      : marker.rig.higherIsBetter;
   const baseline = state.live.baseline;
   // Attainment and improvement are different claims. Say which one the engine's
   // own values support, and never turn a baseline that was already at the bar
@@ -1742,10 +1783,10 @@ function receiptText(marker: Marker, state: LiveState, line: ReceiptLine): strin
         ? `baseline ${formatNumber(baseline)} already met the bar ${formatNumber(target)}, so this proves attainment, not a gain`
         : state.live.best === null
           ? "no visible best was recorded to compare with the baseline"
-          : (marker.rig.engine === "repo" ? marker.rig.direction === "max" : marker.rig.higherIsBetter)
+          : higher
             ? visibleComparison(baseline, state.live.best, state.live.best > baseline)
             : visibleComparison(baseline, state.live.best, state.live.best < baseline);
-  return `holdout ${held} meets the bar ${formatNumber(target)}; visible best ${best}${visible}; ${outcome} in ${state.identity}`;
+  return `holdout ${held} meets the bar ${formatNumber(holdoutBar)}; visible best ${best}${visible}; ${outcome} in ${state.identity}`;
 }
 
 function receiptSource(marker: Marker, state: LiveState, line: ReceiptLine): string {

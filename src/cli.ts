@@ -645,6 +645,7 @@ async function main(): Promise<number> {
           rawSev === "critical" || rawSev === "error" || rawSev === "warning" ? rawSev : undefined;
         const result = ingestProductionFailure(activeRepo, {
           project,
+          directory: str(options.dir),
           outcomeKey,
           criterionIds: str(options.criteria)?.split(",").map((s) => s.trim()).filter(Boolean),
           traceId,

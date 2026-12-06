@@ -235,6 +235,7 @@ export function startLoopbackServer(
         const body = await readJsonBody(req);
         const result = ingestProductionFailure(repo, {
           project: projectId,
+          directory: typeof body.directory === "string" ? body.directory : undefined,
           outcomeKey: String(body.outcomeKey ?? body.key ?? ""),
           criterionIds: Array.isArray(body.criterionIds) ? body.criterionIds.map(String) : undefined,
           traceId: String(body.traceId ?? `trace-${Date.now()}`),

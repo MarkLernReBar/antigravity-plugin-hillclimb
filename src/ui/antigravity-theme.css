@@ -1048,13 +1048,13 @@ body,
   flex-shrink: 0;
 }
 
-.cl-pill-ok { background: var(--cl-ok-soft); color: var(--cl-ok); }
-.cl-pill-live { background: var(--cl-live-soft); color: var(--cl-live); }
-.cl-pill-prep { background: var(--cl-prep-soft); color: var(--cl-prep); }
-.cl-pill-warn { background: var(--cl-warn-soft); color: var(--cl-warn); }
-.cl-pill-bad { background: var(--cl-bad-soft); color: var(--cl-bad); }
-.cl-pill-info { background: var(--cl-accent-soft); color: var(--cl-accent); }
-.cl-pill-muted { background: var(--cl-line); color: var(--cl-muted); }
+.cl-pill-ok { background: var(--cl-ok-soft, var(--hc-ok-soft)); color: var(--cl-ok, var(--hc-ok)); }
+.cl-pill-live { background: var(--cl-live-soft, var(--hc-info-soft)); color: var(--cl-live, var(--hc-info)); }
+.cl-pill-prep { background: var(--cl-prep-soft, var(--hc-warn-soft)); color: var(--cl-prep, var(--hc-warn)); }
+.cl-pill-warn { background: var(--cl-warn-soft, var(--hc-warn-soft)); color: var(--cl-warn, var(--hc-warn)); }
+.cl-pill-bad { background: var(--cl-bad-soft, var(--hc-bad-soft)); color: var(--cl-bad, var(--hc-bad)); }
+.cl-pill-info { background: var(--cl-accent-soft, var(--hc-accent-soft)); color: var(--cl-accent, var(--hc-accent)); }
+.cl-pill-muted { background: var(--cl-line, var(--hc-line)); color: var(--cl-muted, var(--hc-muted)); }
 .cl-pulse { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 
 .cl-detail {

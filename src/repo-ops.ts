@@ -454,9 +454,12 @@ export function getClimbStatus(repoPath: string, name?: string, last = 15) {
   const text = sotaLines.length > 0 ? `${baseText}\n${sotaLines.join("\n")}` : baseText;
   const drift = checkEngineDrift(repoPath);
   const behindBase = branchBehindBase(repoPath, state.card.branch, state.card.base);
+  const needsFinalHoldout = summary.hasHoldout && (summary.holdouts.length === 0 || summary.keptSinceHoldout > 0);
   const next =
     summary.verdict === "bar-reached"
-      ? `\n\nNext: run the holdout, then the final review — ${climbCommand(repoPath)} holdout --why final`
+      ? needsFinalHoldout
+        ? `\n\nNext: run the holdout, then the final review — ${climbCommand(repoPath)} holdout --why final`
+        : `\n\nNext: run strict audit and final review — ${climbCommand(repoPath)} audit ${state.name} --strict`
       : `\n\nNext step in your shell: ${climbCommand(repoPath)} try "<idea>"`;
   const branchNote =
     behindBase > 0 && state.card.branch && state.card.base
@@ -886,7 +889,13 @@ function readTelemetrySummary(climbDir: string): ScannedTelemetrySummary | null 
       if (!t) continue;
       try {
         const obj = JSON.parse(t) as Record<string, unknown>;
-        const cid = typeof obj.case_id === "string" ? obj.case_id : typeof obj.case === "string" ? obj.case : "";
+        const rawCid = obj.case_id ?? obj.case ?? obj.id;
+        const cid =
+          typeof rawCid === "string"
+            ? rawCid.trim()
+            : typeof rawCid === "number" && Number.isFinite(rawCid)
+              ? String(rawCid)
+              : "";
         if (!cid) continue;
         rows.push({
           step: typeof obj.step === "number" ? obj.step : 0,
@@ -1352,11 +1361,13 @@ function readRaceLanes(climbDir: string, card: ClimbCard, nowMs: number): Scanne
       const guardsOk = typeof raw.guards_ok === "boolean" ? raw.guards_ok : null;
       const isMultiObjectiveDev =
         Array.isArray(card.objectives) && card.objectives.length >= 2 && (!card.select_on || card.select_on === "dev");
+      const scoreBeats =
+        score !== null &&
+        guardsOk !== false &&
+        (card.direction === "max" ? score > best + gain : score < best - gain);
       const beatsBest = isMultiObjectiveDev
         ? raw.beats_best === true && guardsOk !== false
-        : score !== null &&
-          guardsOk !== false &&
-          (card.direction === "max" ? score > best + gain : score < best - gain);
+        : raw.beats_best !== false && scoreBeats;
       const effectiveStatus = beatsBest && status !== "promoted" && status !== "running" ? "winner" : status;
       out.push({
         lane: laneName,

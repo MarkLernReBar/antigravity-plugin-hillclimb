@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Repository } from "./repository.js";
 import { redactSecrets } from "./state.js";
@@ -76,7 +76,7 @@ function deepRedact(value: unknown, depth = 0): unknown {
 }
 
 function safeSegment(raw: string, fallback: string): string {
-  const cleaned = raw.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+|[._]+$/g, "");
   return cleaned.length > 0 ? cleaned.slice(0, 80) : fallback;
 }
 
@@ -99,7 +99,7 @@ export function ingestProductionFailure(
   const criterionIds =
     failure.criterionIds && failure.criterionIds.length > 0
       ? failure.criterionIds
-      : outcomeNode.criteria.slice(0, 1).map((c) => c.id);
+      : outcomeNode.criteria.map((c) => c.id);
 
   const safeOutcome = safeSegment(failure.outcomeKey, "outcome");
   const safeTrace = safeSegment(failure.traceId, "trace");
@@ -132,27 +132,36 @@ export function ingestProductionFailure(
     `fixture: ${relFixture}`,
   ].join(" | ");
 
-  repo.act(
-    failure.project,
-    {
-      op: "add_evidence",
-      key: failure.outcomeKey,
-      version,
-      kind: "denies",
-      criterionIds,
-      track,
-      source: fixturePayload.source,
-      text: evidenceText,
-      attachments: [
-        {
-          label: `Regression fixture (${safeTrace})`,
-          path: relFixture,
-          mimeType: "application/json",
-        },
-      ],
-    },
-    { actor: failure.actor ?? "production-feedback", via: "hook" },
-  );
+  try {
+    repo.act(
+      failure.project,
+      {
+        op: "add_evidence",
+        key: failure.outcomeKey,
+        version,
+        kind: "denies",
+        criterionIds,
+        track,
+        source: fixturePayload.source,
+        text: evidenceText,
+        attachments: [
+          {
+            label: `Regression fixture (${safeTrace})`,
+            path: relFixture,
+            mimeType: "application/json",
+          },
+        ],
+      },
+      { actor: failure.actor ?? "production-feedback", via: "hook" },
+    );
+  } catch (err) {
+    try {
+      rmSync(fixturePath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 
   const snapAfter = repo.view(failure.project, track);
   const updated = snapAfter.ranked.find((item) => item.key === failure.outcomeKey);

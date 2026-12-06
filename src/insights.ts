@@ -233,18 +233,19 @@ export function computeInsights(
     keptSteps += c.kept;
     let lastDevScore = c.baseline;
     for (const row of c.rows) {
-      if (row.kind === "step" && row.result === "kept" && typeof row.score === "number") {
+      if ((row.kind === "relock" || (row.kind === "step" && row.result === "kept")) && typeof row.score === "number") {
         lastDevScore = row.score;
       } else if (row.kind === "step" && row.result !== "kept" && ((row.result && /guard/i.test(row.result)) || (row.why && /guard/i.test(row.why)))) {
         guardRegressionsCaught += 1;
       } else if (row.kind === "holdout" && typeof row.score === "number") {
         holdoutChecksRun += 1;
-        if (typeof lastDevScore === "number") {
-          const gap = Number(Math.abs(lastDevScore - row.score).toFixed(4));
+        const devAtHoldout = typeof row.visible === "number" ? row.visible : lastDevScore;
+        if (typeof devAtHoldout === "number") {
+          const gap = Number(Math.abs(devAtHoldout - row.score).toFixed(4));
           if (!largestHoldoutGap || gap > largestHoldoutGap.gap) {
             largestHoldoutGap = {
               climb: c.name,
-              devScore: lastDevScore,
+              devScore: devAtHoldout,
               holdoutScore: row.score,
               gap,
             };

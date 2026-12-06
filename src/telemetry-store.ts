@@ -252,13 +252,18 @@ export function createTelemetryStore(db: DatabaseSync): TelemetryStore {
     return { cases, flakyCases, failureClusters };
   }
 
+  const deleteCasesForClimb = db.prepare(`
+    DELETE FROM hc_case_telemetry WHERE project_id = ? AND climb_name = ?
+  `);
+
   function syncClimbTelemetry(projectId: string, repoDir: string, climbName: string): TelemetrySyncResult {
     const casesPath = join(repoDir, ".hill-climb", climbName, "cases.jsonl");
     let casesIngested = 0;
-    if (existsSync(casesPath)) {
-      const lines = readFileSync(casesPath, "utf8").split(/\r?\n/);
-      db.exec("BEGIN");
-      try {
+    db.exec("BEGIN");
+    try {
+      deleteCasesForClimb.run(projectId, climbName);
+      if (existsSync(casesPath)) {
+        const lines = readFileSync(casesPath, "utf8").split(/\r?\n/);
         for (const rawLine of lines) {
           const trimmed = rawLine.trim();
           if (!trimmed) continue;
@@ -268,7 +273,13 @@ export function createTelemetryStore(db: DatabaseSync): TelemetryStore {
           } catch {
             continue;
           }
-          const caseId = typeof obj.case_id === "string" ? obj.case_id : typeof obj.case === "string" ? obj.case : "";
+          const rawCid = obj.case_id ?? obj.case ?? obj.id;
+          const caseId =
+            typeof rawCid === "string"
+              ? rawCid.trim()
+              : typeof rawCid === "number" && Number.isFinite(rawCid)
+                ? String(rawCid)
+                : "";
           if (!caseId) continue;
           const step = typeof obj.step === "number" && Number.isFinite(obj.step) ? Math.trunc(obj.step) : 0;
           const runIndex = typeof obj.run === "number" && Number.isFinite(obj.run) ? Math.trunc(obj.run) : 0;
@@ -281,11 +292,11 @@ export function createTelemetryStore(db: DatabaseSync): TelemetryStore {
           upsertCase.run(projectId, climbName, step, runIndex, commitSha, caseId, passed, score, latencyMs, errorClass, ts);
           casesIngested += 1;
         }
-        db.exec("COMMIT");
-      } catch (err) {
-        db.exec("ROLLBACK");
-        throw err;
       }
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
     }
     const q = queryCaseTelemetry(projectId, climbName);
     return {

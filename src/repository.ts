@@ -142,6 +142,9 @@ function isSqliteBusyError(error: unknown): boolean {
 }
 
 export function openDatabase(dataDir = defaultDataDir()): DatabaseSync {
+  if (dataDir === ":memory:") {
+    return new DatabaseSync(":memory:");
+  }
   mkdirSync(dataDir, { recursive: true });
   const dbPath = join(dataDir, "hillclimb.db");
   const db = new DatabaseSync(dbPath, { timeout: 5000 });
