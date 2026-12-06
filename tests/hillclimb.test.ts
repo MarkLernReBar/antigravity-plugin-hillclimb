@@ -5084,7 +5084,10 @@ assert not ok2, "boolean receipt score must fail verification"
           sessionId: "SESS_SECRET_777",
           authHeader: "HDR_SECRET_888",
           jwtToken: "JWT_SECRET_999",
-          rawJwt: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+          JWTToken: "UPPER_JWT_000",
+          OAuthSecret: "OAUTH_SECRET_001",
+          payloadNote: "hdr: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+          logLine: "key: AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
           pem: "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----",
           url: "https://admin:hunter2@db.internal.example/prod",
         },
@@ -5092,7 +5095,13 @@ assert not ok2, "boolean receipt score must fail verification"
         actualError: "500",
       });
       const redRaw = readFileSync(redRes.fixturePath, "utf8");
-      for (const secret of ["ACC_SECRET_111", "REF_SECRET_222", "CLI_SECRET_333", "PWD_SECRET_444", "PK_SECRET_555", "SK_SECRET_666", "SESS_SECRET_777", "HDR_SECRET_888", "JWT_SECRET_999", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "MIIEowIBAAKCAQEAsecret", "hunter2"]) {
+      const redDoc = JSON.parse(redRaw) as { input: Record<string, string> };
+      assert.equal(redDoc.input.payloadNote, "hdr: [REDACTED]");
+      assert.equal(redDoc.input.logLine, "key: [REDACTED]");
+      assert.equal(redDoc.input.JWTToken, "[REDACTED]");
+      assert.equal(redDoc.input.OAuthSecret, "[REDACTED]");
+      assert.equal(redDoc.input.url, "https://[REDACTED]@db.internal.example/prod");
+      for (const secret of ["ACC_SECRET_111", "REF_SECRET_222", "CLI_SECRET_333", "PWD_SECRET_444", "PK_SECRET_555", "SK_SECRET_666", "SESS_SECRET_777", "HDR_SECRET_888", "JWT_SECRET_999", "UPPER_JWT_000", "OAUTH_SECRET_001", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe", "MIIEowIBAAKCAQEAsecret", "hunter2"]) {
         assert.equal(redRaw.includes(secret), false, `Fixture leaked secret: ${secret}`);
       }
       db.close();

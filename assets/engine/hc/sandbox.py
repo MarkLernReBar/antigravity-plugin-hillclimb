@@ -197,44 +197,6 @@ def run_sandboxed_holdout(
     return float(score), receipt, triggered
 
 
-def record_vault_receipt(
-    *,
-    vault_dir: Path,
-    budget: int | None,
-    commit_sha: str,
-    lock_fingerprint: str | None,
-    score: float,
-    charge_budget: bool,
-) -> dict:
-    """Sign and record a vault receipt (used by Thresholdout to charge budget only when triggered)."""
-    key_bytes, state_path = ensure_vault(vault_dir)
-    state = load_vault_state(vault_dir)
-    used = int(state.get("queries_used", 0))
-    if budget is not None and charge_budget and used >= budget:
-        raise SandboxError(f"Holdout query budget exhausted ({used}/{budget} queries used in vault {vault_dir}).")
-    new_used = used + 1 if charge_budget else used
-    remaining = (budget - new_used) if budget is not None else None
-    receipt: dict = {
-        "schema": "hc-vault-receipt/1",
-        "commit": commit_sha,
-        "lock_fingerprint": lock_fingerprint or "",
-        "score": float(score),
-        "query_index": new_used,
-        "budget": budget,
-        "budget_remaining": remaining,
-        "charged": bool(charge_budget),
-        "issued_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
-    receipt["sig"] = sign_receipt(key_bytes, receipt)
-    state["queries_used"] = new_used
-    state["budget"] = budget
-    receipts = list(state.get("receipts", []))
-    receipts.append(receipt)
-    state["receipts"] = receipts[-50:]
-    _write_private_json(state_path, state)
-    return receipt
-
-
 def verify_holdout_receipt(
     *,
     vault_dir: Path,

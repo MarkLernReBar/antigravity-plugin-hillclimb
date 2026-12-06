@@ -33258,7 +33258,7 @@ import { mkdirSync as mkdirSync4, writeFileSync as writeFileSync3 } from "node:f
 import { join as join9 } from "node:path";
 var SENSITIVE_KEY_RE = /(?:^|[-_])(?:token|jwt|secret|password|passwd|passphrase|credential|cookie|bearer|auth|authorization|session|signature|sig|private)(?:[-_]|$)|(?:api|access|refresh|client|signing|encryption|private|secret)[-_]?key|(?:session|auth)[-_]?(?:id|header)/i;
 function isSensitiveKey(key2) {
-  const snake = key2.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  const snake = key2.replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2").replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
   return SENSITIVE_KEY_RE.test(snake);
 }
 var SECRET_VALUE_PATTERNS = [
@@ -33275,7 +33275,7 @@ var SECRET_VALUE_PATTERNS = [
 function redactStringValue(text3) {
   let out = redactSecrets(text3);
   for (const re of SECRET_VALUE_PATTERNS) {
-    out = out.replace(re, (match, proto) => proto ? `${proto}[REDACTED]@` : "[REDACTED]");
+    out = out.replace(re, (_match, proto) => typeof proto === "string" ? `${proto}[REDACTED]@` : "[REDACTED]");
   }
   return out;
 }

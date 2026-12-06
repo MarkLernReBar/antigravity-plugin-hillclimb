@@ -19,7 +19,7 @@ def _format_js_number(val: int | float) -> str:
     """Serialize an int/float identically to ECMA-262 / Node JSON.stringify (RFC 8785)."""
     if isinstance(val, bool):
         return "true" if val else "false"
-    if isinstance(val, int) and abs(val) < 10**21:
+    if isinstance(val, int) and abs(val) <= 9007199254740991:
         return str(val)
     f = float(val)
     if not math.isfinite(f):
