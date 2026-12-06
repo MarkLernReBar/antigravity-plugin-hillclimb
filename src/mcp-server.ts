@@ -312,12 +312,111 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     idempotentHint: false,
     openWorldHint: false,
   } as const;
+  const ANNOT_WRITE_DEST_IDEM = {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: true,
+    openWorldHint: false,
+  } as const;
   const ANNOT_WRITE_OPEN = {
     readOnlyHint: false,
     destructiveHint: true,
     idempotentHint: false,
     openWorldHint: true,
   } as const;
+  type ToolAnnot = {
+    readonly readOnlyHint: boolean;
+    readonly destructiveHint: boolean;
+    readonly idempotentHint: boolean;
+    readonly openWorldHint: boolean;
+  };
+  const slimZod = (schema: z.ZodTypeAny): z.ZodTypeAny => {
+    const def = (schema as unknown as { _zod?: { def?: Record<string, unknown> } })._zod?.def;
+    if (!def) return schema;
+    switch (def.type) {
+      case "default":
+      case "optional":
+        return slimZod(def.innerType as z.ZodTypeAny).optional();
+      case "nullable":
+        return slimZod(def.innerType as z.ZodTypeAny).nullable();
+      case "string":
+        return z.string();
+      case "number":
+        return z.number();
+      case "array":
+        return z.array(slimZod(def.element as z.ZodTypeAny));
+      case "object": {
+        const shape = def.shape as Record<string, z.ZodTypeAny>;
+        const out: Record<string, z.ZodTypeAny> = {};
+        for (const [k, v] of Object.entries(shape)) out[k] = slimZod(v);
+        return z.object(out);
+      }
+      default:
+        return schema;
+    }
+  };
+  const slimShape = (shape: z.ZodRawShape): Record<string, z.ZodTypeAny> => {
+    const out: Record<string, z.ZodTypeAny> = {};
+    for (const [k, v] of Object.entries(shape)) out[k] = slimZod(v as z.ZodTypeAny);
+    return out;
+  };
+  const APP_INPUT = z.looseObject({});
+  const registerModelTool = <S extends z.ZodRawShape>(
+    name: string,
+    config: { title?: string; description: string; annotations: ToolAnnot; inputSchema: S; _meta?: Record<string, unknown> },
+    handler: (input: z.infer<z.ZodObject<S>>) => Promise<ReturnType<typeof textResult> | ReturnType<typeof jsonResult> | ReturnType<typeof errorResult>>,
+  ) => {
+    const strict = z.object(config.inputSchema);
+    server.registerTool(
+      name,
+      { ...config, inputSchema: slimShape(config.inputSchema) },
+      async (raw: unknown) => {
+        try {
+          return await handler(strict.parse(raw ?? {}));
+        } catch (error) {
+          return errorResult(error);
+        }
+      },
+    );
+  };
+  const registerInlineAppTool = <S extends z.ZodRawShape>(
+    name: string,
+    config: { title?: string; description: string; annotations: ToolAnnot; inputSchema: S; _meta: Record<string, unknown> },
+    handler: (input: z.infer<z.ZodObject<S>>) => Promise<ReturnType<typeof textResult> | ReturnType<typeof jsonResult> | ReturnType<typeof errorResult>>,
+  ) => {
+    const strict = z.object(config.inputSchema);
+    registerAppTool(
+      server,
+      name,
+      { ...config, inputSchema: slimShape(config.inputSchema) },
+      async (raw: unknown) => {
+        try {
+          return await handler(strict.parse(raw ?? {}));
+        } catch (error) {
+          return errorResult(error);
+        }
+      },
+    );
+  };
+  const registerUiAppTool = <S extends z.ZodRawShape>(
+    name: string,
+    config: { description: string; annotations: ToolAnnot; inputSchema: S; _meta: Record<string, unknown> },
+    handler: (input: z.infer<z.ZodObject<S>>) => Promise<ReturnType<typeof appJsonResult> | ReturnType<typeof errorResult>>,
+  ) => {
+    const strict = z.object(config.inputSchema);
+    registerAppTool(
+      server,
+      name,
+      { description: config.description, annotations: config.annotations, inputSchema: APP_INPUT, _meta: config._meta },
+      async (raw: unknown) => {
+        try {
+          return await handler(strict.parse(raw ?? {}));
+        } catch (error) {
+          return errorResult(error);
+        }
+      },
+    );
+  };
 
   // -------------------------------------------------------------------------
   // MCP App UI Resource
@@ -348,11 +447,10 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   // UI Entrypoint Tool (aux_pane + global + inline)
   // -------------------------------------------------------------------------
 
-  registerAppTool(
-    server,
+  registerInlineAppTool(
     "hillclimb_open",
     {
-      annotations: ANNOT_READ,
+      annotations: ANNOT_WRITE_IDEM,
       title: "Hill Climb",
       description: "Open Hill Climb UI.",
       inputSchema: {
@@ -408,11 +506,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   // Repo Engine Tools (model-visible)
   // -------------------------------------------------------------------------
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_setup",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "Install climb.py, judge.py, and 6 kits.",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Install climb engine and kits.",
       inputSchema: {
         directory: z.string().min(1).max(1024).optional(),
       },
@@ -428,11 +526,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_status",
     {
       annotations: ANNOT_READ,
-      description: "Read climb score, telemetry, Pareto, and verdict.",
+      description: "Read climb score and verdict.",
       inputSchema: {
         name: z.string().min(1).max(64).optional(),
         directory: z.string().min(1).max(1024).optional(),
@@ -492,11 +590,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_card",
     {
       annotations: ANNOT_READ,
-      description: "Read climb card.json rig and locks.",
+      description: "Read climb card and notes.",
       inputSchema: {
         name: z.string().min(1).max(64).optional(),
         directory: z.string().min(1).max(1024).optional(),
@@ -513,11 +611,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_list",
     {
       annotations: ANNOT_READ,
-      description: "List climbs across repo and linked worktrees.",
+      description: "List repo climbs.",
       inputSchema: {
         directory: z.string().min(1).max(1024).optional(),
         includeWorktrees: z.boolean().default(true),
@@ -560,11 +658,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_log",
     {
       annotations: ANNOT_READ,
-      description: "Read log.jsonl, notes.md, or verdict for a repo climb.",
+      description: "Read climb log rows.",
       inputSchema: {
         mode: z.enum(["log", "notes", "verdict"]).default("log"),
         name: z.string().min(1).max(64).optional(),
@@ -589,11 +687,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   // Outer Loop: Projects, Contract Tree, Workflow Tools (model-visible)
   // -------------------------------------------------------------------------
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_projects",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "List or register Hill Climb projects.",
+      description: "List or register projects.",
       inputSchema: {
         registerDirectory: z.string().optional(),
         id: z.string().optional(),
@@ -613,11 +711,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_tree",
     {
-      annotations: ANNOT_READ,
-      description: "Read outcomes, next work, and inbox (or one `key`).",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Read and sync contract tree.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -707,11 +805,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_next_outcomes",
     {
-      annotations: ANNOT_READ,
-      description: "Ranked `next` queue plus inbox counts.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Rank next outcomes.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -789,11 +887,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_outcome",
     {
       annotations: ANNOT_READ,
-      description: "Read one outcome contract, evidence, plans, and flows.",
+      description: "Read one outcome.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -808,7 +906,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
     async (input) => {
       try {
-        const pid = repo.resolveProjectId(input.projectId, input.directory);
+        const pid = repo.resolveProjectId(input.projectId, input.directory, { readOnly: true });
         const trackName = input.track ?? "main";
         const tree = repo.read(pid);
         const outcome = outcomeOf(tree, input.key);
@@ -978,11 +1076,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     return undefined;
   }
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_act",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "Apply tree action(s) (`op` JSON); decisions need UI.",
+      description: "Apply contract actions.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1055,12 +1153,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerInlineAppTool(
     "hillclimb_propose_change",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Propose contract edit or new outcome (`goalKey`) inline.",
+      description: "Propose contract edit inline.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1150,11 +1247,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_lint_tree",
     {
       annotations: ANNOT_READ,
-      description: "Run 22-rule contract writing linter (read-only).",
+      description: "Lint outcome contracts.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1165,7 +1262,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
     async (input) => {
       try {
-        const pid = repo.resolveProjectId(input.projectId, input.directory);
+        const pid = repo.resolveProjectId(input.projectId, input.directory, { readOnly: true });
         const tree = repo.read(pid);
         const outcomes = input.key === undefined ? tree.outcomes : [outcomeOf(tree, input.key)];
         const version = outcomes.reduce<number | null>(
@@ -1205,11 +1302,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_claim",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Take a time-boxed outcome lease.",
+      description: "Claim outcome lease.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1233,11 +1330,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_release",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Release this session's lease on an outcome.",
+      description: "Release outcome lease.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1282,11 +1379,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_plan_write",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Write or revise an outcome implementation plan.",
+      description: "Write outcome plan.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1328,12 +1425,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerInlineAppTool(
     "hillclimb_comment",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Post comment, inline question (`options`), or answer.",
+      description: "Post comment or question.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1420,11 +1516,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_inbox",
     {
       annotations: ANNOT_READ,
-      description: "Read pending contract/flow proposals and open questions.",
+      description: "Read pending decisions.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1435,7 +1531,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
     async (input) => {
       try {
-        const pid = repo.resolveProjectId(input.projectId, input.directory);
+        const pid = repo.resolveProjectId(input.projectId, input.directory, { readOnly: true });
         const snapshot = repo.view(pid, "main");
         const inScope = (wanted: string) => input.key === undefined || wanted === input.key;
         const changes = snapshot.changes
@@ -1497,11 +1593,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_add_evidence",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Record version-scoped confirms/denies/note evidence.",
+      description: "Add outcome evidence.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1583,11 +1679,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_set_status",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Record `verified` (with evidenceIds) or `broken`.",
+      description: "Set verified or broken.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1690,11 +1786,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_sync",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "Export read-only `.hillclimb/` Markdown/JSON mirror.",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Sync markdown mirror.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1722,11 +1818,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   // Verifier Rigs, Dispatch, Live Search & Receipts (model-visible)
   // -------------------------------------------------------------------------
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_rig",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "Read or save version-bound `repo` or `search` verifier rig.",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Read or save verifier rig.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1757,11 +1853,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search_start",
     {
       annotations: ANNOT_WRITE_OPEN,
-      description: "Dispatch a repo climb or search worker.",
+      description: "Dispatch climb or search.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1789,11 +1885,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search_status",
     {
-      annotations: ANNOT_READ,
-      description: "Read live climb/search score, cells, and status.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Read live search status.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1835,11 +1931,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search_summit",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Reconcile runs, verify receipt, and confirm evidence.",
+      description: "Reconcile run receipt.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1903,11 +1999,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   // CI Evidence & Equal-Budget Studies (model-visible)
   // -------------------------------------------------------------------------
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_ingest_junit",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "Parse JUnit/JSON/text report for outcome tags.",
+      annotations: ANNOT_WRITE_ADD,
+      description: "Ingest JUnit/JSON report.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1943,11 +2039,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_post_test_evidence",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Validate/apply ci-evidence.json bundle.",
+      description: "Apply CI evidence bundle.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1975,11 +2071,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_ingest_failure",
     {
-      annotations: ANNOT_WRITE_ADD,
-      description: "Ingest failure fixture and denies evidence.",
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
+      description: "Ingest failure fixture.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -2022,11 +2118,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_study_preview",
     {
       annotations: ANNOT_READ,
-      description: "Expand study matrix and budget.",
+      description: "Preview study matrix.",
       inputSchema: {
         spec: z.string().optional(),
         directory: z.string().optional(),
@@ -2055,11 +2151,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_study_report",
     {
       annotations: ANNOT_READ,
-      description: "Read equal-budget study comparison.",
+      description: "Read study report.",
       inputSchema: {
         directory: z.string().optional(),
         artifact: z.string().optional(),
@@ -2092,11 +2188,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   // Search, Insights, Artifacts & Blueprints/Import (model-visible)
   // -------------------------------------------------------------------------
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search",
     {
       annotations: ANNOT_READ,
-      description: "FTS5 search across outcomes, plans, evidence, climbs.",
+      description: "Search contracts and climbs.",
       inputSchema: {
         query: z.string().trim().min(1),
         projectId: z.string().optional(),
@@ -2107,7 +2203,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
     async ({ query, projectId, directory, types, limit }) => {
       try {
-        const pid = projectId || directory ? repo.resolveProjectId(projectId, directory) : null;
+        const pid = projectId || directory ? repo.resolveProjectId(projectId, directory, { readOnly: true }) : null;
         const hits = searchWithClimbs(pid, query, { types, limit });
         const summary =
           hits.length === 0
@@ -2120,11 +2216,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_insights",
     {
-      annotations: ANNOT_READ,
-      description: "Verifications, streak, transfer memory, and analytics.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Sync telemetry and insights.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -2159,11 +2255,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_artifact",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "Manage or export HTML/MD artifacts.",
+      description: "Manage or export artifacts.",
       inputSchema: {
         mode: z.enum(["list", "get", "save", "generate", "export", "delete"]).default("list"),
         projectId: z.string().optional(),
@@ -2243,11 +2339,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  server.registerTool(
+  registerModelTool(
     "hillclimb_import",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "List or import blueprint/MD spec.",
+      description: "Import blueprint or markdown.",
       inputSchema: {
         mode: z.enum(["blueprints", "blueprint", "markdown"]).default("blueprints"),
         projectId: z.string().optional(),
@@ -2310,12 +2406,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerInlineAppTool(
     "hillclimb_design",
     {
-      annotations: ANNOT_WRITE_ADD,
-      description: "UI `kit`, inline `propose`, `inspect`/`resolve_pin`, `sync_filmstrip`.",
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
+      description: "UI kit, propose, or filmstrip.",
       inputSchema: {
         mode: z.enum(["kit", "propose", "inspect", "resolve_pin", "sync_filmstrip"]).default("kit"),
         projectId: z.string().optional(),
@@ -2818,7 +2913,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   registerAppTool(
     server,
     "app_projects",
-    { description: "UI projects", annotations: ANNOT_READ, _meta: APP_ONLY },
+    { description: "Projects", annotations: ANNOT_READ, _meta: APP_ONLY },
     async () => {
       try {
         const projects = repo.listProjects();
@@ -2833,12 +2928,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_register_project",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "UI register",
+      description: "Register",
       inputSchema: {
         id: z.string().optional(),
         name: z.string().optional(),
@@ -2856,12 +2950,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_tree",
     {
-      annotations: ANNOT_READ,
-      description: "UI tree",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Tree",
       inputSchema: { projectId: z.string(), track: z.string().optional(), force: z.boolean().optional() },
       _meta: APP_ONLY,
     },
@@ -2888,12 +2981,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_repo_climbs",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "UI climbs",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Climbs",
       inputSchema: {
         projectId: z.string(),
         force: z.boolean().optional(),
@@ -2921,12 +3013,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_set_auto_track",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "UI auto-track",
+      description: "Auto-track",
       inputSchema: { projectId: z.string(), enabled: z.boolean(), track: z.string().optional() },
       _meta: APP_ONLY,
     },
@@ -2946,12 +3037,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_track_climb",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "UI track climb",
+      description: "Track",
       inputSchema: { projectId: z.string(), climbId: z.string(), track: z.string().optional() },
       _meta: APP_ONLY,
     },
@@ -2977,12 +3067,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_act",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "UI act",
+      description: "Act",
       inputSchema: {
         projectId: z.string(),
         action: z.record(z.string(), z.unknown()),
@@ -3010,12 +3099,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_preview",
     {
       annotations: ANNOT_READ,
-      description: "UI preview",
+      description: "Preview",
       inputSchema: { projectId: z.string(), name: z.string(), keys: z.array(z.string()) },
       _meta: APP_ONLY,
     },
@@ -3038,12 +3126,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_get_rig",
     {
       annotations: ANNOT_READ,
-      description: "UI rig",
+      description: "Rig",
       inputSchema: { projectId: z.string(), key: z.string(), engine: z.enum(["repo", "search"]) },
       _meta: APP_ONLY,
     },
@@ -3057,12 +3144,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_save_rig",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "UI save rig",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Save rig",
       inputSchema: {
         projectId: z.string(),
         key: z.string(),
@@ -3082,12 +3168,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_dispatch",
     {
       annotations: ANNOT_WRITE_OPEN,
-      description: "UI dispatch",
+      description: "Dispatch",
       inputSchema: {
         projectId: z.string(),
         key: z.string(),
@@ -3107,12 +3192,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_attach_worker",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "UI attach worker",
+      description: "Attach",
       inputSchema: { runId: z.string(), conversationId: z.string() },
       _meta: APP_ONLY,
     },
@@ -3126,12 +3210,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_live",
     {
-      annotations: ANNOT_READ,
-      description: "UI live",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Live",
       inputSchema: { projectId: z.string(), key: z.string(), track: z.string().default("main") },
       _meta: APP_ONLY,
     },
@@ -3152,12 +3235,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_reconcile",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "UI reconcile",
+      description: "Reconcile",
       inputSchema: { projectId: z.string().optional() },
       _meta: APP_ONLY,
     },
@@ -3174,12 +3256,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_sync",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "UI sync",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Sync",
       inputSchema: { projectId: z.string() },
       _meta: APP_ONLY,
     },
@@ -3198,12 +3279,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_lint",
     {
       annotations: ANNOT_READ,
-      description: "UI lint",
+      description: "Lint",
       inputSchema: { projectId: z.string() },
       _meta: APP_ONLY,
     },
@@ -3220,12 +3300,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_search",
     {
       annotations: ANNOT_READ,
-      description: "UI search",
+      description: "Search",
       inputSchema: { projectId: z.string().optional(), query: z.string(), limit: z.number().optional() },
       _meta: APP_ONLY,
     },
@@ -3239,12 +3318,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_insights",
     {
-      annotations: ANNOT_READ,
-      description: "UI insights",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Insights",
       inputSchema: {
         projectId: z.string(),
         days: z.number().optional(),
@@ -3270,12 +3348,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_artifacts",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "UI artifacts",
+      description: "Artifacts",
       inputSchema: {
         projectId: z.string(),
         mode: z.enum(["list", "save", "generate", "export", "delete"]),
@@ -3334,12 +3411,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_views_scopes",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "UI settings",
+      description: "Settings",
       inputSchema: {
         projectId: z.string(),
         mode: z.enum(["list", "save_view", "delete_view", "save_scope", "delete_scope", "set_setting", "save_hook", "delete_hook"]),
@@ -3399,12 +3475,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_import",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "UI import",
+      description: "Import",
       inputSchema: {
         projectId: z.string(),
         mode: z.enum(["blueprints", "preview", "apply"]),
@@ -3457,12 +3532,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_decision_state",
     {
       annotations: ANNOT_READ,
-      description: "UI state",
+      description: "Decision",
       inputSchema: {
         projectId: z.string(),
         kind: z.enum(["change", "question", "flow_proposal", "flow_inspect"]),
@@ -3514,12 +3588,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_read_image",
     {
       annotations: ANNOT_READ,
-      description: "UI image",
+      description: "Image",
       inputSchema: {
         projectId: z.string(),
         path: z.string(),
@@ -3537,12 +3610,11 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
-  registerAppTool(
-    server,
+  registerUiAppTool(
     "app_climb_steer",
     {
       annotations: ANNOT_WRITE_OPEN,
-      description: "UI steer",
+      description: "Steer",
       inputSchema: {
         projectId: z.string(),
         climbName: z.string().optional(),

@@ -24054,7 +24054,7 @@ ${art.citations.join(" ")}`);
     }
     return null;
   }
-  function resolveProjectId(override, directory) {
+  function resolveProjectId(override, directory, opts) {
     if (override && override.trim() !== "") {
       const found = getProject(override.trim());
       return found ? found.id : override.trim();
@@ -24063,6 +24063,13 @@ ${art.citations.join(" ")}`);
       const abs = resolve(directory.trim());
       const found = getProject(abs);
       if (found) return found.id;
+      if (opts?.readOnly) {
+        const envProject2 = process.env.ANTIGRAVITY_PROJECT_ID;
+        if (envProject2 && envProject2 !== "outside-of-project") return envProject2;
+        const all2 = listProjects();
+        if (all2.length === 1 && all2[0]) return all2[0].id;
+        return "default";
+      }
       const registered = registerProject({ directory: abs });
       return registered.id;
     }

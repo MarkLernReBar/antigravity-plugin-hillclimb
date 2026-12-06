@@ -774,7 +774,11 @@ export function createRepository(db: DatabaseSync) {
     return null;
   }
 
-  function resolveProjectId(override?: string | null, directory?: string | null): string {
+  function resolveProjectId(
+    override?: string | null,
+    directory?: string | null,
+    opts?: { readOnly?: boolean },
+  ): string {
     if (override && override.trim() !== "") {
       const found = getProject(override.trim());
       return found ? found.id : override.trim();
@@ -783,6 +787,13 @@ export function createRepository(db: DatabaseSync) {
       const abs = resolve(directory.trim());
       const found = getProject(abs);
       if (found) return found.id;
+      if (opts?.readOnly) {
+        const envProject = process.env.ANTIGRAVITY_PROJECT_ID;
+        if (envProject && envProject !== "outside-of-project") return envProject;
+        const all = listProjects();
+        if (all.length === 1 && all[0]) return all[0].id;
+        return "default";
+      }
       const registered = registerProject({ directory: abs });
       return registered.id;
     }

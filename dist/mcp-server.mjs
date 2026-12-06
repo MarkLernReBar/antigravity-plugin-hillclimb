@@ -41803,7 +41803,7 @@ ${art.citations.join(" ")}`);
     }
     return null;
   }
-  function resolveProjectId(override, directory) {
+  function resolveProjectId(override, directory, opts) {
     if (override && override.trim() !== "") {
       const found = getProject(override.trim());
       return found ? found.id : override.trim();
@@ -41812,6 +41812,13 @@ ${art.citations.join(" ")}`);
       const abs = resolve(directory.trim());
       const found = getProject(abs);
       if (found) return found.id;
+      if (opts?.readOnly) {
+        const envProject2 = process.env.ANTIGRAVITY_PROJECT_ID;
+        if (envProject2 && envProject2 !== "outside-of-project") return envProject2;
+        const all2 = listProjects();
+        if (all2.length === 1 && all2[0]) return all2[0].id;
+        return "default";
+      }
       const registered = registerProject({ directory: abs });
       return registered.id;
     }
@@ -52989,11 +52996,92 @@ function createHillClimbServer(repo, runtime) {
     idempotentHint: false,
     openWorldHint: false
   };
+  const ANNOT_WRITE_DEST_IDEM = {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: true,
+    openWorldHint: false
+  };
   const ANNOT_WRITE_OPEN = {
     readOnlyHint: false,
     destructiveHint: true,
     idempotentHint: false,
     openWorldHint: true
+  };
+  const slimZod = (schema) => {
+    const def = schema._zod?.def;
+    if (!def) return schema;
+    switch (def.type) {
+      case "default":
+      case "optional":
+        return slimZod(def.innerType).optional();
+      case "nullable":
+        return slimZod(def.innerType).nullable();
+      case "string":
+        return external_exports.string();
+      case "number":
+        return external_exports.number();
+      case "array":
+        return external_exports.array(slimZod(def.element));
+      case "object": {
+        const shape = def.shape;
+        const out = {};
+        for (const [k2, v2] of Object.entries(shape)) out[k2] = slimZod(v2);
+        return external_exports.object(out);
+      }
+      default:
+        return schema;
+    }
+  };
+  const slimShape = (shape) => {
+    const out = {};
+    for (const [k2, v2] of Object.entries(shape)) out[k2] = slimZod(v2);
+    return out;
+  };
+  const APP_INPUT = external_exports.looseObject({});
+  const registerModelTool = (name, config2, handler) => {
+    const strict = external_exports.object(config2.inputSchema);
+    server.registerTool(
+      name,
+      { ...config2, inputSchema: slimShape(config2.inputSchema) },
+      async (raw) => {
+        try {
+          return await handler(strict.parse(raw ?? {}));
+        } catch (error62) {
+          return errorResult(error62);
+        }
+      }
+    );
+  };
+  const registerInlineAppTool = (name, config2, handler) => {
+    const strict = external_exports.object(config2.inputSchema);
+    K3(
+      server,
+      name,
+      { ...config2, inputSchema: slimShape(config2.inputSchema) },
+      async (raw) => {
+        try {
+          return await handler(strict.parse(raw ?? {}));
+        } catch (error62) {
+          return errorResult(error62);
+        }
+      }
+    );
+  };
+  const registerUiAppTool = (name, config2, handler) => {
+    const strict = external_exports.object(config2.inputSchema);
+    K3(
+      server,
+      name,
+      { description: config2.description, annotations: config2.annotations, inputSchema: APP_INPUT, _meta: config2._meta },
+      async (raw) => {
+        try {
+          return await handler(strict.parse(raw ?? {}));
+        } catch (error62) {
+          return errorResult(error62);
+        }
+      }
+    );
   };
   N3(
     server,
@@ -53015,11 +53103,10 @@ function createHillClimbServer(repo, runtime) {
       ]
     })
   );
-  K3(
-    server,
+  registerInlineAppTool(
     "hillclimb_open",
     {
-      annotations: ANNOT_READ,
+      annotations: ANNOT_WRITE_IDEM,
       title: "Hill Climb",
       description: "Open Hill Climb UI.",
       inputSchema: {
@@ -53068,11 +53155,11 @@ function createHillClimbServer(repo, runtime) {
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_setup",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "Install climb.py, judge.py, and 6 kits.",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Install climb engine and kits.",
       inputSchema: {
         directory: external_exports.string().min(1).max(1024).optional()
       }
@@ -53087,11 +53174,11 @@ function createHillClimbServer(repo, runtime) {
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_status",
     {
       annotations: ANNOT_READ,
-      description: "Read climb score, telemetry, Pareto, and verdict.",
+      description: "Read climb score and verdict.",
       inputSchema: {
         name: external_exports.string().min(1).max(64).optional(),
         directory: external_exports.string().min(1).max(1024).optional(),
@@ -53153,11 +53240,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_card",
     {
       annotations: ANNOT_READ,
-      description: "Read climb card.json rig and locks.",
+      description: "Read climb card and notes.",
       inputSchema: {
         name: external_exports.string().min(1).max(64).optional(),
         directory: external_exports.string().min(1).max(1024).optional()
@@ -53173,11 +53260,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_list",
     {
       annotations: ANNOT_READ,
-      description: "List climbs across repo and linked worktrees.",
+      description: "List repo climbs.",
       inputSchema: {
         directory: external_exports.string().min(1).max(1024).optional(),
         includeWorktrees: external_exports.boolean().default(true),
@@ -53209,11 +53296,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_log",
     {
       annotations: ANNOT_READ,
-      description: "Read log.jsonl, notes.md, or verdict for a repo climb.",
+      description: "Read climb log rows.",
       inputSchema: {
         mode: external_exports.enum(["log", "notes", "verdict"]).default("log"),
         name: external_exports.string().min(1).max(64).optional(),
@@ -53233,11 +53320,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_projects",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "List or register Hill Climb projects.",
+      description: "List or register projects.",
       inputSchema: {
         registerDirectory: external_exports.string().optional(),
         id: external_exports.string().optional(),
@@ -53256,11 +53343,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_tree",
     {
-      annotations: ANNOT_READ,
-      description: "Read outcomes, next work, and inbox (or one `key`).",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Read and sync contract tree.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53347,11 +53434,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_next_outcomes",
     {
-      annotations: ANNOT_READ,
-      description: "Ranked `next` queue plus inbox counts.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Rank next outcomes.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53419,11 +53506,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_outcome",
     {
       annotations: ANNOT_READ,
-      description: "Read one outcome contract, evidence, plans, and flows.",
+      description: "Read one outcome.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53438,7 +53525,7 @@ ${drift.hint}` : "";
     },
     async (input2) => {
       try {
-        const pid = repo.resolveProjectId(input2.projectId, input2.directory);
+        const pid = repo.resolveProjectId(input2.projectId, input2.directory, { readOnly: true });
         const trackName = input2.track ?? "main";
         const tree = repo.read(pid);
         const outcome2 = outcomeOf2(tree, input2.key);
@@ -53582,11 +53669,11 @@ ${drift.hint}` : "";
     }
     return void 0;
   }
-  server.registerTool(
+  registerModelTool(
     "hillclimb_act",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "Apply tree action(s) (`op` JSON); decisions need UI.",
+      description: "Apply contract actions.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53654,12 +53741,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerInlineAppTool(
     "hillclimb_propose_change",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Propose contract edit or new outcome (`goalKey`) inline.",
+      description: "Propose contract edit inline.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53740,11 +53826,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_lint_tree",
     {
       annotations: ANNOT_READ,
-      description: "Run 22-rule contract writing linter (read-only).",
+      description: "Lint outcome contracts.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53755,7 +53841,7 @@ ${drift.hint}` : "";
     },
     async (input2) => {
       try {
-        const pid = repo.resolveProjectId(input2.projectId, input2.directory);
+        const pid = repo.resolveProjectId(input2.projectId, input2.directory, { readOnly: true });
         const tree = repo.read(pid);
         const outcomes = input2.key === void 0 ? tree.outcomes : [outcomeOf2(tree, input2.key)];
         const version2 = outcomes.reduce(
@@ -53794,11 +53880,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_claim",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Take a time-boxed outcome lease.",
+      description: "Claim outcome lease.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53821,11 +53907,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_release",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Release this session's lease on an outcome.",
+      description: "Release outcome lease.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53866,11 +53952,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_plan_write",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Write or revise an outcome implementation plan.",
+      description: "Write outcome plan.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53906,12 +53992,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerInlineAppTool(
     "hillclimb_comment",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Post comment, inline question (`options`), or answer.",
+      description: "Post comment or question.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53991,11 +54076,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_inbox",
     {
       annotations: ANNOT_READ,
-      description: "Read pending contract/flow proposals and open questions.",
+      description: "Read pending decisions.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54006,7 +54091,7 @@ ${drift.hint}` : "";
     },
     async (input2) => {
       try {
-        const pid = repo.resolveProjectId(input2.projectId, input2.directory);
+        const pid = repo.resolveProjectId(input2.projectId, input2.directory, { readOnly: true });
         const snapshot2 = repo.view(pid, "main");
         const inScope = (wanted) => input2.key === void 0 || wanted === input2.key;
         const changes = snapshot2.changes.filter((change2) => change2.state === "pending" && inScope(change2.key)).map((change2) => {
@@ -54057,11 +54142,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_add_evidence",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Record version-scoped confirms/denies/note evidence.",
+      description: "Add outcome evidence.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54140,11 +54225,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_set_status",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Record `verified` (with evidenceIds) or `broken`.",
+      description: "Set verified or broken.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54244,11 +54329,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_sync",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "Export read-only `.hillclimb/` Markdown/JSON mirror.",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Sync markdown mirror.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional()
@@ -54271,11 +54356,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_rig",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "Read or save version-bound `repo` or `search` verifier rig.",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Read or save verifier rig.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54305,11 +54390,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search_start",
     {
       annotations: ANNOT_WRITE_OPEN,
-      description: "Dispatch a repo climb or search worker.",
+      description: "Dispatch climb or search.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54336,11 +54421,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search_status",
     {
-      annotations: ANNOT_READ,
-      description: "Read live climb/search score, cells, and status.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Read live search status.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54381,11 +54466,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search_summit",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Reconcile runs, verify receipt, and confirm evidence.",
+      description: "Reconcile run receipt.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54444,11 +54529,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_ingest_junit",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "Parse JUnit/JSON/text report for outcome tags.",
+      annotations: ANNOT_WRITE_ADD,
+      description: "Ingest JUnit/JSON report.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54483,11 +54568,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_post_test_evidence",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Validate/apply ci-evidence.json bundle.",
+      description: "Apply CI evidence bundle.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54514,11 +54599,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_ingest_failure",
     {
-      annotations: ANNOT_WRITE_ADD,
-      description: "Ingest failure fixture and denies evidence.",
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
+      description: "Ingest failure fixture.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54560,11 +54645,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_study_preview",
     {
       annotations: ANNOT_READ,
-      description: "Expand study matrix and budget.",
+      description: "Preview study matrix.",
       inputSchema: {
         spec: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54592,11 +54677,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_study_report",
     {
       annotations: ANNOT_READ,
-      description: "Read equal-budget study comparison.",
+      description: "Read study report.",
       inputSchema: {
         directory: external_exports.string().optional(),
         artifact: external_exports.string().optional(),
@@ -54624,11 +54709,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search",
     {
       annotations: ANNOT_READ,
-      description: "FTS5 search across outcomes, plans, evidence, climbs.",
+      description: "Search contracts and climbs.",
       inputSchema: {
         query: external_exports.string().trim().min(1),
         projectId: external_exports.string().optional(),
@@ -54639,7 +54724,7 @@ ${drift.hint}` : "";
     },
     async ({ query, projectId, directory, types, limit }) => {
       try {
-        const pid = projectId || directory ? repo.resolveProjectId(projectId, directory) : null;
+        const pid = projectId || directory ? repo.resolveProjectId(projectId, directory, { readOnly: true }) : null;
         const hits = searchWithClimbs(pid, query, { types, limit });
         const summary = hits.length === 0 ? `No matches for "${query}".` : hits.map((h2) => `[${h2.entityType}] ${h2.entityId} \u2014 ${h2.title}: ${h2.snippet}`).join("\n");
         return jsonResult({ query, projectId: pid, count: hits.length, hits }, summary);
@@ -54648,11 +54733,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_insights",
     {
-      annotations: ANNOT_READ,
-      description: "Verifications, streak, transfer memory, and analytics.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Sync telemetry and insights.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -54686,11 +54771,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_artifact",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "Manage or export HTML/MD artifacts.",
+      description: "Manage or export artifacts.",
       inputSchema: {
         mode: external_exports.enum(["list", "get", "save", "generate", "export", "delete"]).default("list"),
         projectId: external_exports.string().optional(),
@@ -54769,11 +54854,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_import",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "List or import blueprint/MD spec.",
+      description: "Import blueprint or markdown.",
       inputSchema: {
         mode: external_exports.enum(["blueprints", "blueprint", "markdown"]).default("blueprints"),
         projectId: external_exports.string().optional(),
@@ -54835,12 +54920,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerInlineAppTool(
     "hillclimb_design",
     {
-      annotations: ANNOT_WRITE_ADD,
-      description: "UI `kit`, inline `propose`, `inspect`/`resolve_pin`, `sync_filmstrip`.",
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
+      description: "UI kit, propose, or filmstrip.",
       inputSchema: {
         mode: external_exports.enum(["kit", "propose", "inspect", "resolve_pin", "sync_filmstrip"]).default("kit"),
         projectId: external_exports.string().optional(),
@@ -55247,7 +55331,7 @@ ${drift.hint}` : "";
   K3(
     server,
     "app_projects",
-    { description: "UI projects", annotations: ANNOT_READ, _meta: APP_ONLY },
+    { description: "Projects", annotations: ANNOT_READ, _meta: APP_ONLY },
     async () => {
       try {
         const projects = repo.listProjects();
@@ -55261,12 +55345,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_register_project",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "UI register",
+      description: "Register",
       inputSchema: {
         id: external_exports.string().optional(),
         name: external_exports.string().optional(),
@@ -55283,12 +55366,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_tree",
     {
-      annotations: ANNOT_READ,
-      description: "UI tree",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Tree",
       inputSchema: { projectId: external_exports.string(), track: external_exports.string().optional(), force: external_exports.boolean().optional() },
       _meta: APP_ONLY
     },
@@ -55314,12 +55396,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_repo_climbs",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "UI climbs",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Climbs",
       inputSchema: {
         projectId: external_exports.string(),
         force: external_exports.boolean().optional(),
@@ -55344,12 +55425,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_set_auto_track",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "UI auto-track",
+      description: "Auto-track",
       inputSchema: { projectId: external_exports.string(), enabled: external_exports.boolean(), track: external_exports.string().optional() },
       _meta: APP_ONLY
     },
@@ -55368,12 +55448,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_track_climb",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "UI track climb",
+      description: "Track",
       inputSchema: { projectId: external_exports.string(), climbId: external_exports.string(), track: external_exports.string().optional() },
       _meta: APP_ONLY
     },
@@ -55398,12 +55477,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_act",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "UI act",
+      description: "Act",
       inputSchema: {
         projectId: external_exports.string(),
         action: external_exports.record(external_exports.string(), external_exports.unknown()),
@@ -55430,12 +55508,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_preview",
     {
       annotations: ANNOT_READ,
-      description: "UI preview",
+      description: "Preview",
       inputSchema: { projectId: external_exports.string(), name: external_exports.string(), keys: external_exports.array(external_exports.string()) },
       _meta: APP_ONLY
     },
@@ -55457,12 +55534,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_get_rig",
     {
       annotations: ANNOT_READ,
-      description: "UI rig",
+      description: "Rig",
       inputSchema: { projectId: external_exports.string(), key: external_exports.string(), engine: external_exports.enum(["repo", "search"]) },
       _meta: APP_ONLY
     },
@@ -55475,12 +55551,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_save_rig",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "UI save rig",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Save rig",
       inputSchema: {
         projectId: external_exports.string(),
         key: external_exports.string(),
@@ -55499,12 +55574,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_dispatch",
     {
       annotations: ANNOT_WRITE_OPEN,
-      description: "UI dispatch",
+      description: "Dispatch",
       inputSchema: {
         projectId: external_exports.string(),
         key: external_exports.string(),
@@ -55523,12 +55597,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_attach_worker",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "UI attach worker",
+      description: "Attach",
       inputSchema: { runId: external_exports.string(), conversationId: external_exports.string() },
       _meta: APP_ONLY
     },
@@ -55541,12 +55614,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_live",
     {
-      annotations: ANNOT_READ,
-      description: "UI live",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Live",
       inputSchema: { projectId: external_exports.string(), key: external_exports.string(), track: external_exports.string().default("main") },
       _meta: APP_ONLY
     },
@@ -55566,12 +55638,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_reconcile",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "UI reconcile",
+      description: "Reconcile",
       inputSchema: { projectId: external_exports.string().optional() },
       _meta: APP_ONLY
     },
@@ -55587,12 +55658,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_sync",
     {
-      annotations: ANNOT_WRITE_IDEM,
-      description: "UI sync",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Sync",
       inputSchema: { projectId: external_exports.string() },
       _meta: APP_ONLY
     },
@@ -55610,12 +55680,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_lint",
     {
       annotations: ANNOT_READ,
-      description: "UI lint",
+      description: "Lint",
       inputSchema: { projectId: external_exports.string() },
       _meta: APP_ONLY
     },
@@ -55631,12 +55700,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_search",
     {
       annotations: ANNOT_READ,
-      description: "UI search",
+      description: "Search",
       inputSchema: { projectId: external_exports.string().optional(), query: external_exports.string(), limit: external_exports.number().optional() },
       _meta: APP_ONLY
     },
@@ -55649,12 +55717,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_insights",
     {
-      annotations: ANNOT_READ,
-      description: "UI insights",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Insights",
       inputSchema: {
         projectId: external_exports.string(),
         days: external_exports.number().optional(),
@@ -55679,12 +55746,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_artifacts",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "UI artifacts",
+      description: "Artifacts",
       inputSchema: {
         projectId: external_exports.string(),
         mode: external_exports.enum(["list", "save", "generate", "export", "delete"]),
@@ -55742,12 +55808,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_views_scopes",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "UI settings",
+      description: "Settings",
       inputSchema: {
         projectId: external_exports.string(),
         mode: external_exports.enum(["list", "save_view", "delete_view", "save_scope", "delete_scope", "set_setting", "save_hook", "delete_hook"]),
@@ -55806,12 +55871,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_import",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "UI import",
+      description: "Import",
       inputSchema: {
         projectId: external_exports.string(),
         mode: external_exports.enum(["blueprints", "preview", "apply"]),
@@ -55860,12 +55924,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_decision_state",
     {
       annotations: ANNOT_READ,
-      description: "UI state",
+      description: "Decision",
       inputSchema: {
         projectId: external_exports.string(),
         kind: external_exports.enum(["change", "question", "flow_proposal", "flow_inspect"]),
@@ -55913,12 +55976,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_read_image",
     {
       annotations: ANNOT_READ,
-      description: "UI image",
+      description: "Image",
       inputSchema: {
         projectId: external_exports.string(),
         path: external_exports.string()
@@ -55935,12 +55997,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_climb_steer",
     {
       annotations: ANNOT_WRITE_OPEN,
-      description: "UI steer",
+      description: "Steer",
       inputSchema: {
         projectId: external_exports.string(),
         climbName: external_exports.string().optional(),

@@ -779,13 +779,8 @@ experiments:
       try {
         // 1. tools/list schema size significantly reduced from v0.3.1 baseline (39,566 B)
         const tools = await client.listTools();
-        const strippedBytes = Buffer.byteLength(
-          JSON.stringify(tools.tools.map(({ annotations: _a, ...rest }) => rest)),
-          "utf8",
-        );
         const toolsBytes = Buffer.byteLength(JSON.stringify(tools.tools), "utf8");
-        assert.ok(strippedBytes < 30_000, `Expected slimmed tools/list (excl. annotations) < 30KB, got ${strippedBytes} bytes`);
-        assert.ok(toolsBytes < 38_000, `Expected full annotated tools/list < 38KB (vs 39.6KB v0.3.1 baseline), got ${toolsBytes} bytes`);
+        assert.ok(toolsBytes < 30_000, `Expected slimmed tools/list < 30KB, got ${toolsBytes} bytes`);
 
         // 2. Compact hillclimb_list omits rows/notes by default, includeRows restores them
         const compactList = await client.callTool({ name: "hillclimb_list", arguments: { directory: repoDir } });
@@ -5310,13 +5305,8 @@ assert not ok2, "boolean receipt score must fail verification"
       await client.connect(transport);
       try {
         const listed = await client.listTools();
-        const strippedBytes = Buffer.byteLength(
-          JSON.stringify({ ...listed, tools: listed.tools.map(({ annotations: _a, ...rest }) => rest) }),
-          "utf8",
-        );
         const bytes = Buffer.byteLength(JSON.stringify(listed), "utf8");
-        assert.ok(strippedBytes < 30_000, `MCP tools/list (excl. annotations) must stay < 30,000 bytes (got ${strippedBytes})`);
-        assert.ok(bytes < 38_000, `MCP full annotated tools/list must stay < 38,000 bytes (got ${bytes})`);
+        assert.ok(bytes < 30_000, `MCP tools/list must stay < 30,000 bytes (got ${bytes})`);
         assert.ok(listed.tools.some((t) => t.name === "hillclimb_ingest_failure"));
         assert.ok(listed.tools.some((t) => t.name === "app_climb_steer"));
       } finally {
@@ -5411,20 +5401,21 @@ assert not ok2, "boolean receipt score must fail verification"
         // 1. Verify ALL registered tools declare all 4 explicit boolean ToolAnnotations truthfully
         const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
         const WRITE_IDEM = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+        const WRITE_DEST_IDEM = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false };
         const WRITE_ADD = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
         const WRITE_DEST = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
         const WRITE_OPEN = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
         const expectedAnnotations: Record<string, typeof READ> = {
-          hillclimb_open: READ,
-          hillclimb_setup: WRITE_IDEM,
+          hillclimb_open: WRITE_IDEM,
+          hillclimb_setup: WRITE_DEST_IDEM,
           hillclimb_status: READ,
           hillclimb_card: READ,
           hillclimb_list: READ,
           hillclimb_log: READ,
           hillclimb_projects: WRITE_IDEM,
-          hillclimb_tree: READ,
-          hillclimb_next_outcomes: READ,
+          hillclimb_tree: WRITE_IDEM,
+          hillclimb_next_outcomes: WRITE_IDEM,
           hillclimb_outcome: READ,
           hillclimb_act: WRITE_DEST,
           hillclimb_propose_change: WRITE_ADD,
@@ -5436,39 +5427,39 @@ assert not ok2, "boolean receipt score must fail verification"
           hillclimb_inbox: READ,
           hillclimb_add_evidence: WRITE_ADD,
           hillclimb_set_status: WRITE_ADD,
-          hillclimb_sync: WRITE_IDEM,
-          hillclimb_rig: WRITE_IDEM,
+          hillclimb_sync: WRITE_DEST_IDEM,
+          hillclimb_rig: WRITE_DEST_IDEM,
           hillclimb_search_start: WRITE_OPEN,
-          hillclimb_search_status: READ,
+          hillclimb_search_status: WRITE_IDEM,
           hillclimb_search_summit: WRITE_IDEM,
-          hillclimb_ingest_junit: WRITE_IDEM,
+          hillclimb_ingest_junit: WRITE_ADD,
           hillclimb_post_test_evidence: WRITE_IDEM,
-          hillclimb_ingest_failure: WRITE_ADD,
+          hillclimb_ingest_failure: WRITE_DEST,
           hillclimb_study_preview: READ,
           hillclimb_study_report: READ,
           hillclimb_search: READ,
-          hillclimb_insights: READ,
+          hillclimb_insights: WRITE_IDEM,
           hillclimb_artifact: WRITE_DEST,
           hillclimb_import: WRITE_ADD,
-          hillclimb_design: WRITE_ADD,
+          hillclimb_design: WRITE_DEST,
           app_projects: READ,
           app_register_project: WRITE_IDEM,
-          app_tree: READ,
-          app_repo_climbs: WRITE_IDEM,
+          app_tree: WRITE_IDEM,
+          app_repo_climbs: WRITE_DEST_IDEM,
           app_set_auto_track: WRITE_IDEM,
           app_track_climb: WRITE_IDEM,
           app_act: WRITE_DEST,
           app_preview: READ,
           app_get_rig: READ,
-          app_save_rig: WRITE_IDEM,
+          app_save_rig: WRITE_DEST_IDEM,
           app_dispatch: WRITE_OPEN,
           app_attach_worker: WRITE_IDEM,
-          app_live: READ,
+          app_live: WRITE_IDEM,
           app_reconcile: WRITE_IDEM,
-          app_sync: WRITE_IDEM,
+          app_sync: WRITE_DEST_IDEM,
           app_lint: READ,
           app_search: READ,
-          app_insights: READ,
+          app_insights: WRITE_IDEM,
           app_artifacts: WRITE_DEST,
           app_views_scopes: WRITE_DEST,
           app_import: WRITE_ADD,
@@ -5478,6 +5469,8 @@ assert not ok2, "boolean receipt score must fail verification"
         };
 
         const listed = await client.listTools();
+        const wireBytes = Buffer.byteLength(JSON.stringify(listed), "utf8");
+        assert.ok(wireBytes < 30_000, `Full annotated tools/list must stay < 30,000 bytes (got ${wireBytes})`);
         const listedNames = listed.tools.map((t) => t.name).sort();
         const expectedNames = Object.keys(expectedAnnotations).sort();
         assert.deepEqual(listedNames, expectedNames, "Registered MCP tools must exactly match the 59-tool inventory");
@@ -5645,9 +5638,11 @@ assert not ok2, "boolean receipt score must fail verification"
         });
 
         // CI ingest, production failure ingest, studies, search, insights, artifacts, import, design
-        await invoke("hillclimb_ingest_junit", { projectId: pid, directory: repoDir, report: "junit.xml", apply: false });
-        await invoke("hillclimb_post_test_evidence", { projectId: pid, directory: repoDir, bundle: "ci-bundle.json", apply: false });
-        await invoke("hillclimb_ingest_failure", {
+        const junitRes = await invoke("hillclimb_ingest_junit", { projectId: pid, directory: repoDir, report: "junit.xml", apply: false });
+        assert.equal((junitRes.structuredContent as { exitCode?: number })?.exitCode, 0, "hillclimb_ingest_junit must exit 0");
+        const bundleRes = await invoke("hillclimb_post_test_evidence", { projectId: pid, directory: repoDir, bundle: "ci-bundle.json", apply: false });
+        assert.equal((bundleRes.structuredContent as { exitCode?: number })?.exitCode, 0, "hillclimb_post_test_evidence must exit 0");
+        const failRes = await invoke("hillclimb_ingest_failure", {
           projectId: pid,
           directory: repoDir,
           outcomeKey: "HC-1",
@@ -5656,16 +5651,37 @@ assert not ok2, "boolean receipt score must fail verification"
           expectedBehavior: "Should pass",
           actualError: "Timed out",
         });
-        await invoke("hillclimb_study_preview", { directory: studyDir, spec: "study.yaml" });
-        await invoke("hillclimb_study_report", { directory: studyDir });
-        await invoke("hillclimb_search", { projectId: pid, query: "Outcome" });
+        assert.ok(String((failRes.structuredContent as { fixturePath?: string })?.fixturePath ?? "").includes("tr-cov-1"));
+        const studyPrev = await invoke("hillclimb_study_preview", { directory: studyDir, spec: "study.yaml" });
+        assert.equal((studyPrev.structuredContent as { schema?: string })?.schema, "hillclimb.study.preview.v1");
+        const studyRep = await invoke("hillclimb_study_report", { directory: studyDir });
+        assert.equal((studyRep.structuredContent as { schema?: string })?.schema, "hillclimb.study.report.v1");
+        const searchRes = await invoke("hillclimb_search", { projectId: pid, query: "Outcome" });
+        assert.ok(((searchRes.structuredContent as { count?: number })?.count ?? 0) >= 1);
         await invoke("hillclimb_insights", { projectId: pid, directory: repoDir });
         await invoke("hillclimb_artifact", { projectId: pid, mode: "list" });
         await invoke("hillclimb_import", { projectId: pid, mode: "blueprints" });
         await invoke("hillclimb_design", { projectId: pid, directory: repoDir, mode: "kit" });
 
+        // Runtime strict validation check (wire schema slimming must preserve strict handler validation)
+        const badKeyRes = await client.callTool({ name: "hillclimb_outcome", arguments: { projectId: pid, key: "invalid key!" } });
+        assert.equal(badKeyRes.isError, true, "Strict keySchema regex must still reject invalid keys at runtime");
+
         // Remaining app-only UI RPC tools
-        await invoke("app_projects", {});
+        const projsBefore = await invoke("app_projects", {});
+        const projCountBefore = ((projsBefore.structuredContent as { projects?: unknown[] })?.projects ?? []).length;
+        // Runtime zero-write proof: readOnlyHint tools with an unregistered directory must not create a project row
+        const unregDir = join(work, "unregistered-readonly-dir");
+        mkdirSync(unregDir, { recursive: true });
+        await invoke("hillclimb_lint_tree", { directory: unregDir });
+        await invoke("hillclimb_inbox", { directory: unregDir });
+        await invoke("hillclimb_search", { directory: unregDir, query: "Outcome" });
+        const projsAfter = await invoke("app_projects", {});
+        assert.equal(
+          ((projsAfter.structuredContent as { projects?: unknown[] })?.projects ?? []).length,
+          projCountBefore,
+          "readOnlyHint tools must not auto-register projects in SQLite",
+        );
         await invoke("app_register_project", { id: pid, name: "Coverage Project", directory: repoDir });
         await invoke("app_tree", { projectId: pid });
         const climbsRes = await invoke("app_repo_climbs", { projectId: pid, force: true });
@@ -5691,7 +5707,8 @@ assert not ok2, "boolean receipt score must fail verification"
         await invoke("app_decision_state", { projectId: pid, kind: "change", id: changeId });
         const imgRes = await invoke("app_read_image", { projectId: pid, path: "shot.png" });
         assert.match(String((imgRes.structuredContent as { dataUri?: string })?.dataUri ?? ""), /^data:image\/png;base64,/);
-        await invoke("app_climb_steer", { projectId: pid, action: "verify_invariants" });
+        const steerRes = await invoke("app_climb_steer", { projectId: pid, action: "verify_invariants" });
+        assert.equal((steerRes.structuredContent as { ok?: boolean })?.ok, true, "app_climb_steer verify_invariants must return ok=true");
 
         // 3. Guarantee 100% coverage (59/59) with zero uncalled tools
         const uncovered = listedNames.filter((n) => !called.has(n));
