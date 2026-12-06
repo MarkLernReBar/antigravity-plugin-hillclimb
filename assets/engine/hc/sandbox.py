@@ -111,14 +111,33 @@ def load_vault_key(vault_dir: Path) -> bytes:
     return raw.encode("utf-8")
 
 
-def _stage_locked_paths(repo_root: Path, snap_dir: Path, extra_locked_paths: list[str] | None) -> list[Path]:
-    """Copy locked non-git-tracked paths (e.g. .hill-climb/<name>/holdout/) read-only into snap_dir."""
-    if not extra_locked_paths:
+def _readonly_mode(src: Path) -> int:
+    try:
+        return 0o555 if (src.stat().st_mode & 0o111) else 0o444
+    except OSError:
+        return 0o444
+
+
+def _stage_locked_paths(
+    repo_root: Path,
+    snap_dir: Path,
+    extra_locked_paths: list[str] | None,
+    holdout_cmd: str = "",
+) -> list[Path]:
+    """Copy locked non-git-tracked paths (and referenced kitcore.py) read-only into snap_dir."""
+    paths_to_stage = list(extra_locked_paths or [])
+    kits_dir = repo_root / ".hill-climb" / "kits"
+    if (kits_dir / "kitcore.py").is_file() and (
+        ".hill-climb/kits" in holdout_cmd
+        or any(".hill-climb/kits" in str(p).replace("\\", "/") for p in paths_to_stage)
+    ):
+        paths_to_stage.append(".hill-climb/kits/kitcore.py")
+    if not paths_to_stage:
         return []
     root_res = repo_root.resolve()
     snap_res = snap_dir.resolve()
     staged_files: list[Path] = []
-    for raw in extra_locked_paths:
+    for raw in paths_to_stage:
         rel = str(raw).replace("\\", "/").strip()
         while rel.startswith("./"):
             rel = rel[2:]
@@ -137,13 +156,13 @@ def _stage_locked_paths(repo_root: Path, snap_dir: Path, extra_locked_paths: lis
             dst.relative_to(snap_res)
         except ValueError:
             continue
-        if dst.exists():
-            continue
         if src.is_file():
+            if dst.exists():
+                continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             try:
-                os.chmod(dst, 0o444)
+                os.chmod(dst, _readonly_mode(src))
             except OSError:
                 pass
             staged_files.append(dst)
@@ -160,10 +179,12 @@ def _stage_locked_paths(repo_root: Path, snap_dir: Path, extra_locked_paths: lis
                     continue
                 sub_rel = child.relative_to(src)
                 target = dst / sub_rel
+                if target.exists():
+                    continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(child, target)
                 try:
-                    os.chmod(target, 0o444)
+                    os.chmod(target, _readonly_mode(child))
                 except OSError:
                     pass
                 staged_files.append(target)
@@ -209,7 +230,7 @@ def run_sandboxed_holdout(
     with tempfile.TemporaryDirectory(prefix="hc-sandbox-") as snap_s:
         snap_dir = Path(snap_s)
         export_commit_snapshot(repo_root, commit_sha, snap_dir)
-        staged_files = _stage_locked_paths(repo_root, snap_dir, extra_locked_paths)
+        staged_files = _stage_locked_paths(repo_root, snap_dir, extra_locked_paths, holdout_cmd=holdout_cmd)
         scrubbed_env = {
             k: v
             for k, v in os.environ.items()

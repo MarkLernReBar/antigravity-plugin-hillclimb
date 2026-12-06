@@ -129,6 +129,15 @@ if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
       try {
         const ref = args.commit || "HEAD";
         const actualTree = computeContentTreeSha(args.repo, args.attestation, ref);
+        if (typeof doc.attestation_path === "string" && doc.attestation_path.trim()) {
+          const absRepo = realpathSync(resolve(args.repo));
+          const absAtt = realpathSync(resolve(args.attestation));
+          const relAtt = relative(absRepo, absAtt).replace(/\\/g, "/");
+          const expectedRel = doc.attestation_path.replace(/\\/g, "/").replace(/^\.\//, "");
+          if (relAtt && !relAtt.startsWith("..") && relAtt !== expectedRel) {
+            reasons.push(`Attestation path mismatch: signed for ${expectedRel}, verified at ${relAtt}`);
+          }
+        }
         if (actualTree.toLowerCase() !== doc.content_tree_sha.toLowerCase()) {
           reasons.push(
             `Content tree mismatch: signed content_tree_sha=${doc.content_tree_sha.slice(0, 12)} != actual ${actualTree.slice(0, 12)} (code changed after signing)`,
@@ -148,7 +157,7 @@ if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
     if (typeof doc.holdout_score !== "number" || !Number.isFinite(doc.holdout_score)) {
       reasons.push("Missing blind holdout score (--require-holdout)");
     }
-    if (typeof doc.kept_since_holdout !== "number" || doc.kept_since_holdout > 0) {
+    if (typeof doc.kept_since_holdout !== "number" || doc.kept_since_holdout !== 0) {
       reasons.push(`Blind holdout is stale (${String(doc.kept_since_holdout)} kept step(s) since last holdout)`);
     }
     if (doc.holdout_target !== null && doc.holdout_target !== undefined && doc.holdout_target_met !== true) {

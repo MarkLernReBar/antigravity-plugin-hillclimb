@@ -296,7 +296,7 @@ def _calibrate_judges(panel, rubric_text, anchors_path, models, timeout, panel_c
             pred = None
             for obj in reversed(objs):
                 val = obj.get("score", obj.get("score_first"))
-                if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val)):
+                if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val)) and 0.0 <= float(val) <= 10.0:
                     pred = float(val)
                     break
             if pred is not None:
@@ -321,8 +321,16 @@ def _parse_pairwise_reply(stdout_text):
             norm_w = {"a": "first", "b": "second"}.get(raw_w, raw_w)
             sf = obj.get("score_first")
             ss = obj.get("score_second")
-            score_first = float(sf) if not isinstance(sf, bool) and isinstance(sf, (int, float)) and math.isfinite(float(sf)) else None
-            score_second = float(ss) if not isinstance(ss, bool) and isinstance(ss, (int, float)) and math.isfinite(float(ss)) else None
+            score_first = (
+                float(sf)
+                if not isinstance(sf, bool) and isinstance(sf, (int, float)) and math.isfinite(float(sf)) and 0.0 <= float(sf) <= 10.0
+                else None
+            )
+            score_second = (
+                float(ss)
+                if not isinstance(ss, bool) and isinstance(ss, (int, float)) and math.isfinite(float(ss)) and 0.0 <= float(ss) <= 10.0
+                else None
+            )
             return {"winner": norm_w, "score_first": score_first, "score_second": score_second, "raw": obj}
     return None
 
@@ -434,8 +442,9 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
     if len(margins) >= 2:
         spread_candidates.append(max(margins) - min(margins))
     spread = round(max(spread_candidates), 4) if spread_candidates else 0.0
+    vote_conflict = (not margins) and (votes["A"] > 0.0 and votes["B"] > 0.0)
     threshold = float(args.disagreement_threshold)
-    escalate = (len(unbiased) == 0) or (spread > threshold + 1e-12)
+    escalate = (len(unbiased) == 0) or vote_conflict or (spread > threshold + 1e-12)
 
     if args.score_metric == "margin":
         if mean_a is not None and mean_b is not None:
@@ -464,6 +473,16 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
         "escalate_to_human": escalate,
         "per_judge": per_judge,
     }
+    if args.notes:
+        note_lines = [
+            "# Pairwise judge notes",
+            "",
+            f"- Winner: {winner} (metric={args.score_metric}, score={out_score:g}, spread={spread:g}, escalate={escalate})",
+        ]
+        for jname, jinfo in per_judge.items():
+            note_lines.append(f"- {jname}: status={jinfo.get('status')} winner={jinfo.get('winner', '-')} A={jinfo.get('score_a')} B={jinfo.get('score_b')}")
+        Path(args.notes).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.notes).write_text("\n".join(note_lines) + "\n", encoding="utf-8")
     if args.out_json:
         out_path = Path(args.out_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -615,7 +634,7 @@ def main(argv=None):
     print("\n".join(lines[2:]), file=sys.stderr)
     if len(scores) < max(1, len(jobs) // 2 + 1):
         raise SystemExit(f"Only {len(scores)} of {len(jobs)} judges answered. No score.")
-    if args.anchors:
+    if calibration:
         valid_pairs = [(float(weights.get(name, 1.0)), score) for name, score, _ in results if score is not None]
         total_w = sum(w for w, _ in valid_pairs)
         median_score = (sum(w * s for w, s in valid_pairs) / total_w) if total_w > 0 else statistics.median(scores)
@@ -623,6 +642,16 @@ def main(argv=None):
         median_score = statistics.median(scores)
     spread = round(max(scores) - min(scores), 4) if len(scores) >= 2 else 0.0
     escalate = spread > float(args.disagreement_threshold) + 1e-12
+    if args.notes:
+        note_lines = [
+            "# Pairwise judge notes",
+            "",
+            f"- Winner: {winner} (metric={args.score_metric}, score={out_score:g}, spread={spread:g}, escalate={escalate})",
+        ]
+        for jname, jinfo in per_judge.items():
+            note_lines.append(f"- {jname}: status={jinfo.get('status')} winner={jinfo.get('winner', '-')} A={jinfo.get('score_a')} B={jinfo.get('score_b')}")
+        Path(args.notes).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.notes).write_text("\n".join(note_lines) + "\n", encoding="utf-8")
     if args.out_json:
         out_payload = {
             "mode": args.mode,

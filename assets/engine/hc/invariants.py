@@ -266,7 +266,7 @@ def run_live_conformance(climb_py: Path | None = None) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="hc-live-inv-") as tds:
         td = Path(tds)
         env = {
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
             "PYTHONDONTWRITEBYTECODE": "1",
             "HOME": str(td / "home"),
             "HILL_CLIMB_HOME": str(td / "hc_home"),
@@ -303,7 +303,7 @@ def run_live_conformance(climb_py: Path | None = None) -> dict[str, Any]:
             "detail": f"rc={p_tamper.returncode}, head_unchanged={head_before == head_after}",
         })
 
-        # 2. Vault query budget strictly enforced & relock invalidates BAR REACHED
+        # 2. Vault query budget strictly enforced & relock invalidates real BAR REACHED
         r2 = td / "r_vault_relock"
         _git_init_temp(r2)
         ho = td / "ho2.py"
@@ -313,45 +313,59 @@ def run_live_conformance(climb_py: Path | None = None) -> dict[str, Any]:
         subprocess.run(["git", "add", "."], cwd=str(r2), check=True)
         subprocess.run(["git", "commit", "-qm", "init"], cwd=str(r2), check=True)
         v2 = td / "vault2"
-        run_c([
+        p_init2 = run_c([
             "init", "c2", "--goal", "g", "--check", "python3 ev.py", "--direction", "max",
             "--target", "0.9", "--holdout", f"python3 {ho}", "--holdout-target", "0.9",
-            "--holdout-vault", str(v2), "--holdout-budget", "1", "--lock", "ev.py",
+            "--holdout-vault", str(v2), "--holdout-budget", "2", "--lock", "ev.py",
         ], r2)
         (r2 / "val.txt").write_text("0.95\n", encoding="utf-8")
-        run_c(["try", "hit"], r2)  # consumes budget 1/1 via auto-holdout at dev target
+        p_try2 = run_c(["try", "hit"], r2)
+        p_st_before = run_c(["status"], r2)
+        reached_before = p_init2.returncode == 0 and p_try2.returncode == 0 and "BAR REACHED" in p_st_before.stdout
         p_over = run_c(["holdout", "--why", "over"], r2)
         checks.append({
             "name": "live_vault_budget_enforced",
-            "passed": p_over.returncode != 0 and "budget" in (p_over.stdout + p_over.stderr).lower(),
-            "detail": f"rc={p_over.returncode}",
+            "passed": reached_before and p_over.returncode != 0 and "budget" in (p_over.stdout + p_over.stderr).lower(),
+            "detail": f"reached_before={reached_before}, over_rc={p_over.returncode}",
         })
         (r2 / "ev.py").write_text("# tighten\nprint(float(open('val.txt').read()))\n", encoding="utf-8")
         p_rel = run_c(["relock", "--why", "tighten"], r2)
-        p_st = run_c(["status"], r2)
-        bar_cleared = p_rel.returncode == 0 and "BAR REACHED" not in p_st.stdout
+        p_st_after = run_c(["status"], r2)
+        p_aud_rel = run_c(["audit", "c2", "--strict"], r2)
+        bar_cleared = reached_before and p_rel.returncode == 0 and "BAR REACHED" not in p_st_after.stdout and p_aud_rel.returncode != 0
         checks.append({
             "name": "live_relock_invalidates_bar_reached",
             "passed": bar_cleared,
-            "detail": f"relock_rc={p_rel.returncode}, bar_cleared={bar_cleared}",
+            "detail": f"reached_before={reached_before}, relock_rc={p_rel.returncode}, audit_rc={p_aud_rel.returncode}",
         })
 
-        # 3. Unverified manual commit caught by audit --strict and attest strict_audit_clean=false
-        (r2 / "val.txt").write_text("0.99\n", encoding="utf-8")
-        subprocess.run(["git", "add", "val.txt"], cwd=str(r2), check=True)
-        subprocess.run(["git", "commit", "-qm", "manual bypass"], cwd=str(r2), check=True)
-        p_aud = run_c(["audit", "c2", "--strict"], r2)
-        p_att = run_c(["attest", "c2", "--json"], r2)
+        # 3. Unverified manual commit in clean repo caught by audit --strict and attest strict_audit_clean=false
+        r_att = td / "r_attest"
+        _git_init_temp(r_att)
+        (r_att / "val.txt").write_text("1\n", encoding="utf-8")
+        (r_att / "ev.py").write_text("print(int(open('val.txt').read()))\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(r_att), check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=str(r_att), check=True)
+        p_init_att = run_c(["init", "ca", "--goal", "g", "--check", "python3 ev.py", "--direction", "max", "--lock", "ev.py"], r_att)
+        (r_att / "val.txt").write_text("2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "val.txt"], cwd=str(r_att), check=True)
+        subprocess.run(["git", "commit", "-qm", "manual bypass"], cwd=str(r_att), check=True)
+        p_aud = run_c(["audit", "ca", "--strict"], r_att)
+        p_att = run_c(["attest", "ca", "--json"], r_att)
         att_clean = None
+        att_findings: list[str] = []
         if p_att.returncode == 0:
             try:
-                att_clean = json.loads(p_att.stdout).get("strict_audit_clean")
+                parsed_att = json.loads(p_att.stdout)
+                att_clean = parsed_att.get("strict_audit_clean")
+                att_findings = [str(f) for f in (parsed_att.get("audit_findings") or [])]
             except Exception:
                 att_clean = None
+        has_head_finding = "does not match" in (p_aud.stdout + p_aud.stderr).lower() or any("does not match" in f.lower() for f in att_findings)
         checks.append({
             "name": "live_unverified_head_attest_rejected",
-            "passed": p_aud.returncode != 0 and (p_att.returncode != 0 or att_clean is False),
-            "detail": f"audit_rc={p_aud.returncode}, att_rc={p_att.returncode}, strict_audit_clean={att_clean}",
+            "passed": p_init_att.returncode == 0 and p_aud.returncode != 0 and att_clean is False and has_head_finding,
+            "detail": f"audit_rc={p_aud.returncode}, att_rc={p_att.returncode}, strict_audit_clean={att_clean}, head_finding={has_head_finding}",
         })
 
         # 4. Dirty pareto select rejected without clobbering edits
@@ -361,14 +375,44 @@ def run_live_conformance(climb_py: Path | None = None) -> dict[str, Any]:
         (r3 / "ev.py").write_text("import json; print(json.dumps(json.load(open('app.json'))))\n", encoding="utf-8")
         subprocess.run(["git", "add", "."], cwd=str(r3), check=True)
         subprocess.run(["git", "commit", "-qm", "init"], cwd=str(r3), check=True)
-        run_c(["init", "mo", "--goal", "g", "--objectives", "a:max,b:min", "--check", "python3 ev.py", "--lock", "ev.py"], r3)
+        p_init_mo = run_c(["init", "mo", "--goal", "g", "--objectives", "a:max,b:min", "--check", "python3 ev.py", "--lock", "ev.py"], r3)
         (r3 / "app.json").write_text('{"a": 0.9, "b": 99}\n', encoding="utf-8")
         p_sel = run_c(["pareto", "select", "0"], r3)
         preserved = '"a": 0.9' in (r3 / "app.json").read_text(encoding="utf-8")
         checks.append({
             "name": "live_dirty_pareto_select_rejected",
-            "passed": p_sel.returncode != 0 and preserved,
-            "detail": f"rc={p_sel.returncode}, preserved={preserved}",
+            "passed": p_init_mo.returncode == 0 and p_sel.returncode != 0 and preserved and "uncommitted" in (p_sel.stdout + p_sel.stderr).lower(),
+            "detail": f"init_rc={p_init_mo.returncode}, rc={p_sel.returncode}, preserved={preserved}",
+        })
+
+        # 5. Race lane cap enforced & dirty race promote rejected
+        r4 = td / "r_race"
+        _git_init_temp(r4)
+        (r4 / "val.txt").write_text("1\n", encoding="utf-8")
+        (r4 / "ev.py").write_text("print(int(open('val.txt').read()))\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(r4), check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=str(r4), check=True)
+        p_init4 = run_c(["init", "rc", "--goal", "g", "--check", "python3 ev.py", "--direction", "max", "--lock", "ev.py"], r4)
+        p_cap = run_c(["race", "start", "l1", "l2", "l3", "l4", "l5"], r4)
+        checks.append({
+            "name": "live_race_lane_cap_enforced",
+            "passed": p_init4.returncode == 0 and p_cap.returncode != 0 and "4" in (p_cap.stdout + p_cap.stderr),
+            "detail": f"init_rc={p_init4.returncode}, cap_rc={p_cap.returncode}",
+        })
+        p_rs = run_c(["race", "start", "la"], r4)
+        lane_meta_p = r4 / ".hill-climb/rc/lanes/la/lane.json"
+        if p_rs.returncode == 0 and lane_meta_p.is_file():
+            lane_wt = Path(json.loads(lane_meta_p.read_text(encoding="utf-8"))["worktree"])
+            if lane_wt.is_dir():
+                (lane_wt / "val.txt").write_text("5\n", encoding="utf-8")
+        p_rc = run_c(["race", "check", "la", "bump"], r4)
+        (r4 / "val.txt").write_text("dirty\n", encoding="utf-8")
+        p_prom = run_c(["race", "promote", "la"], r4)
+        dirty_kept = (r4 / "val.txt").read_text(encoding="utf-8").strip() == "dirty"
+        checks.append({
+            "name": "live_dirty_race_promote_rejected",
+            "passed": p_rs.returncode == 0 and p_rc.returncode == 0 and p_prom.returncode != 0 and dirty_kept,
+            "detail": f"start={p_rs.returncode}, check={p_rc.returncode}, prom={p_prom.returncode}, dirty_kept={dirty_kept}",
         })
 
     return {

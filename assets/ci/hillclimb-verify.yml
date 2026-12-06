@@ -10,6 +10,8 @@ jobs:
     steps:
       - name: Checkout PR head
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -21,9 +23,16 @@ jobs:
           HILLCLIMB_ATTEST_KEY: ${{ secrets.HILLCLIMB_ATTEST_KEY }}
           HILLCLIMB_ATTESTATION_PATH: ${{ vars.HILLCLIMB_ATTESTATION_PATH || 'hillclimb-attestation.json' }}
         run: |
-          VERIFIER=".hill-climb/ci/verify-attestation.mjs"
-          if [ ! -f "$VERIFIER" ]; then
-            VERIFIER="assets/ci/verify-attestation.mjs"
+          VERIFIER=""
+          for candidate in .github/scripts/verify-attestation.mjs .hill-climb/ci/verify-attestation.mjs assets/ci/verify-attestation.mjs; do
+            if [ -f "$candidate" ]; then
+              VERIFIER="$candidate"
+              break
+            fi
+          done
+          if [ -z "$VERIFIER" ]; then
+            echo "Missing verify-attestation.mjs. Copy .hill-climb/ci/verify-attestation.mjs to .github/scripts/verify-attestation.mjs and commit it." >&2
+            exit 1
           fi
           node "$VERIFIER" \
             --attestation "$HILLCLIMB_ATTESTATION_PATH" \

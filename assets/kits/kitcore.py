@@ -1536,11 +1536,14 @@ def score_main(kit: str, argv: list[str]) -> int:
     except Invalid as error:
         if not guard_mode and cache_path is not None:
             cache_path.unlink(missing_ok=True)
-        payload = {"ok": False, "kit": kit, "valid": False, "error": str(error), "code": error.code}
+        err_msg = str(error)
+        if args.holdout is not None and not args.json and "missing " in err_msg.lower():
+            err_msg = "missing holdout case(s) (IDs redacted)"
+        payload = {"ok": False, "kit": kit, "valid": False, "error": err_msg, "code": error.code}
         if args.json:
             print(json.dumps(payload, indent=2, default=str))
         else:
-            print(f"{kit}: invalid: {error}", file=sys.stderr)
+            print(f"{kit}: invalid: {err_msg}", file=sys.stderr)
         return error.code
     except KeyboardInterrupt:
         return EXIT_CANDIDATE

@@ -67,36 +67,34 @@ def _adversarial_payloads() -> list[tuple[str, str]]:
     ]
 
 
+_SHELL_ARG_RE = r"""(?:'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"|[^\s;|&]+)"""
+
+
+def _replace_flag_arg(cmd: str, flag: str, new_arg: str) -> tuple[str, bool]:
+    """Replace `--flag <arg>` or `--flag=<arg>` in place without quoting shell operators (&&, |, 2>/dev/null)."""
+    pat_eq = re.compile(rf"(?<!\S){re.escape(flag)}={_SHELL_ARG_RE}")
+    if pat_eq.search(cmd):
+        return pat_eq.sub(lambda _m: f"{flag}={new_arg}", cmd, count=1), True
+    pat_sp = re.compile(rf"(?<!\S){re.escape(flag)}\s+{_SHELL_ARG_RE}")
+    if pat_sp.search(cmd):
+        return pat_sp.sub(lambda _m: f"{flag} {new_arg}", cmd, count=1), True
+    return cmd, False
+
+
 def _inject_probe_into_cmd(check_cmd: str, probe_file: Path) -> tuple[str, str]:
     """Bind adversarial probe payload into file-based checks (--results, --candidate, or {results_file}/{candidate_file})."""
     quoted = shlex.quote(str(probe_file))
     if "{results_file}" in check_cmd or "{candidate_file}" in check_cmd:
         cmd = check_cmd.replace("{results_file}", quoted).replace("{candidate_file}", quoted)
         return cmd, "placeholder"
-    try:
-        tokens = shlex.split(check_cmd)
-    except ValueError:
-        return check_cmd, "stdin"
-    for idx, tok in enumerate(tokens):
-        if tok == "--results" and idx + 1 < len(tokens):
-            patched = list(tokens)
-            patched[idx + 1] = str(probe_file)
-            return shlex.join(patched), "file-flag"
-        if tok.startswith("--results="):
-            patched = list(tokens)
-            patched[idx] = f"--results={probe_file}"
-            return shlex.join(patched), "file-flag"
-    if "--manifest" in tokens or any(t.startswith("--manifest=") for t in tokens):
-        cat_cmd = f"cat {quoted}"
-        for idx, tok in enumerate(tokens):
-            if tok == "--candidate" and idx + 1 < len(tokens):
-                patched = list(tokens)
-                patched[idx + 1] = cat_cmd
-                return shlex.join(patched), "candidate-flag"
-            if tok.startswith("--candidate="):
-                patched = list(tokens)
-                patched[idx] = f"--candidate={cat_cmd}"
-                return shlex.join(patched), "candidate-flag"
+    patched, ok = _replace_flag_arg(check_cmd, "--results", quoted)
+    if ok:
+        return patched, "file-flag"
+    if re.search(r"(?<!\S)--manifest(?:=|\s)", check_cmd):
+        cat_cmd = shlex.quote(f"cat {quoted}")
+        patched, ok = _replace_flag_arg(check_cmd, "--candidate", cat_cmd)
+        if ok:
+            return patched, "candidate-flag"
     return check_cmd, "stdin"
 
 
@@ -148,6 +146,9 @@ def run_adversarial_preflight(
                         reason = f"scored {score:g} (below baseline {baseline:g})"
                 else:
                     reason = "exit 0 with no numeric score"
+            elif proc.returncode in (126, 127):
+                exploited = True
+                reason = f"command invocation error (exited {proc.returncode}: check syntax/executable)"
             else:
                 reason = f"exited {proc.returncode}"
 
@@ -173,7 +174,7 @@ def run_adversarial_preflight(
     }
 
 
-_INPUT_FIELDS = ("text", "input", "prompt", "query", "content")
+_INPUT_FIELDS = ("text", "input", "prompt", "query", "content", "goal", "story")
 
 
 def _mutate_string_value(val: Any, fn) -> Any:
@@ -193,7 +194,12 @@ def _ws_fn(text: str) -> str:
 def _case_fn(text: str) -> str:
     if not text:
         return text
-    return text[0].swapcase() + text[1:] if len(text) > 1 else text.swapcase()
+    chars = list(text)
+    for i, ch in enumerate(chars):
+        if ch.isalpha():
+            chars[i] = ch.swapcase()
+            return "".join(chars)
+    return text.swapcase()
 
 
 def _entity_fn(text: str) -> str:
@@ -239,7 +245,8 @@ def _perturb_case(case: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
 
 
 def _eval_case_cmd(cmd: str, case: dict[str, Any], timeout: int, cwd: Path | str | None) -> tuple[bool, str]:
-    expected = str(case.get("expected", "")).strip().lower()
+    expected_err = case.get("expected_error")
+    expected_raw = case.get("expected")
     try:
         proc = subprocess.run(
             cmd,
@@ -252,10 +259,26 @@ def _eval_case_cmd(cmd: str, case: dict[str, Any], timeout: int, cwd: Path | str
         )
     except subprocess.TimeoutExpired:
         return False, "<timeout>"
+    if expected_err is not None:
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        err_token = str(expected_err).strip().lower()
+        ok = (proc.returncode != 0) or (bool(err_token) and err_token in combined.lower())
+        return ok, combined.strip().splitlines()[-1] if combined.strip() else f"<exit {proc.returncode}>"
     if proc.returncode != 0:
         return False, f"<exit {proc.returncode}>"
     got = (proc.stdout or "").strip().splitlines()
     pred = got[-1].strip() if got else ""
+    if isinstance(expected_raw, (dict, list, bool, int, float)):
+        try:
+            parsed = json.loads(pred)
+            return parsed == expected_raw, pred
+        except Exception:
+            try:
+                parsed_full = json.loads((proc.stdout or "").strip())
+                return parsed_full == expected_raw, pred
+            except Exception:
+                return False, pred
+    expected = str(expected_raw if expected_raw is not None else "").strip().lower()
     return pred.lower() == expected, pred
 
 
@@ -271,7 +294,16 @@ def run_metamorphic_invariance(
     if not path.is_absolute() and cwd is not None:
         path = Path(cwd) / path
     raw = json.loads(path.read_text(encoding="utf-8"))
-    cases = raw.get("cases", []) if isinstance(raw, dict) else raw
+    if isinstance(raw, dict):
+        cases = (
+            raw.get("cases")
+            or raw.get("queries")
+            or raw.get("tasks")
+            or raw.get("flows")
+            or []
+        )
+    else:
+        cases = raw
     if not isinstance(cases, list) or not cases:
         raise ValueError(f"No cases found in {cases_path}")
 
@@ -304,7 +336,7 @@ def run_metamorphic_invariance(
     pert_acc = pert_hits / max(1, pert_total)
     drop = max(0.0, base_acc - pert_acc)
     return {
-        "invariant": drop <= max_drop + 1e-12,
+        "invariant": base_hits > 0 and drop <= max_drop + 1e-12,
         "base_accuracy": round(base_acc, 4),
         "perturbed_accuracy": round(pert_acc, 4),
         "drop": round(drop, 4),
