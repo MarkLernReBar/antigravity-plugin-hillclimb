@@ -18,6 +18,30 @@ export interface ScannedClimbRow {
   skeptic?: string | null;
   prevScore?: number | null;
   visible?: number | null;
+  statTest?: {
+    method?: string;
+    pValue?: number | null;
+    alpha?: number | null;
+    sufficient?: boolean;
+    significant?: boolean;
+    n?: number | null;
+  } | null;
+  earlyStopped?: boolean;
+  runsSaved?: number | null;
+  simpler?: boolean;
+  complexityDelta?: { lines: number; regexes: number } | null;
+  archiveCell?: string | null;
+  thresholdoutTriggered?: boolean | null;
+  values?: Record<string, number> | null;
+  hypervolume?: number | null;
+}
+
+export interface ClimbSteerRequest {
+  climbName: string;
+  directory: string;
+  action: "pareto_select" | "archive_checkout" | "race_graft" | "attest" | "verify_invariants";
+  target?: string;
+  secondary?: string;
 }
 
 export interface ScannedClimbRunning {
@@ -188,6 +212,12 @@ export interface ScannedClimb {
   telemetrySummary?: ScannedTelemetrySummary | null;
   vaultStatus?: ScannedVaultStatus | null;
   attestation?: ScannedAttestationSummary | null;
+  statTest?: string | null;
+  alpha?: number | null;
+  raceEarlyStop?: boolean;
+  autoMinGain?: boolean;
+  preferSimpler?: boolean;
+  objectives?: Array<{ name: string; direction: "min" | "max" }> | null;
   hasBestOutput?: boolean;
   hasLastOutput?: boolean;
 }
@@ -833,49 +863,115 @@ interface HealthItem {
   tone: "ok" | "warn" | "bad" | "info" | "muted";
 }
 
-function SotaInsightsPanel({ climb }: { climb: ScannedClimb }) {
+function SotaInsightsPanel({
+  climb,
+  onSteerClimb,
+}: {
+  climb: ScannedClimb;
+  onSteerClimb?: (req: ClimbSteerRequest) => Promise<{ ok: boolean; message: string }>;
+}) {
   const pf = climb.paretoFront;
   const arch = climb.archiveSummary;
   const tel = climb.telemetrySummary;
   const vault = climb.vaultStatus;
   const att = climb.attestation;
-  if (!pf && !arch && !tel && !vault && !att) return null;
+  const [xAxisIdx, setXAxisIdx] = useState(0);
+  const [yAxisIdx, setYAxisIdx] = useState(1);
+  const [steerBusy, setSteerBusy] = useState<string | null>(null);
+  const [steerNotice, setSteerNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  if (!pf && !arch && !tel && !vault && !att && !onSteerClimb) return null;
+
+  const runSteer = async (key: string, req: ClimbSteerRequest) => {
+    if (!onSteerClimb) return;
+    setSteerBusy(key);
+    setSteerNotice(null);
+    try {
+      const res = await onSteerClimb(req);
+      setSteerNotice({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setSteerNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSteerBusy(null);
+    }
+  };
 
   const canPlot2D = Boolean(pf && pf.objectives.length >= 2 && pf.frontier.length >= 1);
   let svgPlot: React.ReactNode = null;
   if (canPlot2D && pf) {
-    const ox = pf.objectives[0]!;
-    const oy = pf.objectives[1]!;
+    const safeX = xAxisIdx < pf.objectives.length ? xAxisIdx : 0;
+    const safeY = yAxisIdx < pf.objectives.length && yAxisIdx !== safeX ? yAxisIdx : safeX === 0 ? 1 : 0;
+    const ox = pf.objectives[safeX]!;
+    const oy = pf.objectives[safeY]!;
     const xs = pf.frontier.map((p) => p.values[ox.name] ?? 0);
     const ys = pf.frontier.map((p) => p.values[oy.name] ?? 0);
     const minX = Math.min(...xs);
     const maxX = Math.max(...xs);
     const minY = Math.min(...ys);
     const maxY = Math.max(...ys);
-    const spanX = maxX - minX || 1;
-    const spanY = maxY - minY || 1;
-    const W = 280;
-    const H = 110;
-    const pad = 16;
+    const rawSpanX = maxX - minX;
+    const rawSpanY = maxY - minY;
+    const W = 320;
+    const H = 136;
+    const padL = 44;
+    const padR = 16;
+    const padT = 18;
+    const padB = 24;
+    const innerW = W - padL - padR;
+    const innerH = H - padT - padB;
+    const mapX = (v: number) => (rawSpanX === 0 ? padL + innerW / 2 : padL + ((v - minX) / rawSpanX) * innerW);
+    const mapY = (v: number) => (rawSpanY === 0 ? padT + innerH / 2 : padT + innerH - ((v - minY) / rawSpanY) * innerH);
     const pts = pf.frontier
       .map((p) => ({
         step: p.step,
         xVal: p.values[ox.name] ?? 0,
         yVal: p.values[oy.name] ?? 0,
-        cx: pad + (((p.values[ox.name] ?? 0) - minX) / spanX) * (W - 2 * pad),
-        cy: H - pad - (((p.values[oy.name] ?? 0) - minY) / spanY) * (H - 2 * pad),
+        cx: mapX(p.values[ox.name] ?? 0),
+        cy: mapY(p.values[oy.name] ?? 0),
       }))
       .sort((a, b) => a.cx - b.cx);
     const linePath = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p.cx.toFixed(1)},${p.cy.toFixed(1)}`).join(" ");
+    const optX = ox.direction === "max" ? W - padR - 4 : padL + 4;
+    const optY = oy.direction === "max" ? padT + 10 : H - padB - 4;
+    const optAnchor = ox.direction === "max" ? "end" : "start";
     svgPlot = (
       <div style={{ marginTop: 6 }}>
+        <div className="cl-small" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span className="cl-muted">X</span>
+            <select aria-label="Pareto X objective" value={safeX} onChange={(e) => setXAxisIdx(Number(e.target.value))}>
+              {pf.objectives.map((o, idx) => (
+                <option key={o.name} value={idx}>{o.name} ({o.direction})</option>
+              ))}
+            </select>
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span className="cl-muted">Y</span>
+            <select aria-label="Pareto Y objective" value={safeY} onChange={(e) => setYAxisIdx(Number(e.target.value))}>
+              {pf.objectives.map((o, idx) => (
+                <option key={o.name} value={idx}>{o.name} ({o.direction})</option>
+              ))}
+            </select>
+          </label>
+          {pf.objectives.length > 2 ? (
+            <span className="cl-muted">{pf.objectives.length}D projection (2D line omitted)</span>
+          ) : null}
+        </div>
         <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} role="img" aria-label="Pareto frontier scatter">
-          <line x1={pad} y1={H - pad} x2={W - pad} y2={H - pad} stroke="currentColor" strokeOpacity={0.2} />
-          <line x1={pad} y1={pad} x2={pad} y2={H - pad} stroke="currentColor" strokeOpacity={0.2} />
-          {pts.length >= 2 ? <path d={linePath} fill="none" stroke="var(--hc-accent, #4f8cff)" strokeWidth={1.75} /> : null}
+          <rect x={padL} y={padT} width={innerW} height={innerH} rx={4} fill="none" stroke="currentColor" strokeOpacity={0.12} />
+          <line x1={padL} y1={H - padB} x2={W - padR} y2={H - padB} stroke="currentColor" strokeOpacity={0.25} />
+          <line x1={padL} y1={padT} x2={padL} y2={H - padB} stroke="currentColor" strokeOpacity={0.25} />
+          <text className="cl-axis" x={padL - 5} y={padT + 8} textAnchor="end" fontSize={9}>{fmtNum(maxY)}</text>
+          <text className="cl-axis" x={padL - 5} y={H - padB} textAnchor="end" fontSize={9}>{fmtNum(minY)}</text>
+          <text className="cl-axis" x={padL} y={H - 8} textAnchor="start" fontSize={9}>{fmtNum(minX)}</text>
+          <text className="cl-axis" x={W - padR} y={H - 8} textAnchor="end" fontSize={9}>{fmtNum(maxX)}</text>
+          <text className="cl-axis" x={optX} y={optY} textAnchor={optAnchor} fontSize={9}>★ optimal</text>
+          {pf.objectives.length === 2 && pts.length >= 2 ? (
+            <path d={linePath} fill="none" stroke="var(--cl-accent, #4f8cff)" strokeWidth={1.75} />
+          ) : null}
           {pts.map((p) => (
             <g key={p.step}>
-              <circle cx={p.cx} cy={p.cy} r={4} fill="var(--hc-accent, #4f8cff)" />
+              <circle cx={Number(p.cx.toFixed(1))} cy={Number(p.cy.toFixed(1))} r={4.5} fill="var(--cl-accent, #4f8cff)" />
               <title>{`step ${p.step}: ${ox.name}=${fmtNum(p.xVal)}, ${oy.name}=${fmtNum(p.yVal)}`}</title>
             </g>
           ))}
@@ -888,47 +984,162 @@ function SotaInsightsPanel({ climb }: { climb: ScannedClimb }) {
     );
   }
 
+  const vaultTone = vault
+    ? vault.remaining === 0
+      ? "bad"
+      : vault.enabled || vault.thresholdout
+        ? "ok"
+        : "info"
+    : "muted";
+  const attTone = att ? (att.strictAuditClean ? "ok" : "warn") : "muted";
+  const telTone = tel ? (tel.flakyCases.length > 0 ? "warn" : "info") : "muted";
+
   return (
     <div className="cl-section">
       <div className="cl-section-label">Verification, Frontier &amp; Archive</div>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 6, alignItems: "center" }}>
         {vault ? (
-          <span className="hc-pill">
+          <span className={`cl-pill cl-pill-${vaultTone}`}>
             Vault{vault.enabled ? " isolated" : ""}{vault.budget !== null ? ` · budget ${vault.remaining ?? vault.budget}/${vault.budget}` : ""}
             {vault.thresholdout ? " · Thresholdout" : ""}
           </span>
         ) : null}
         {att ? (
-          <span className="hc-pill">
+          <span className={`cl-pill cl-pill-${attTone}`}>
             Attestation {att.strictAuditClean ? "signed/clean" : "signed/findings"}
             {att.commitSha ? ` (${att.commitSha.slice(0, 7)})` : ""}
           </span>
         ) : null}
         {tel ? (
-          <span className="hc-pill">
+          <span className={`cl-pill cl-pill-${telTone}`}>
             Telemetry: {tel.totalCases} cases
             {tel.flakyCases.length > 0 ? ` · ${tel.flakyCases.length} flaky` : ""}
             {tel.failureClusters.length > 0 ? ` · ${tel.failureClusters.length} clusters` : ""}
           </span>
         ) : null}
         {arch ? (
-          <span className="hc-pill">
+          <span className="cl-pill cl-pill-info">
             MAP-Elites: {arch.cellCount} niche{arch.cellCount === 1 ? "" : "s"}
           </span>
         ) : null}
+        {onSteerClimb ? (
+          <span style={{ marginLeft: "auto", display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="hill-action-btn"
+              disabled={steerBusy !== null}
+              onClick={() =>
+                void runSteer("attest", { climbName: climb.name, directory: climb.directory, action: "attest" })
+              }
+            >
+              {steerBusy === "attest" ? "Signing…" : "Sign Attestation"}
+            </button>
+            <button
+              type="button"
+              className="hill-action-btn"
+              disabled={steerBusy !== null}
+              onClick={() =>
+                void runSteer("invariants", {
+                  climbName: climb.name,
+                  directory: climb.directory,
+                  action: "verify_invariants",
+                })
+              }
+            >
+              {steerBusy === "invariants" ? "Checking…" : "Verify Invariants"}
+            </button>
+          </span>
+        ) : null}
       </div>
+      {steerNotice ? (
+        <p className={`cl-small ${steerNotice.ok ? "cl-split-delta-ok" : "cl-split-delta-warn"}`} role="status" style={{ margin: "4px 0 6px" }}>
+          {steerNotice.text}
+        </p>
+      ) : null}
       {pf ? (
         <div style={{ marginTop: 6 }}>
           <div className="cl-small">
             <strong>Pareto Frontier</strong> ({pf.frontier.length} point{pf.frontier.length === 1 ? "" : "s"}, HV {fmtNum(pf.hypervolume)})
           </div>
           {svgPlot}
+          {pf.frontier.length > 0 ? (
+            <div style={{ overflowX: "auto", marginTop: 6 }}>
+              <table className="pf-table" aria-label="Pareto operating points" style={{ width: "100%", fontSize: 11.5 }}>
+                <thead>
+                  <tr>
+                    <th scope="col">Step</th>
+                    {pf.objectives.map((o) => (
+                      <th key={o.name} scope="col">{o.name} ({o.direction})</th>
+                    ))}
+                    <th scope="col">Idea</th>
+                    <th scope="col">Commit</th>
+                    {onSteerClimb ? <th scope="col">Action</th> : null}
+                  </tr>
+                </thead>
+                <tbody>
+                  {pf.frontier.map((pt) => (
+                    <tr key={pt.step}>
+                      <td>#{pt.step}</td>
+                      {pf.objectives.map((o) => (
+                        <td key={o.name}>{fmtNum(pt.values[o.name])}</td>
+                      ))}
+                      <td>{pt.idea ?? "—"}</td>
+                      <td>{pt.commit ? <code>{pt.commit.slice(0, 7)}</code> : "—"}</td>
+                      {onSteerClimb ? (
+                        <td>
+                          <button
+                            type="button"
+                            className="hill-action-btn"
+                            disabled={steerBusy !== null}
+                            onClick={() =>
+                              void runSteer(`pareto:${pt.step}`, {
+                                climbName: climb.name,
+                                directory: climb.directory,
+                                action: "pareto_select",
+                                target: String(pt.step),
+                              })
+                            }
+                          >
+                            {steerBusy === `pareto:${pt.step}` ? "Selecting…" : "Select"}
+                          </button>
+                        </td>
+                      ) : null}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
         </div>
       ) : null}
       {arch && arch.cells.length > 0 ? (
-        <div className="cl-small cl-muted" style={{ marginTop: 6 }}>
-          Archive niches:{" "}
-          {arch.cells.slice(0, 6).map((c) => `${c.cell}=${fmtNum(c.score)}${c.lines !== null ? ` (${c.lines}L)` : ""}`).join(" · ")}
+        <div className="cl-small" style={{ marginTop: 6, display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+          <span className="cl-muted">Archive niches:</span>
+          {arch.cells.slice(0, 8).map((c) => (
+            <span key={c.cell} className="cl-meta-chip" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <span>
+                {c.cell}={fmtNum(c.score)}{c.lines !== null ? ` (${c.lines}L)` : ""}
+              </span>
+              {onSteerClimb ? (
+                <button
+                  type="button"
+                  className="hc-link"
+                  style={{ fontSize: 11 }}
+                  disabled={steerBusy !== null}
+                  onClick={() =>
+                    void runSteer(`arch:${c.cell}`, {
+                      climbName: climb.name,
+                      directory: climb.directory,
+                      action: "archive_checkout",
+                      target: c.cell,
+                    })
+                  }
+                >
+                  {steerBusy === `arch:${c.cell}` ? "…" : "Checkout"}
+                </button>
+              ) : null}
+            </span>
+          ))}
         </div>
       ) : null}
       {tel && (tel.flakyCases.length > 0 || tel.failureClusters.length > 0) ? (
@@ -1735,6 +1946,7 @@ export function RepoClimbsView({
   attachedContextId,
   onAttachContext,
   onOpenFile,
+  onSteerClimb,
 }: {
   payload: RepoClimbsPayload | null;
   loading: boolean;
@@ -1746,6 +1958,7 @@ export function RepoClimbsView({
   attachedContextId?: string | null;
   onAttachContext?: (id: string, label: string, markdown: string) => Promise<void>;
   onOpenFile?: (filePath: string, baseDir?: string | null) => Promise<void>;
+  onSteerClimb?: (req: ClimbSteerRequest) => Promise<{ ok: boolean; message: string }>;
 }) {
   const [scope, setScope] = useState<"current" | "all">("current");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -2089,7 +2302,7 @@ export function RepoClimbsView({
                   <>
                     <HealthStrip climb={chosen} />
 
-                    <SotaInsightsPanel climb={chosen} />
+                    <SotaInsightsPanel climb={chosen} onSteerClimb={onSteerClimb} />
 
                     <div className="cl-stats">
                       <div className="cl-stat">
