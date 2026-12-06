@@ -5670,12 +5670,18 @@ assert not ok2, "boolean receipt score must fail verification"
         // Remaining app-only UI RPC tools
         const projsBefore = await invoke("app_projects", {});
         const projCountBefore = ((projsBefore.structuredContent as { projects?: unknown[] })?.projects ?? []).length;
-        // Runtime zero-write proof: readOnlyHint tools with an unregistered directory must not create a project row
+        // Runtime zero-write & cross-project isolation proof: readOnlyHint tools with an unregistered directory
+        // must not create a project row AND must not leak another project's outcomes/search hits
         const unregDir = join(work, "unregistered-readonly-dir");
         mkdirSync(unregDir, { recursive: true });
         await invoke("hillclimb_lint_tree", { directory: unregDir });
         await invoke("hillclimb_inbox", { directory: unregDir });
-        await invoke("hillclimb_search", { directory: unregDir, query: "Outcome" });
+        const unregSearch = await invoke("hillclimb_search", { directory: unregDir, query: "Outcome" });
+        const unregSearchData = unregSearch.structuredContent as { projectId?: string; count?: number };
+        assert.notEqual(unregSearchData.projectId, pid, "readOnlyHint search on unregistered dir must not fall back to another project");
+        assert.equal(unregSearchData.count, 0, "readOnlyHint search on unregistered dir must not leak another project's hits");
+        const unregOutcome = await client.callTool({ name: "hillclimb_outcome", arguments: { directory: unregDir, key: "HC-1" } });
+        assert.equal(unregOutcome.isError, true, "readOnlyHint outcome on unregistered dir must not read another project's outcome");
         const projsAfter = await invoke("app_projects", {});
         assert.equal(
           ((projsAfter.structuredContent as { projects?: unknown[] })?.projects ?? []).length,

@@ -41813,11 +41813,9 @@ ${art.citations.join(" ")}`);
       const found = getProject(abs);
       if (found) return found.id;
       if (opts?.readOnly) {
-        const envProject2 = process.env.ANTIGRAVITY_PROJECT_ID;
-        if (envProject2 && envProject2 !== "outside-of-project") return envProject2;
-        const all2 = listProjects();
-        if (all2.length === 1 && all2[0]) return all2[0].id;
-        return "default";
+        const slug2 = basename(abs).toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "project";
+        const taken = /* @__PURE__ */ new Set([...listProjects().map((p2) => p2.id), ...treeProjects()]);
+        return taken.has(slug2) ? `unregistered:${abs}` : slug2;
       }
       const registered = registerProject({ directory: abs });
       return registered.id;

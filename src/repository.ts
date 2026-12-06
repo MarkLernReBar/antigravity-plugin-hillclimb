@@ -788,11 +788,13 @@ export function createRepository(db: DatabaseSync) {
       const found = getProject(abs);
       if (found) return found.id;
       if (opts?.readOnly) {
-        const envProject = process.env.ANTIGRAVITY_PROJECT_ID;
-        if (envProject && envProject !== "outside-of-project") return envProject;
-        const all = listProjects();
-        if (all.length === 1 && all[0]) return all[0].id;
-        return "default";
+        const slug =
+          basename(abs)
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, "-")
+            .replace(/^-+|-+$/g, "") || "project";
+        const taken = new Set([...listProjects().map((p) => p.id), ...treeProjects()]);
+        return taken.has(slug) ? `unregistered:${abs}` : slug;
       }
       const registered = registerProject({ directory: abs });
       return registered.id;
