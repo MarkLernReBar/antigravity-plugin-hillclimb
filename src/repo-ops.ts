@@ -190,7 +190,7 @@ export function readClimb(repoPath: string, wanted?: string): { card: ClimbCard;
   if (names.length === 0) {
     throw new HillClimbError(`no climb in ${stateDir(repoPath)}`, {
       code: "no_climb",
-      hint: `Nothing is initialized here. Start one with: ${climbCommand(repoPath)} init <name> --goal "…" --check "…" --lock <check files>${preparedNote(found.prepared)}`,
+      hint: `Nothing is initialized here. Start one with: ${climbCommand(repoPath)} init <name> --goal "…" --check "…" --direction min|max --lock <check files>${preparedNote(found.prepared)}`,
     });
   }
   if (names.length > 1) {

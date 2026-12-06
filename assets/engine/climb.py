@@ -747,12 +747,24 @@ def _has_stale_post_relock_holdout(card, log):
 
 
 def _post_relock_holdouts(log):
-    """Return holdout rows strictly after the latest relock event (avoiding cross-relock scale contamination)."""
+    """Return holdout rows strictly after the latest relock when >=2 distinct-state rows exist, else all holdout rows."""
     if not log:
         return []
+    all_ho = [r for r in log if r.get("kind") == "holdout"]
     last_rl = max((i for i, r in enumerate(log) if r.get("kind") == "relock"), default=-1)
-    sliced = log[last_rl + 1:] if last_rl >= 0 else log
-    return [r for r in sliced if r.get("kind") == "holdout"]
+    if last_rl < 0:
+        return all_ho
+    after_ho = [r for r in log[last_rl + 1:] if r.get("kind") == "holdout"]
+    if len(after_ho) >= 2:
+        v0, v1 = after_ho[0].get("visible"), after_ho[-1].get("visible")
+        h0, h1 = after_ho[0].get("score"), after_ho[-1].get("score")
+        has_span = (
+            (isinstance(v0, (int, float)) and isinstance(v1, (int, float)) and abs(v1 - v0) > 1e-9)
+            or (isinstance(h0, (int, float)) and isinstance(h1, (int, float)) and abs(h1 - h0) > 1e-9)
+        )
+        if has_span:
+            return after_ho
+    return all_ho
 
 
 def _verify_all_vault_receipts(card, holdouts, head_sha, since_h):
@@ -1238,7 +1250,8 @@ def run_holdout(folder, card, reason, charge_budget=True):
     receipt = None
     prior_log = rows(folder)
     prior_holdouts = [r for r in prior_log if r.get("kind") == "holdout"]
-    prior_post_relock_ho = _post_relock_holdouts(prior_log)
+    last_rl_idx = max((i for i, r in enumerate(prior_log) if r.get("kind") == "relock"), default=-1)
+    prior_post_relock_ho = [r for r in (prior_log[last_rl_idx + 1:] if last_rl_idx >= 0 else prior_log) if r.get("kind") == "holdout"]
     use_thresholdout = bool(card.get("thresholdout")) and len(prior_holdouts) > 0
     thresholdout_triggered = None
     commit_sha = card.get("best", {}).get("commit") or git("rev-parse", "HEAD")
@@ -3092,8 +3105,8 @@ def cmd_holdout(args):
     for path, branch in zip(roots, [card["branch"], *(extra["branch"] for extra in card.get("repos", []))]):
         if git("branch", "--show-current", cwd=path) != branch:
             raise Fail(f"Switch {path} to {branch} first.")
-    if dirty(roots):
-        raise Fail("Working tree has uncommitted changes. Commit or undo them before running holdout.")
+    if any(git("diff", "--name-only", "HEAD", cwd=path) for path in roots):
+        raise Fail("Working tree has uncommitted changes to tracked files. Commit or undo them before running holdout.")
     if card.get("holdout_once") and any(row.get("kind") == "holdout" for row in rows(folder)):
         raise Fail("Holdout was already read once for this --holdout-once climb.")
     _reset_run_log(folder / "running.log", f"● blind holdout running: {args.why} (aggregate-only — per-case output suppressed)")

@@ -40721,6 +40721,7 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
     holdoutMode: typeof row.holdout_mode === "string" ? row.holdout_mode : null
   }));
   const holdoutTarget = typeof card.holdout_target === "number" && Number.isFinite(card.holdout_target) ? card.holdout_target : null;
+  const hasUnresolvedHoldoutTarget = holdoutTarget === null && typeof card.holdout_target_text === "string" && card.holdout_target_text.trim().length > 0;
   const devTargetReached = card.target !== null && (card.direction === "max" ? card.best.score >= card.target : card.best.score <= card.target);
   let lastHoldoutRowIdx = -1;
   for (let i = 0; i < rows.length; i += 1) {
@@ -40729,9 +40730,9 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
   const keptSinceLastHoldout = lastHoldoutRowIdx < 0 ? kept.length + rows.filter((row) => row.kind === "relock").length : rows.slice(lastHoldoutRowIdx + 1).filter((row) => row.kind === "step" && row.result === "kept" || row.kind === "relock").length;
   const relockAfterLastHoldout = lastHoldoutRowIdx >= 0 && rows.slice(lastHoldoutRowIdx + 1).some((row) => row.kind === "relock");
   const hasHoldoutConfigured = typeof card.holdout === "string" && card.holdout !== "";
-  const holdoutTargetMet = holdoutTarget === null ? null : holdouts.length > 0 && keptSinceLastHoldout === 0 && (card.direction === "max" ? holdouts[holdouts.length - 1].score >= holdoutTarget : holdouts[holdouts.length - 1].score <= holdoutTarget);
+  const holdoutTargetMet = hasUnresolvedHoldoutTarget ? false : holdoutTarget === null ? null : holdouts.length > 0 && keptSinceLastHoldout === 0 && (card.direction === "max" ? holdouts[holdouts.length - 1].score >= holdoutTarget : holdouts[holdouts.length - 1].score <= holdoutTarget);
   const staleRelockBlocksBar = hasHoldoutConfigured && !card.holdout_once && relockAfterLastHoldout;
-  const reached = !staleRelockBlocksBar && (card.target !== null || holdoutTarget !== null) && (card.target === null || devTargetReached) && (holdoutTarget === null || holdoutTargetMet === true);
+  const reached = !staleRelockBlocksBar && !hasUnresolvedHoldoutTarget && (card.target !== null || holdoutTarget !== null) && (card.target === null || devTargetReached) && (holdoutTarget === null || holdoutTargetMet === true);
   const plateau = sinceGain >= PLATEAU && (lastReview === null || steps.length - lastReview >= PLATEAU);
   const verdict = reached ? "bar-reached" : stuck ? "stuck" : plateau ? "plateau" : "climbing";
   const recent = rows.slice(-recentLimit).map((row) => {
@@ -40773,21 +40774,35 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
   let lowTransferWarning = null;
   let holdoutPlateauWarning = null;
   let gapWideningWarning = null;
-  if (holdouts.length >= 2) {
-    const h0 = holdouts[0].score;
-    const h1 = holdouts[holdouts.length - 1].score;
+  let lastRelockIdx = -1;
+  for (let i = 0; i < rows.length; i += 1) {
+    if (rows[i]?.kind === "relock") lastRelockIdx = i;
+  }
+  const postRelockHoldouts = lastRelockIdx >= 0 ? rows.slice(lastRelockIdx + 1).filter((r2) => r2.kind === "holdout" && typeof r2.score === "number").map((r2) => ({
+    score: r2.score,
+    visible: typeof r2.visible === "number" && Number.isFinite(r2.visible) ? r2.visible : null,
+    why: redactSecrets(r2.why ?? ""),
+    holdoutMode: typeof r2.holdout_mode === "string" ? r2.holdout_mode : null
+  })) : [];
+  const postRelockHasSpan = postRelockHoldouts.length >= 2 && (postRelockHoldouts[0].visible !== null && postRelockHoldouts[postRelockHoldouts.length - 1].visible !== null && Math.abs(postRelockHoldouts[postRelockHoldouts.length - 1].visible - postRelockHoldouts[0].visible) > 1e-9 || Math.abs(postRelockHoldouts[postRelockHoldouts.length - 1].score - postRelockHoldouts[0].score) > 1e-9);
+  const winHoldouts = postRelockHasSpan ? postRelockHoldouts : holdouts;
+  if (winHoldouts.length >= 2) {
+    const h0 = winHoldouts[0].score;
+    const h1 = winHoldouts[winHoldouts.length - 1].score;
     holdoutGain = card.direction === "max" ? h1 - h0 : h0 - h1;
-    const v0 = holdouts[0].visible;
-    const v1 = holdouts[holdouts.length - 1].visible;
-    const hasWindowVis = v0 !== null && v1 !== null && Math.abs(v1 - v0) > 1e-9;
+    const v0 = winHoldouts[0].visible;
+    const v1 = winHoldouts[winHoldouts.length - 1].visible;
+    const hasWindowVis = v0 !== null && v1 !== null;
     const winDevGain = hasWindowVis ? card.direction === "max" ? v1 - v0 : v0 - v1 : devGain;
-    const visDelta = hasWindowVis ? signedFmt(v1 - v0) : signedFmt(card.best.score - card.baseline);
+    const visStart = hasWindowVis ? v0 : card.baseline;
+    const visEnd = hasWindowVis ? v1 : card.best.score;
+    const visDelta = signedFmt(visEnd - visStart);
     const devDirSpan = typeof card.target === "number" ? card.direction === "max" ? card.target - card.baseline : card.baseline - card.target : 0;
     const hoDirSpan = typeof holdoutTarget === "number" ? card.direction === "max" ? holdoutTarget - h0 : h0 - holdoutTarget : 0;
     const isTargetNormalized = devDirSpan > 1e-9 && hoDirSpan > 1e-9 && Math.abs(devDirSpan - hoDirSpan) / Math.max(devDirSpan, hoDirSpan) > 0.15;
-    const isIncommensurableHvScalar = !isTargetNormalized && Array.isArray(card.objectives) && card.objectives.length >= 2 && holdouts.some((h2) => h2.holdoutMode !== "hypervolume");
+    const isIncommensurableHvScalar = !isTargetNormalized && Array.isArray(card.objectives) && card.objectives.length >= 2 && winHoldouts.some((h2) => h2.holdoutMode !== "hypervolume");
     const v0Base = v0 !== null ? v0 : card.baseline;
-    const isBaselineNormalized = !isTargetNormalized && !isIncommensurableHvScalar && holdoutTarget === null && Math.abs(v0Base) > 1e-9 && Math.abs(h0) > 1e-9 && Math.max(Math.abs(v0Base), Math.abs(h0)) > 1 && v0Base * h0 > 0 && Math.max(Math.abs(v0Base), Math.abs(h0)) / Math.min(Math.abs(v0Base), Math.abs(h0)) >= 1.5;
+    const isBaselineNormalized = !isTargetNormalized && !isIncommensurableHvScalar && (typeof card.target !== "number" || holdoutTarget === null) && Math.abs(v0Base) > 1e-9 && Math.abs(h0) > 1e-9 && Math.max(Math.abs(v0Base), Math.abs(h0)) > 1 && v0Base * h0 > 0 && Math.max(Math.abs(v0Base), Math.abs(h0)) / Math.min(Math.abs(v0Base), Math.abs(h0)) >= 1.5;
     const isScaleNormalized = isTargetNormalized || isBaselineNormalized;
     const devSpan = isTargetNormalized ? devDirSpan : Math.abs(v0Base);
     const hoSpan = isTargetNormalized ? hoDirSpan : Math.abs(h0);
@@ -40802,9 +40817,9 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
     }
     const minG = parseMinGain(card.min_gain, card.baseline);
     const targetSpan = typeof card.target === "number" ? Math.abs(card.target - card.baseline) : 0;
-    if (devGain > 1e-9 && holdoutGain <= 1e-9) {
+    if (winDevGain > 1e-9 && holdoutGain <= 1e-9) {
       const status = holdoutGain < -1e-9 ? "regressed" : "stayed flat (zero transfer)";
-      holdoutWarning = `OVERFIT WARNING: visible improved ${number4(card.baseline)} -> ${number4(card.best.score)} (${signedFmt(card.best.score - card.baseline)}) while holdout ${status} ${number4(h0)} -> ${number4(h1)} (${signedFmt(h1 - h0)}). Investigate why gains did not transfer before confirming holdout criteria or merging.`;
+      holdoutWarning = `OVERFIT WARNING: visible improved ${number4(visStart)} -> ${number4(visEnd)} (${visDelta}) while holdout ${status} ${number4(h0)} -> ${number4(h1)} (${signedFmt(h1 - h0)}). Investigate why gains did not transfer before confirming holdout criteria or merging.`;
     } else if (holdoutGain > 1e-9 && winDevGain > 1e-9 && !isIncommensurableHvScalar) {
       const floor = minG > 0 || targetSpan > 0 ? Math.max(minG * 2, targetSpan * 0.15) : Math.max(0.02, Math.abs(card.baseline) * 0.03);
       const rawRatio = isScaleNormalized ? holdoutGain / hoSpan / (winDevGain / devSpan) : holdoutGain / winDevGain;
@@ -40814,7 +40829,7 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
       }
     }
     const normGain = (n2, o) => card.direction === "max" ? n2 - o : o - n2;
-    const pts = holdouts.map((row, idx) => ({
+    const pts = winHoldouts.map((row, idx) => ({
       visible: typeof row.visible === "number" && Number.isFinite(row.visible) ? row.visible : idx === 0 ? card.baseline : card.best.score,
       holdout: row.score
     }));
@@ -42513,7 +42528,7 @@ function readClimb(repoPath, wanted) {
   if (names.length === 0) {
     throw new HillClimbError(`no climb in ${stateDir(repoPath)}`, {
       code: "no_climb",
-      hint: `Nothing is initialized here. Start one with: ${climbCommand(repoPath)} init <name> --goal "\u2026" --check "\u2026" --lock <check files>${preparedNote(found.prepared)}`
+      hint: `Nothing is initialized here. Start one with: ${climbCommand(repoPath)} init <name> --goal "\u2026" --check "\u2026" --direction min|max --lock <check files>${preparedNote(found.prepared)}`
     });
   }
   if (names.length > 1) {

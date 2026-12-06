@@ -1097,7 +1097,7 @@ const TABS: Array<{ id: DrawerTab; label: string }> = [
 ]
 
 function extractLocalPath(raw: string): string | null {
-  const match = raw.match(/(?:^|[\s(:`])((?:\/|[A-Za-z0-9._-]+\/)[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?)?)/)
+  const match = raw.match(/(?:^|[\s(:`=])((?:\/|[A-Za-z0-9._-]+\/)[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?)?)/)
   if (!match?.[1]) return null
   const candidate = match[1]
   if (/^https?:\/\//i.test(candidate)) return null
