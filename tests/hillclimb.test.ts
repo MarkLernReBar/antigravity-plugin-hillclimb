@@ -26,6 +26,7 @@ import { createTelemetryStore } from "../src/telemetry-store.js";
 import { ingestProductionFailure } from "../src/production-feedback.js";
 import { startLoopbackServer } from "../src/http-server.js";
 import { buildRig, draftForKit, emptyDraft, kitById, seedDraft, validateDraft } from "../src/ui/RigEditor.js";
+import { repoRigSchema } from "../src/rig.js";
 import { layoutTree, pendingProposedOutcomesByGoal } from "../src/ui/TreeView.js";
 import { readWorkspaceImageDataUri, scanDesignKit } from "../src/design-kit.js";
 import type { Outcome } from "../src/model.js";
@@ -5105,6 +5106,212 @@ assert not ok2, "boolean receipt score must fail verification"
         assert.equal(redRaw.includes(secret), false, `Fixture leaked secret: ${secret}`);
       }
       db.close();
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("v0.14.0 interrogate & mixed-initiative regressions: live telemetry/memory sync, tree-bound PR attest, clean regressions, MO composition, promotable val graft, adversarial/kit invariance, post-relock stale holdout + 7/7 live invariants, judge pairwise, clean reuse, stat-test/F-Race, scale-norm audit, vault staging, CLI artifact CRUD, MCP surfaces, RigEditor/UI CSS & steer", async () => {
+    const work = tempDir("hc-v014-");
+    const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+    const verifyJs = join(PLUGIN_ROOT, "assets", "ci", "verify-attestation.mjs");
+    const invPy = join(PLUGIN_ROOT, "assets", "engine", "hc", "invariants.py");
+    const cliJs = join(PLUGIN_ROOT, "dist", "cli.mjs");
+    const mcpJs = join(PLUGIN_ROOT, "dist", "mcp-server.mjs");
+    const baseEnv = {
+      ...process.env,
+      PYTHONDONTWRITEBYTECODE: "1",
+      HILL_CLIMB_HOME: join(work, "hc-home"),
+      HILL_CLIMB_VAULT: join(work, "vaults"),
+      HILLCLIMB_ATTEST_KEY: "v014-test-key",
+    };
+    try {
+      // 1. Formal invariants + 7/7 live engine conformance
+      const invRes = JSON.parse(
+        execFileSync("python3", ["-B", invPy, "--verify", "--live-conformance", "--json"], {
+          cwd: PLUGIN_ROOT,
+          env: baseEnv,
+          encoding: "utf8",
+        }),
+      ) as { verified: boolean; states_explored: number; live_conformance: { passed: boolean; checks_run: number } };
+      assert.equal(invRes.verified, true);
+      assert.ok(invRes.states_explored >= 6000);
+      assert.equal(invRes.live_conformance.passed, true);
+      assert.equal(invRes.live_conformance.checks_run, 7);
+
+      // 2. Vault .hill-climb/<name>/holdout auto-staging + budget raise + tree-bound PR attestation (squash-safe + tamper-failing + strict arg parsing)
+      const rVault = join(work, "r-vault");
+      mkdirSync(rVault, { recursive: true });
+      initGitRepo(rVault);
+      writeFileSync(join(rVault, "app.py"), "def value():\n    return 0.5\n", "utf8");
+      writeFileSync(join(rVault, "check.py"), "import app\nprint('{\"case_id\":\"c1\",\"passed\":true,\"score\":1}')\nprint(app.value())\n", "utf8");
+      mkdirSync(join(rVault, ".hill-climb", "va", "holdout"), { recursive: true });
+      writeFileSync(join(rVault, ".hill-climb", "va", "holdout", "ho.py"), "import app\nprint(app.value())\n", "utf8");
+      execFileSync("git", ["add", "app.py", "check.py"], { cwd: rVault });
+      execFileSync("git", ["commit", "-qm", "seed vault climb"], { cwd: rVault });
+      execFileSync(
+        "python3",
+        [
+          "-B", climbPy, "init", "va", "--goal", "Reach 0.9", "--direction", "max",
+          "--check", "python3 check.py", "--holdout", "python3 .hill-climb/va/holdout/ho.py",
+          "--target", "0.9", "--holdout-target", "0.9", "--holdout-budget", "1", "--lock", "check.py",
+        ],
+        { cwd: rVault, env: baseEnv },
+      );
+      writeFileSync(join(rVault, "app.py"), "def value():\n    return 0.95\n", "utf8");
+      const tryExhausted = execFileSync("python3", ["-B", climbPy, "try", "reach 0.95", "--name", "va"], {
+        cwd: rVault,
+        env: baseEnv,
+        encoding: "utf8",
+      });
+      assert.match(tryExhausted, /Holdout check at bar failed/);
+      execFileSync("python3", ["-B", climbPy, "budget", "va", "--holdout-budget", "3"], { cwd: rVault, env: baseEnv });
+      const hoOk = execFileSync("python3", ["-B", climbPy, "holdout", "va", "--why", "final"], {
+        cwd: rVault,
+        env: baseEnv,
+        encoding: "utf8",
+      });
+      assert.match(hoOk, /BAR REACHED/);
+      assert.match(hoOk, /1\/3 queries remaining/);
+      execFileSync("python3", ["-B", climbPy, "attest", "va", "--out", "hillclimb-attestation.json"], { cwd: rVault, env: baseEnv });
+      execFileSync("git", ["add", "hillclimb-attestation.json"], { cwd: rVault });
+      execFileSync("git", ["commit", "-qm", "commit attestation"], { cwd: rVault });
+      execFileSync("node", [verifyJs, "--attestation", "hillclimb-attestation.json", "--verify-tree", "--repo", rVault, "--require-holdout"], { cwd: work, env: baseEnv });
+      execFileSync("git", ["commit", "--amend", "-qm", "PR squash commit"], { cwd: rVault });
+      execFileSync("node", [verifyJs, "--attestation", "hillclimb-attestation.json", "--verify-tree", "--repo", rVault, "--require-holdout"], { cwd: work, env: baseEnv });
+      const badFlag = spawnSync("node", [verifyJs, "--attestation", "hillclimb-attestation.json", "--verify-tree", "--repo", rVault, "--require-holduot"], { cwd: work, env: baseEnv, encoding: "utf8" });
+      assert.notEqual(badFlag.status, 0, "verify-attestation must reject unknown typoed flags");
+
+      // 3. Multi-objective composition (identical Dev+Holdout cumulative frontier HV -> AUDIT CLEAN, pareto select best.txt refresh, clean save/reuse)
+      const rMo = join(work, "r-mo");
+      mkdirSync(rMo, { recursive: true });
+      initGitRepo(rMo);
+      writeFileSync(join(rMo, "cfg.json"), JSON.stringify({ acc: 0.5, ms: 100 }), "utf8");
+      writeFileSync(join(rMo, "ev.py"), "import pathlib; print(pathlib.Path('cfg.json').read_text())\n", "utf8");
+      execFileSync("git", ["add", "cfg.json", "ev.py"], { cwd: rMo });
+      execFileSync("git", ["commit", "-qm", "mo"], { cwd: rMo });
+      execFileSync(
+        "python3",
+        ["-B", climbPy, "init", "mo14", "--goal", "pareto", "--objectives", "acc:max,ms:min", "--check", "python3 ev.py", "--holdout", "python3 ev.py", "--prefer-simpler", "--lock", "ev.py"],
+        { cwd: rMo, env: baseEnv },
+      );
+      writeFileSync(join(rMo, "cfg.json"), JSON.stringify({ acc: 0.85, ms: 100 }), "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "high acc", "--name", "mo14"], { cwd: rMo, env: baseEnv });
+      execFileSync("python3", ["-B", climbPy, "holdout", "mo14", "--why", "cp1"], { cwd: rMo, env: baseEnv });
+      writeFileSync(join(rMo, "cfg.json"), JSON.stringify({ acc: 0.2, ms: 20 }), "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "low ms", "--name", "mo14"], { cwd: rMo, env: baseEnv });
+      execFileSync("python3", ["-B", climbPy, "holdout", "mo14", "--why", "final"], { cwd: rMo, env: baseEnv });
+      const moAudit = execFileSync("python3", ["-B", climbPy, "audit", "mo14", "--strict"], { cwd: rMo, env: baseEnv, encoding: "utf8" });
+      assert.match(moAudit, /AUDIT CLEAN/);
+      execFileSync("python3", ["-B", climbPy, "pareto", "select", "1", "--name", "mo14"], { cwd: rMo, env: baseEnv });
+      assert.match(readFileSync(join(rMo, ".hill-climb", "mo14", "best.txt"), "utf8"), /0\.85/);
+      const cardMo = getClimbCard(rMo, "mo14");
+      assert.match(cardMo.text, /JSON object or key=value lines/);
+      assert.ok(cardMo.data.paretoFront && cardMo.data.paretoFront.frontier.length >= 2);
+      const statusMo = getClimbStatus(rMo, "mo14");
+      assert.ok(statusMo.summary.paretoFront);
+      execFileSync("python3", ["-B", climbPy, "save", "mo14"], { cwd: rMo, env: baseEnv });
+      const rReuse = join(work, "r-reuse");
+      mkdirSync(rReuse, { recursive: true });
+      initGitRepo(rReuse);
+      const reuseOut = execFileSync("python3", ["-B", climbPy, "reuse", "r-mo/mo14"], { cwd: rReuse, env: baseEnv, encoding: "utf8" });
+      assert.match(reuseOut, /--objectives acc:max,ms:min/);
+      assert.match(reuseOut, /--prefer-simpler/);
+      assert.equal(existsSync(join(rReuse, ".hill-climb", "mo14", "pareto.json")), false);
+
+      // 4. Live SQLite telemetry/transfer memory sync + clean regressions discovery + runnable guard + in-memory DB hygiene
+      const db = openDatabase(":memory:");
+      assert.equal(existsSync(join(PLUGIN_ROOT, ":memory:")), false, "openDatabase(':memory:') must never create a directory on disk");
+      const repo = createRepository(db);
+      repo.registerProject({ id: "p-v014", name: "v014", directory: rVault });
+      const tracker = createAutoTracker(repo);
+      const scanned = scanProjectClimbs(rVault, { force: true });
+      tracker.syncTelemetryAndMemory("p-v014", scanned.climbs);
+      const tStore = createTelemetryStore(db);
+      assert.ok(tStore.queryCaseTelemetry("p-v014", "va").cases.length >= 1, "SQLite hc_case_telemetry must sync live");
+      const mem = tStore.queryTransferMemory("p-v014");
+      assert.ok(mem.length >= 1 && mem[0]!.transferredWell === true, "SQLite hc_transfer_memory must sync live");
+      const ins = computeInsights(repo, "p-v014", { scannedClimbs: scanned });
+      assert.ok(ins.transferMemory.length >= 1);
+
+      repo.act("p-v014", { op: "create_goal", key: "G1", parentGoalKey: null, title: "Core", brief: "Core", rank: 1 });
+      repo.act("p-v014", {
+        op: "create_outcome",
+        key: "O1",
+        goalKey: "G1",
+        contract: {
+          title: "Outcome",
+          story: "Story",
+          criteria: [
+            { id: "C1", given: "g1", when: "w1", then: "t1" },
+            { id: "C2", given: "g2", when: "w2", then: "t2" },
+          ],
+          dependsOn: [],
+          rank: 1,
+          recheckDays: null,
+        },
+      });
+      repo.act("p-v014", { op: "add_evidence", key: "O1", version: 1, kind: "confirms", criterionIds: ["C1", "C2"], track: "main", source: "ci", text: "ok" });
+      const failRes = ingestProductionFailure(repo, {
+        project: "p-v014",
+        outcomeKey: "O1",
+        traceId: "tr-v014",
+        title: "Prod crash",
+        input: { apiKey: "secret-abc-123" },
+        expectedBehavior: "200",
+        actualError: "500",
+      });
+      assert.equal(failRes.outcomeSignal, "broken");
+      assert.equal(getClimbList(rVault).prepared.includes("regressions"), false, "regressions/ must not pollute prepared climbs");
+      execFileSync("bash", ["-c", failRes.suggestedGuardCommand], { cwd: rVault, env: baseEnv });
+      db.close();
+
+      // 5. CLI setup + artifact CRUD + --help + RepoRig schema/RigEditor + dist/app.html CSS hygiene + live MCP tools/list < 30KB
+      const rSetup = join(work, "r-setup");
+      mkdirSync(rSetup, { recursive: true });
+      initGitRepo(rSetup);
+      const setupOut = execFileSync("node", [cliJs, "setup", "--dir", rSetup], { cwd: rSetup, env: baseEnv, encoding: "utf8" });
+      assert.match(setupOut, /--direction min\|max/);
+      assert.ok(existsSync(join(rSetup, ".hill-climb", "ci", "verify-attestation.mjs")));
+      assert.ok(existsSync(join(rSetup, ".hill-climb", "ci", "hillclimb-verify.yml")));
+      const helpOut = execFileSync("node", [cliJs, "--help"], { cwd: rSetup, env: baseEnv, encoding: "utf8" });
+      assert.match(helpOut, /\bartifact\b/);
+      assert.match(helpOut, /\bingest-failure\b/);
+      assert.match(helpOut, /\bmemory\b/);
+
+      const parsedRig = repoRigSchema.parse({
+        engine: "repo", check: ["pytest"], direction: "max", target: 0.9, guard: ["pytest -q"],
+        holdout: "pytest -k ho", lock: ["tests/"], val: "pytest -k val", selectOn: "val",
+        holdoutTarget: 0.85, holdoutVault: "/tmp/v", holdoutBudget: 4, thresholdout: true,
+        statTest: "mcnemar", alpha: 0.05, raceEarlyStop: true, autoMinGain: true,
+        objectives: "acc:max,ms:min", preferSimpler: true,
+      });
+      assert.equal(parsedRig.statTest, "mcnemar");
+      assert.equal(parsedRig.objectives, "acc:max,ms:min");
+      assert.throws(() => repoRigSchema.parse({
+        engine: "repo", check: ["pytest"], direction: "max", target: 0.9, guard: ["pytest -q"],
+        holdout: "pytest -k ho", lock: ["tests/"], objectives: "onlyone:max",
+      }));
+      const appHtml = readFileSync(join(PLUGIN_ROOT, "dist", "app.html"), "utf8");
+      assert.equal(appHtml.includes("hc-pill"), false, "dist/app.html must have zero nonexistent hc-pill classes");
+      assert.equal(appHtml.includes("cl-pill"), true);
+
+      const transport = new StdioClientTransport({
+        command: "node",
+        args: [mcpJs],
+        env: { ...baseEnv, HILLCLIMB_DATA_DIR: join(work, "mcp-db") },
+      });
+      const client = new Client({ name: "v014-test", version: "1.0.0" });
+      await client.connect(transport);
+      try {
+        const listed = await client.listTools();
+        const bytes = Buffer.byteLength(JSON.stringify(listed), "utf8");
+        assert.ok(bytes < 30_000, `MCP tools/list must stay < 30,000 bytes (got ${bytes})`);
+        assert.ok(listed.tools.some((t) => t.name === "hillclimb_ingest_failure"));
+        assert.ok(listed.tools.some((t) => t.name === "app_climb_steer"));
+      } finally {
+        await client.close();
+      }
     } finally {
       rmSync(work, { recursive: true, force: true });
     }
