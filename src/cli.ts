@@ -28,6 +28,7 @@ import { exportShareableReport, generateArtifactFromTemplate, type ArtifactTempl
 import { blueprintActions, listBlueprints, parseMarkdownImport } from "./templates.js";
 import { createAutomationEngine, ingestAlert } from "./hooks.js";
 import { createTelemetryStore } from "./telemetry-store.js";
+import { createAutoTracker } from "./auto-track.js";
 import { ingestProductionFailure } from "./production-feedback.js";
 import { startLoopbackServer } from "./http-server.js";
 import { HillClimbError } from "./errors.js";
@@ -105,6 +106,7 @@ Contract tree commands:
   hillclimb sync [--project <id>] [--dir <repo>] [--watch]
   hillclimb search <query> [--project <id>] [--limit N] [--json]
   hillclimb insights [--project <id>] [--days 30] [--track main] [--json]
+  hillclimb artifact [list|get|generate|save|delete] [--id <id>] [--template <id>] [--title <t>] [--body <b>] [--folder <f>] [--project <id>] [--apply] [--json]
   hillclimb export [--project <id>] [--format html|markdown] [--release <name>] [--out <file>]
   hillclimb import [--blueprint <id> | --file <md>] [--project <id>] [--propose] [--apply]
   hillclimb ingest-alert --key <K> --message <msg> --source <src> [--severity error|warning|info] [--project <id>]
@@ -433,6 +435,53 @@ async function main(): Promise<number> {
       case "artifact": {
         const activeRepo = ensureRepo();
         const project = activeRepo.resolveProjectId(str(options.project), str(options.dir));
+        const sub = positionals[0] && ["list", "get", "generate", "save", "delete"].includes(positionals[0])
+          ? positionals[0]
+          : "generate";
+        if (sub === "list") {
+          const artifacts = activeRepo.listArtifacts(project, str(options.folder));
+          if (bool(options.json)) {
+            console.log(JSON.stringify({ project, artifacts }, null, 2));
+          } else if (artifacts.length === 0) {
+            console.log("No artifacts saved.");
+          } else {
+            for (const a of artifacts) {
+              console.log(`${a.id}  [${a.folder}]  v${a.version}  ${a.title}`);
+            }
+          }
+          return 0;
+        }
+        if (sub === "get") {
+          const id = str(options.id) ?? positionals[1];
+          if (!id) throw new HillClimbError("Pass --id <artifact-id> or a positional artifact id.", { code: "missing_artifact_id" });
+          const found = activeRepo.getArtifact(project, id);
+          if (!found) throw new HillClimbError(`Artifact ${id} not found in project ${project}.`, { code: "artifact_not_found" });
+          console.log(bool(options.json) ? JSON.stringify(found, null, 2) : found.body);
+          return 0;
+        }
+        if (sub === "delete") {
+          const id = str(options.id) ?? positionals[1];
+          if (!id) throw new HillClimbError("Pass --id <artifact-id> or a positional artifact id.", { code: "missing_artifact_id" });
+          const deleted = activeRepo.deleteArtifact(project, id);
+          console.log(JSON.stringify({ project, id, deleted }, null, 2));
+          return deleted ? 0 : 1;
+        }
+        if (sub === "save") {
+          const title = str(options.title);
+          const body = str(options.body) ?? (str(options.file) ? readFileSync(resolve(str(options.file)!), "utf8") : undefined);
+          if (!title || !body) {
+            throw new HillClimbError("Pass --title <title> and --body <markdown> (or --file <path>).", { code: "missing_artifact_fields" });
+          }
+          const saved = activeRepo.saveArtifact(project, {
+            id: str(options.id),
+            title,
+            body,
+            folder: str(options.folder) ?? "General",
+            actor: "cli",
+          });
+          console.log(JSON.stringify(saved, null, 2));
+          return 0;
+        }
         const template = (str(options.template) ?? "weekly-update") as ArtifactTemplateId;
         const dir = str(options.dir) ?? activeRepo.getProject(project)?.directory ?? null;
         const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 25, includeNotes: false }) : null;
@@ -601,6 +650,13 @@ async function main(): Promise<number> {
         try {
           const tempRepo = createRepository(db);
           const project = str(options.project) === "*" ? "*" : tempRepo.resolveProjectId(str(options.project), str(options.dir));
+          if (project !== "*") {
+            const repoDir = str(options.dir) ?? tempRepo.getProject(project)?.directory ?? null;
+            if (repoDir) {
+              const scanned = scanProjectClimbs(repoDir, { rowLimit: 200, includeNotes: false, bypassCache: true });
+              createAutoTracker(tempRepo).syncScannedClimbs(project, scanned);
+            }
+          }
           const store = createTelemetryStore(db);
           const entries = store.queryTransferMemory(project, positionals.join(" ") || str(options.query));
           if (bool(options.json)) {

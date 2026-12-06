@@ -4,6 +4,7 @@ import type { Outcome, Tree } from "./model.js";
 import type { Repository } from "./repository.js";
 import { lintOutcome } from "./linter.js";
 import { redactSecrets, scanProjectClimbs, type ScannedClimb, type ScannedProjectClimbs } from "./repo-ops.js";
+import { createTelemetryStore } from "./telemetry-store.js";
 import { applyCore, outcomeSignal } from "./tree.js";
 
 export interface TrackedScannedClimb extends ScannedClimb {
@@ -404,6 +405,7 @@ export function climbToLiveData(climb: ScannedClimb): LiveData {
 
 export function createAutoTracker(repo: Repository) {
   const db: DatabaseSync = repo.db;
+  const telemetryStore = createTelemetryStore(db);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS hc_settings (
@@ -967,7 +969,84 @@ export function createAutoTracker(repo: Repository) {
     });
   }
 
+  function syncTelemetryAndMemory(projectId: string, climbs: ScannedClimb[]): void {
+    for (const climb of climbs) {
+      if (climb.status !== "active") continue;
+      let clusters: string[] = [];
+      try {
+        const synced = telemetryStore.syncClimbTelemetry(projectId, climb.directory, climb.name);
+        clusters = synced.failureClusters.map((c) => c.errorClass);
+      } catch {
+        // telemetry file absent or unreadable
+      }
+      const holdoutIndices: number[] = [];
+      for (let i = 0; i < climb.rows.length; i += 1) {
+        const r = climb.rows[i];
+        if (r && r.kind === "holdout" && typeof r.score === "number" && Number.isFinite(r.score)) {
+          holdoutIndices.push(i);
+        }
+      }
+      if (holdoutIndices.length < 2) continue;
+      const isMin = climb.direction === "min";
+      const gainOf = (next: number, prev: number) => (isMin ? prev - next : next - prev);
+      for (let h = 1; h < holdoutIndices.length; h += 1) {
+        const prevIdx = holdoutIndices[h - 1]!;
+        const curIdx = holdoutIndices[h]!;
+        const prevHo = climb.rows[prevIdx]!;
+        const curHo = climb.rows[curIdx]!;
+        const h0 = prevHo.score!;
+        const h1 = curHo.score!;
+        const hoDelta = Number(gainOf(h1, h0).toFixed(6));
+        const v0 =
+          typeof prevHo.visible === "number" && Number.isFinite(prevHo.visible)
+            ? prevHo.visible
+            : h === 1 && typeof climb.baseline === "number"
+              ? climb.baseline
+              : null;
+        const v1 =
+          typeof curHo.visible === "number" && Number.isFinite(curHo.visible)
+            ? curHo.visible
+            : typeof climb.best === "number"
+              ? climb.best
+              : null;
+        const devDelta = v0 !== null && v1 !== null ? Number(gainOf(v1, v0).toFixed(6)) : 0;
+        const keptInWindow = climb.rows
+          .slice(prevIdx + 1, curIdx)
+          .filter((r) => r.kind === "step" && r.result === "kept");
+        const fallbackKept = climb.rows
+          .slice(0, curIdx)
+          .filter((r) => r.kind === "step" && r.result === "kept");
+        const rep = keptInWindow[keptInWindow.length - 1] ?? fallbackKept[fallbackKept.length - 1] ?? null;
+        const stepNum = rep?.step ?? h;
+        const idea =
+          keptInWindow.length > 1
+            ? keptInWindow
+                .map((r) => r.idea ?? `step ${r.step ?? "?"}`)
+                .join(" + ")
+                .slice(0, 240)
+            : (rep?.idea ?? curHo.why ?? `checkpoint ${h}`);
+        const files = [...new Set(keptInWindow.flatMap((r) => r.files ?? []))];
+        const ratio = devDelta > 1e-9 ? Number((hoDelta / devDelta).toFixed(3)) : hoDelta > 0 ? 1 : 0;
+        try {
+          telemetryStore.recordTransferEntry(projectId, {
+            climbName: climb.name,
+            step: stepNum,
+            idea,
+            files,
+            failureClusters: clusters,
+            devDelta,
+            holdoutDelta: hoDelta,
+            transferRatio: ratio,
+          });
+        } catch {
+          // ignore duplicate/locked DB edge during read-only scan
+        }
+      }
+    }
+  }
+
   function syncScannedClimbs(projectId: string, scanned: ScannedProjectClimbs): EnrichedProjectClimbs {
+    syncTelemetryAndMemory(projectId, scanned.climbs);
     const autoTrackClimbs = isAutoTrackEnabled(projectId);
     const warnings = [...(scanned.warnings ?? [])];
     const nowMs = Date.now();

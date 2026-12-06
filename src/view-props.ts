@@ -189,6 +189,20 @@ export interface InsightsDto {
     holdoutChecksRun: number
     largestHoldoutGap: { climb: string; devScore: number; holdoutScore: number; gap: number } | null
   }
+  transferMemory?: Array<{
+    id: number
+    projectId: string
+    climbName: string
+    step: number
+    idea: string
+    files: string[]
+    failureClusters: string[]
+    devDelta: number
+    holdoutDelta: number
+    transferRatio: number
+    transferredWell: boolean
+    createdAt: string
+  }>
 }
 
 export interface ViewProps {

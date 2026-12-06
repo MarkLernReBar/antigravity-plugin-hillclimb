@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { HillClimbError } from "./errors.js";
 import {
+  bundledCiFiles,
   bundledEngineFiles,
   bundledKitFiles,
   climbCommand,
@@ -40,7 +41,7 @@ import {
 export { redactSecrets } from "./state.js";
 
 export const ENGINE_COMMANDS = [
-  'init <name> --goal "..." --check "<command>" [--val "<blind-val-cmd>" --select-on dev|val|min] [--holdout-target <bar>] [--probe "<fast-cmd>"] [--holdout-every N] --lock <check files>',
+  'init <name> --goal "..." --check "<command>" --direction min|max [--objectives "acc:max,ms:min"] [--val "<blind-val-cmd>" --select-on dev|val|min] [--holdout-target <bar>] [--holdout-vault <dir> --holdout-budget N] [--thresholdout] [--stat-test bootstrap|mcnemar|wilcoxon] [--race-early-stop] [--prefer-simpler] [--probe "<fast-cmd>"] [--holdout-every N] --lock <check files>',
   'try "<idea>"  [--fix] [--accept-drop] [--probe "<fast-cmd>"] [--guards-first]',
   "status [name]",
   'relock [name] --why "..."',
@@ -49,12 +50,19 @@ export const ENGINE_COMMANDS = [
   "audit [name] [--strict] [--json]",
   'raise <bar> --why "..."',
   'review "<what you found>"',
-  'budget [name] [--hours N] [--steps N] [--probe "..."] [--holdout-every N] [--holdout-target <bar>] [--race-clone ...] [--off]',
+  'budget [name] [--hours N] [--steps N] [--probe "..."] [--holdout-every N] [--holdout-target <bar>] [--holdout-budget N] [--race-clone ...] [--off]',
   'race start <lane...> [--clone ...] [--exclude "*holdout*"] [--seed-patch ...]',
   'race check <lane> "<idea>"',
+  'race graft <lane-a> <lane-b> [--json]',
   'race status [name] [--json]',
   'race promote <lane>',
   'race clean [lane...] [--all]',
+  "archive list|checkout [cell] [--name <climb>]",
+  "pareto list|select [step] [--name <climb>]",
+  "telemetry [name] [--json]",
+  'attest [name] [--out hillclimb-attestation.json] [--json]',
+  'preflight-adversarial --check "<cmd>" --baseline <num> [--direction max|min] [--json]',
+  'check-invariance --cases <file.json> --cmd "<cmd>" [--max-drop 0.1] [--json]',
   "drop [name]",
   "list",
   "save [name]",
@@ -91,7 +99,7 @@ export function resolveRepoDirectory(directory?: string): string {
   return target;
 }
 
-const IGNORED_STATE_DIRS = new Set(["engine", "bridge", "node_modules", "venv", "tmp", "cache"]);
+const IGNORED_STATE_DIRS = new Set(["engine", "bridge", "regressions", "ci", "node_modules", "venv", "tmp", "cache"]);
 const CACHE_ONLY_EXTS = /\.(?:pyc|pyo|pyd|class|o|so|dylib|swp|swo)$/i;
 
 function isIgnoredStateDir(name: string): boolean {
@@ -300,6 +308,12 @@ export function installEngine(repoPath: string): {
     wrote.push(path);
   }
 
+  for (const ciFile of bundledCiFiles()) {
+    const path = joinPath(repoPath, ".hill-climb", "ci", ciFile.path);
+    writeLocalFile(path, ciFile.content);
+    wrote.push(path);
+  }
+
   clearScanCache(repoPath);
   return { engine: target, command: climbCommand(repoPath), wrote, exclude, warning };
 }
@@ -308,10 +322,11 @@ export function formatSetupText(result: ReturnType<typeof installEngine>, repoPa
   const lines = [
     `Engine: ${result.engine}`,
     `Benchmark kits: ${joinPath(repoPath, ".hill-climb", "kits")}`,
+    `CI verifier: ${joinPath(repoPath, ".hill-climb", "ci", "verify-attestation.mjs")}`,
     `CLIMB="${result.engine}/climb.py"`,
     "",
     "Next (write the check first, then start the climb in your own shell):",
-    `  ${result.command} init <name> --goal "…" --check "<command>" --lock <check files>`,
+    `  ${result.command} init <name> --goal "…" --check "<command>" --direction min|max --lock <check files>`,
     `  ${result.command} try "<idea>"`,
     `  ${result.command} status`,
     "",
@@ -377,7 +392,49 @@ export function branchBehindBase(repoPath: string, branch?: string | null, base?
 export function getClimbStatus(repoPath: string, name?: string, last = 15) {
   const state = readState(repoPath, name);
   const summary = summarize(state, last);
-  const text = formatSummary(summary);
+  const climbDir = joinPath(stateDir(repoPath), state.name);
+  const paretoFront = readParetoFront(climbDir);
+  const archiveSummary = readArchiveSummary(climbDir, state.card.direction);
+  const telemetrySummary = readTelemetrySummary(climbDir);
+  const vaultStatus = readVaultStatus(
+    state.card as unknown as Record<string, unknown>,
+    state.rows as unknown as Array<Record<string, unknown>>,
+  );
+  const attestation = readAttestationSummary(climbDir);
+  const enrichedSummary = {
+    ...summary,
+    objectives: state.card.objectives ?? null,
+    paretoFront,
+    archiveSummary,
+    telemetrySummary,
+    vaultStatus,
+    attestation,
+  };
+  const sotaLines: string[] = [];
+  if (paretoFront) {
+    sotaLines.push(
+      `Pareto frontier: ${paretoFront.frontier.length} point(s), hypervolume ${number(paretoFront.hypervolume)} (${paretoFront.objectives.map((o) => `${o.name}:${o.direction}`).join(", ")})`,
+    );
+  }
+  if (vaultStatus) {
+    const rem = vaultStatus.budget !== null ? `budget ${vaultStatus.remaining ?? vaultStatus.budget}/${vaultStatus.budget} remaining` : "isolated";
+    sotaLines.push(`Vault: ${rem}${vaultStatus.thresholdout ? " | Thresholdout ON" : ""}`);
+  }
+  if (archiveSummary) {
+    sotaLines.push(`MAP-Elites archive: ${archiveSummary.cellCount} niche(s)`);
+  }
+  if (telemetrySummary) {
+    sotaLines.push(
+      `Telemetry: ${telemetrySummary.totalCases} case(s)${telemetrySummary.flakyCases.length ? `, ${telemetrySummary.flakyCases.length} flaky` : ""}${telemetrySummary.failureClusters.length ? `, ${telemetrySummary.failureClusters.length} failure cluster(s)` : ""}`,
+    );
+  }
+  if (attestation) {
+    sotaLines.push(
+      `Attestation: ${attestation.strictAuditClean ? "clean" : "findings"} (${attestation.commitSha ? attestation.commitSha.slice(0, 8) : "unknown"})`,
+    );
+  }
+  const baseText = formatSummary(summary);
+  const text = sotaLines.length > 0 ? `${baseText}\n${sotaLines.join("\n")}` : baseText;
   const drift = checkEngineDrift(repoPath);
   const behindBase = branchBehindBase(repoPath, state.card.branch, state.card.base);
   const next =
@@ -390,7 +447,7 @@ export function getClimbStatus(repoPath: string, name?: string, last = 15) {
       : "";
   const driftNote = drift.status === "diverged" && drift.hint ? `\n${drift.hint}` : "";
   return {
-    summary,
+    summary: enrichedSummary,
     text,
     textWithNext: `${text}${next}${branchNote}${driftNote}`,
     directory: repoPath,
@@ -425,6 +482,7 @@ export function getClimbCard(repoPath: string, name?: string) {
   if (summary.probeWarning) extras.push(summary.probeWarning);
   const baseText = formatRig(card);
   const text = extras.length > 0 ? `${baseText}\n\n${extras.join("\n")}` : baseText;
+  const climbDir = joinPath(stateDir(repoPath), state.name);
   return {
     text,
     data: {
@@ -437,6 +495,7 @@ export function getClimbCard(repoPath: string, name?: string) {
       probe: card.probe ? redactSecrets(card.probe) : null,
       score: card.score ?? [],
       direction: card.direction,
+      objectives: card.objectives ?? null,
       target: card.target,
       targetText: card.target_text ?? null,
       holdoutTarget: summary.holdoutTarget,
@@ -448,6 +507,14 @@ export function getClimbCard(repoPath: string, name?: string) {
       paired: card.paired ?? false,
       scoreMode: card.score_mode ?? "failure-count",
       minGain: card.min_gain ?? 0,
+      autoMinGain: Boolean(card.auto_min_gain),
+      statTest: card.stat_test ?? null,
+      alpha: typeof card.alpha === "number" ? card.alpha : null,
+      raceEarlyStop: Boolean(card.race_early_stop),
+      preferSimpler: Boolean(card.prefer_simpler),
+      thresholdout: Boolean(card.thresholdout),
+      holdoutVault: card.holdout_vault ?? null,
+      holdoutBudget: typeof card.holdout_budget === "number" ? card.holdout_budget : null,
       timeout: card.timeout ?? null,
       guards: (card.guards ?? []).map(redactSecrets),
       holdout: card.holdout ? redactSecrets(card.holdout) : null,
@@ -470,6 +537,13 @@ export function getClimbCard(repoPath: string, name?: string) {
       thrashWarning: summary.thrashWarning,
       stallWarning: summary.stallWarning,
       notesWarning: summary.notesWarning,
+      paretoFront: readParetoFront(climbDir),
+      archiveSummary: readArchiveSummary(climbDir, card.direction),
+      vaultStatus: readVaultStatus(
+        card as unknown as Record<string, unknown>,
+        state.rows as unknown as Array<Record<string, unknown>>,
+      ),
+      attestation: readAttestationSummary(climbDir),
     },
   };
 }
@@ -550,6 +624,22 @@ export interface ScannedClimbRow {
   skeptic?: string | null;
   prevScore?: number | null;
   visible?: number | null;
+  statTest?: {
+    method?: string;
+    pValue?: number | null;
+    alpha?: number | null;
+    sufficient?: boolean;
+    significant?: boolean;
+    n?: number | null;
+  } | null;
+  earlyStopped?: boolean;
+  runsSaved?: number | null;
+  simpler?: boolean;
+  complexityDelta?: { lines: number; regexes: number } | null;
+  archiveCell?: string | null;
+  thresholdoutTriggered?: boolean | null;
+  values?: Record<string, number> | null;
+  hypervolume?: number | null;
 }
 
 export interface ScannedClimbRunning {
@@ -717,6 +807,12 @@ export interface ScannedClimb {
   telemetrySummary?: ScannedTelemetrySummary | null;
   vaultStatus?: ScannedVaultStatus | null;
   attestation?: ScannedAttestationSummary | null;
+  statTest?: string | null;
+  alpha?: number | null;
+  raceEarlyStop?: boolean;
+  autoMinGain?: boolean;
+  preferSimpler?: boolean;
+  objectives?: ParetoObjectiveSpec[] | null;
   hasBestOutput?: boolean;
   hasLastOutput?: boolean;
 }
@@ -1574,6 +1670,36 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
               skeptic: typeof r.skeptic === "string" ? redactSecrets(r.skeptic) : null,
               prevScore: typeof r.prev_score === "number" && Number.isFinite(r.prev_score) ? r.prev_score : null,
               visible: typeof r.visible === "number" && Number.isFinite(r.visible) ? r.visible : null,
+              statTest:
+                r.stat_test && typeof r.stat_test === "object"
+                  ? {
+                      method: typeof r.stat_test.method === "string" ? r.stat_test.method : undefined,
+                      pValue: typeof r.stat_test.p_value === "number" && Number.isFinite(r.stat_test.p_value) ? r.stat_test.p_value : null,
+                      alpha: typeof r.stat_test.alpha === "number" && Number.isFinite(r.stat_test.alpha) ? r.stat_test.alpha : null,
+                      sufficient: typeof r.stat_test.sufficient === "boolean" ? r.stat_test.sufficient : undefined,
+                      significant: typeof r.stat_test.significant === "boolean" ? r.stat_test.significant : undefined,
+                      n: typeof r.stat_test.n === "number" && Number.isFinite(r.stat_test.n) ? r.stat_test.n : null,
+                    }
+                  : null,
+              earlyStopped: r.early_stopped === true,
+              runsSaved: typeof r.runs_saved === "number" && Number.isFinite(r.runs_saved) ? r.runs_saved : null,
+              simpler: r.simpler === true,
+              complexityDelta:
+                r.complexity_delta && typeof r.complexity_delta === "object"
+                  ? {
+                      lines: typeof r.complexity_delta.lines === "number" ? r.complexity_delta.lines : 0,
+                      regexes: typeof r.complexity_delta.regexes === "number" ? r.complexity_delta.regexes : 0,
+                    }
+                  : null,
+              archiveCell: typeof r.archive_cell === "string" && r.archive_cell.trim() ? r.archive_cell.trim() : null,
+              thresholdoutTriggered: typeof r.thresholdout_triggered === "boolean" ? r.thresholdout_triggered : null,
+              values:
+                r.values && typeof r.values === "object"
+                  ? Object.fromEntries(
+                      Object.entries(r.values).filter(([, v]) => typeof v === "number" && Number.isFinite(v)),
+                    )
+                  : null,
+              hypervolume: typeof r.hypervolume === "number" && Number.isFinite(r.hypervolume) ? r.hypervolume : null,
             }));
       const rawTargetText = card.target_text ?? null;
       const targetTextMatches =
@@ -1673,6 +1799,12 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         telemetrySummary: readTelemetrySummary(climbDir),
         vaultStatus: readVaultStatus(card as unknown as Record<string, unknown>, allRows as unknown as Array<Record<string, unknown>>),
         attestation: readAttestationSummary(climbDir),
+        statTest: typeof card.stat_test === "string" && card.stat_test.trim() ? card.stat_test.trim() : null,
+        alpha: typeof card.alpha === "number" && Number.isFinite(card.alpha) ? card.alpha : null,
+        raceEarlyStop: Boolean(card.race_early_stop),
+        autoMinGain: Boolean(card.auto_min_gain),
+        preferSimpler: Boolean(card.prefer_simpler),
+        objectives: Array.isArray(card.objectives) ? card.objectives : null,
         hasBestOutput,
         hasLastOutput,
       });

@@ -125,7 +125,7 @@ export function ingestProductionFailure(
     `trace=${safeTrace}`,
     `expected=${fixturePayload.expectedBehavior}`,
     `actual=${fixturePayload.actualError}`,
-    `fixture=${relFixture}`,
+    `fixture: ${relFixture}`,
   ].join(" | ");
 
   repo.act(
@@ -139,6 +139,13 @@ export function ingestProductionFailure(
       track,
       source: fixturePayload.source,
       text: evidenceText,
+      attachments: [
+        {
+          label: `Regression fixture (${safeTrace})`,
+          path: relFixture,
+          mimeType: "application/json",
+        },
+      ],
     },
     { actor: failure.actor ?? "production-feedback", via: "hook" },
   );

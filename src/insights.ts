@@ -1,6 +1,7 @@
 import type { Repository } from "./repository.js";
 import type { ScannedProjectClimbs } from "./repo-ops.js";
 import type { Signal } from "./model.js";
+import { createTelemetryStore, type TransferMemoryEntry } from "./telemetry-store.js";
 
 export interface DailyProofBucket {
   date: string;
@@ -62,6 +63,7 @@ export interface ProjectInsights {
     via: string;
   }>;
   climbs: ClimbTelemetry;
+  transferMemory: TransferMemoryEntry[];
 }
 
 function dayKey(iso: string): string {
@@ -89,7 +91,7 @@ function inferVia(source: string, explicitVia?: string): string {
 export function computeInsights(
   repo: Repository,
   projectId: string,
-  opts?: { days?: number; track?: string; scannedClimbs?: ScannedProjectClimbs | null },
+  opts?: { days?: number; track?: string; scannedClimbs?: ScannedProjectClimbs | null; memoryQuery?: string },
 ): ProjectInsights {
   const days = Math.min(Math.max(Math.floor(opts?.days ?? 30), 1), 365);
   const track = opts?.track ?? "main";
@@ -258,6 +260,14 @@ export function computeInsights(
   const verifiedRatePct =
     snap.outcomes.length > 0 ? Number(((verifiedTotal / snap.outcomes.length) * 100).toFixed(1)) : 0;
 
+  const transferMemory = (() => {
+    try {
+      return createTelemetryStore(repo.db).queryTransferMemory(projectId, opts?.memoryQuery);
+    } catch {
+      return [];
+    }
+  })();
+
   return {
     projectId,
     track,
@@ -290,5 +300,6 @@ export function computeInsights(
       holdoutChecksRun,
       largestHoldoutGap,
     },
+    transferMemory,
   };
 }
