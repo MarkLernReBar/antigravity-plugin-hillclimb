@@ -120,6 +120,22 @@ export interface RepoRig {
   paired?: boolean;
   /** Stop exactly at --max-steps/--max-hours instead of while steps still gain. */
   hard?: boolean;
+  /** Optional 3-split blind validation command & selection split. */
+  val?: string;
+  selectOn?: "dev" | "val" | "min";
+  holdoutTarget?: number;
+  /** Optional v0.13.0+ process-isolated vault, Thresholdout, statistics, F-Race, Pareto, & parsimony. */
+  holdoutVault?: string;
+  holdoutBudget?: number;
+  thresholdout?: boolean;
+  thresholdoutTol?: number;
+  thresholdoutNoise?: number;
+  statTest?: "bootstrap" | "mcnemar" | "wilcoxon";
+  alpha?: number;
+  raceEarlyStop?: boolean;
+  autoMinGain?: boolean;
+  objectives?: string;
+  preferSimpler?: boolean;
   /** Climb name; defaults to a slug of the run id. */
   name?: string;
   score?: string[];
@@ -244,6 +260,20 @@ export function digestFor(outcome: Outcome, engine: Engine, criterionIds: string
             scoreMode: rig.scoreMode,
             paired: rig.paired,
             hard: rig.hard,
+            val: rig.val,
+            selectOn: rig.selectOn,
+            holdoutTarget: rig.holdoutTarget,
+            holdoutVault: rig.holdoutVault,
+            holdoutBudget: rig.holdoutBudget,
+            thresholdout: rig.thresholdout,
+            thresholdoutTol: rig.thresholdoutTol,
+            thresholdoutNoise: rig.thresholdoutNoise,
+            statTest: rig.statTest,
+            alpha: rig.alpha,
+            raceEarlyStop: rig.raceEarlyStop,
+            autoMinGain: rig.autoMinGain,
+            objectives: rig.objectives,
+            preferSimpler: rig.preferSimpler,
           }
         : {
             problemId: rig.problemId,
@@ -542,6 +572,20 @@ export function rigBlock(rig: Rig): string {
     if (rig.scoreMode !== undefined) lines.push(`scoreMode: ${rig.scoreMode}`);
     if (rig.paired !== undefined) lines.push(`paired: ${rig.paired}`);
     if (rig.hard !== undefined) lines.push(`hard: ${rig.hard}`);
+    if (rig.val !== undefined) lines.push(`val: ${rig.val}`);
+    if (rig.selectOn !== undefined) lines.push(`selectOn: ${rig.selectOn}`);
+    if (rig.holdoutTarget !== undefined) lines.push(`holdoutTarget: ${rig.holdoutTarget}`);
+    if (rig.holdoutVault !== undefined) lines.push(`holdoutVault: ${rig.holdoutVault}`);
+    if (rig.holdoutBudget !== undefined) lines.push(`holdoutBudget: ${rig.holdoutBudget}`);
+    if (rig.thresholdout !== undefined) lines.push(`thresholdout: ${rig.thresholdout}`);
+    if (rig.thresholdoutTol !== undefined) lines.push(`thresholdoutTol: ${rig.thresholdoutTol}`);
+    if (rig.thresholdoutNoise !== undefined) lines.push(`thresholdoutNoise: ${rig.thresholdoutNoise}`);
+    if (rig.statTest !== undefined) lines.push(`statTest: ${rig.statTest}`);
+    if (rig.alpha !== undefined) lines.push(`alpha: ${rig.alpha}`);
+    if (rig.raceEarlyStop !== undefined) lines.push(`raceEarlyStop: ${rig.raceEarlyStop}`);
+    if (rig.autoMinGain !== undefined) lines.push(`autoMinGain: ${rig.autoMinGain}`);
+    if (rig.objectives !== undefined) lines.push(`objectives: ${rig.objectives}`);
+    if (rig.preferSimpler !== undefined) lines.push(`preferSimpler: ${rig.preferSimpler}`);
   } else {
     lines.push(`problemId: ${rig.problemId}`);
     lines.push(`metric: ${rig.metric}`);
@@ -646,6 +690,26 @@ export function parseRigBlock(body: string): Rig | null {
       scoreMode: one("scoreMode") as RepoRig["scoreMode"],
       paired: bool("paired"),
       hard: bool("hard"),
+      val: one("val"),
+      selectOn: ((): RepoRig["selectOn"] => {
+        const s = one("selectOn");
+        return s === "dev" || s === "val" || s === "min" ? s : undefined;
+      })(),
+      holdoutTarget: num("holdoutTarget"),
+      holdoutVault: one("holdoutVault"),
+      holdoutBudget: num("holdoutBudget"),
+      thresholdout: bool("thresholdout"),
+      thresholdoutTol: num("thresholdoutTol"),
+      thresholdoutNoise: num("thresholdoutNoise"),
+      statTest: ((): RepoRig["statTest"] => {
+        const s = one("statTest");
+        return s === "bootstrap" || s === "mcnemar" || s === "wilcoxon" ? s : undefined;
+      })(),
+      alpha: num("alpha"),
+      raceEarlyStop: bool("raceEarlyStop"),
+      autoMinGain: bool("autoMinGain"),
+      objectives: one("objectives"),
+      preferSimpler: bool("preferSimpler"),
       name: one("name"),
     });
   }
@@ -844,6 +908,20 @@ function repoRecipe(args: {
     rig.after ?? "stop",
     ...(rig.paired === true ? ["--paired"] : []),
     ...(rig.hard === true ? ["--hard"] : []),
+    ...(rig.val !== undefined ? ["--val", shellQuote(rig.val)] : []),
+    ...(rig.selectOn !== undefined ? ["--select-on", rig.selectOn] : []),
+    ...(rig.holdoutTarget !== undefined ? ["--holdout-target", shellQuote(String(rig.holdoutTarget))] : []),
+    ...(rig.holdoutVault !== undefined ? ["--holdout-vault", shellQuote(rig.holdoutVault)] : []),
+    ...(rig.holdoutBudget !== undefined ? ["--holdout-budget", String(rig.holdoutBudget)] : []),
+    ...(rig.thresholdout === true ? ["--thresholdout"] : []),
+    ...(rig.thresholdoutTol !== undefined ? ["--thresholdout-tol", String(rig.thresholdoutTol)] : []),
+    ...(rig.thresholdoutNoise !== undefined ? ["--thresholdout-noise", String(rig.thresholdoutNoise)] : []),
+    ...(rig.statTest !== undefined ? ["--stat-test", rig.statTest] : []),
+    ...(rig.alpha !== undefined ? ["--alpha", String(rig.alpha)] : []),
+    ...(rig.raceEarlyStop === true ? ["--race-early-stop"] : []),
+    ...(rig.autoMinGain === true ? ["--auto-min-gain"] : []),
+    ...(rig.objectives !== undefined ? ["--objectives", shellQuote(rig.objectives)] : []),
+    ...(rig.preferSimpler === true ? ["--prefer-simpler"] : []),
   ].join(" ");
 
   const runDir = `.hill-climb/${name}`;

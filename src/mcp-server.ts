@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -15,6 +16,7 @@ import { createRuntime, type Runtime } from "./runtime.js";
 import { createAutoTracker } from "./auto-track.js";
 import {
   checkEngineDrift,
+  clearScanCache,
   formatSetupText,
   getClimbCard,
   getClimbList,
@@ -34,6 +36,7 @@ import { previewPromotion } from "./planning.js";
 import { writeMirror } from "./mirror.js";
 import { ingestJunitReport, postTestEvidenceBundle } from "./ci-ingest.js";
 import { runStudyPreview, runStudyReport } from "./studies.js";
+import { engineDir, engineFile, joinPath } from "./engine.js";
 import { HillClimbError } from "./errors.js";
 import { rigSchema } from "./rig.js";
 import { computeInsights } from "./insights.js";
@@ -376,7 +379,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_setup",
     {
-      title: "Install engine",
       description: "Install climb.py, judge.py, and 6 kits into .hill-climb/.",
       inputSchema: {
         directory: z.string().min(1).max(1024).optional(),
@@ -396,7 +398,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_status",
     {
-      title: "Climb status",
       description: "Read climb score, bar, trail, and verdict without running checks.",
       inputSchema: {
         name: z.string().min(1).max(64).optional(),
@@ -460,7 +461,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_card",
     {
-      title: "Climb card",
       description: "Read climb rig from card.json (check, guards, holdout, locked paths).",
       inputSchema: {
         name: z.string().min(1).max(64).optional(),
@@ -481,7 +481,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_list",
     {
-      title: "List climbs",
       description: "List climbs across repo and linked worktrees.",
       inputSchema: {
         directory: z.string().min(1).max(1024).optional(),
@@ -528,7 +527,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_log",
     {
-      title: "Climb log/notes",
       description: "Read log.jsonl, notes.md, or verdict for a repo climb.",
       inputSchema: {
         mode: z.enum(["log", "notes", "verdict"]).default("log"),
@@ -557,7 +555,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_projects",
     {
-      title: "Projects",
       description: "List or register Hill Climb projects.",
       inputSchema: {
         registerDirectory: z.string().optional(),
@@ -581,7 +578,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_tree",
     {
-      title: "Contract tree",
       description: "Read ranked outcomes, next work, and inbox (or one outcome via `key`).",
       inputSchema: {
         projectId: z.string().optional(),
@@ -675,7 +671,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_next_outcomes",
     {
-      title: "Next outcomes",
       description: "Rank-ordered `next` queue (unblocked, unclaimed, active) plus inbox counts.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -757,7 +752,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_outcome",
     {
-      title: "Outcome",
       description: "Read one outcome: contract, signal, claim, plan, evidence, comments, flows.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -946,7 +940,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_act",
     {
-      title: "Act",
       description: "Apply tree action(s) (`op` JSON). Decisions require human UI confirmation.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1117,7 +1110,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_lint_tree",
     {
-      title: "Lint tree",
       description: "Run 22-rule contract writing linter (read-only).",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1172,7 +1164,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_claim",
     {
-      title: "Claim lease",
       description: "Take a time-boxed outcome lease.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1200,7 +1191,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_release",
     {
-      title: "Release outcome lease",
       description: "Release this session's lease on an outcome.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1249,7 +1239,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_plan_write",
     {
-      title: "Write or revise outcome plan",
       description: "Write v1 or append a revised implementation plan for an outcome.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1296,7 +1285,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     server,
     "hillclimb_comment",
     {
-      title: "Comment/question",
       description: "Post a comment or inline multiple-choice question, or record an answer.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1387,7 +1375,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_inbox",
     {
-      title: "Inbox",
       description: "Read pending contract/flow proposals and open questions.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1464,7 +1451,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_add_evidence",
     {
-      title: "Add evidence",
       description: "Record version-scoped `confirms`, `denies`, or `note` evidence on an outcome.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1550,7 +1536,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_set_status",
     {
-      title: "Set status",
       description: "Record `verified` (citing confirming evidenceIds) or `broken` (writes `denies`).",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1657,7 +1642,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_sync",
     {
-      title: "Sync mirror",
       description: "Export read-only `.hillclimb/` Markdown/JSON mirror.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1689,7 +1673,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_rig",
     {
-      title: "Verifier rig",
       description: "Read or save version-bound `repo` or `search` verifier rig.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1718,7 +1701,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_search_start",
     {
-      title: "Start climb",
       description: "Dispatch a repo climb or evolutionary search worker for an outcome.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1750,7 +1732,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_search_status",
     {
-      title: "Live search status",
       description: "Read live climb/search score, steps, MAP-Elites cells, and worker status.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1796,7 +1777,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_search_summit",
     {
-      title: "Verify summit",
       description: "Reconcile runs, verify receipt against contract, and confirm evidence.",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1864,7 +1844,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_ingest_junit",
     {
-      title: "Ingest CI report",
       description: "Parse JUnit/JSON/text report for outcome tags (dry-run by default; apply=true writes).",
       inputSchema: {
         projectId: z.string().optional(),
@@ -1904,7 +1883,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_post_test_evidence",
     {
-      title: "Apply CI evidence bundle",
       description:
         "Validate and dry-run or atomically apply a `ci-evidence.json` bundle produced by `assets/ci/hillclimb-evidence.mjs`.",
       inputSchema: {
@@ -1937,7 +1915,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_study_preview",
     {
-      title: "Study preview",
       description: "Expand study spec job matrix and equal-budget allocation without running searches.",
       inputSchema: {
         spec: z.string().optional(),
@@ -1970,7 +1947,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_study_report",
     {
-      title: "Study report",
       description: "Read or reconstruct matched-repeats equal-budget study comparison.",
       inputSchema: {
         directory: z.string().optional(),
@@ -2007,7 +1983,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_search",
     {
-      title: "Search",
       description: "FTS5 search across goals, outcomes, plans, evidence, comments, flows, climbs.",
       inputSchema: {
         query: z.string().trim().min(1),
@@ -2035,22 +2010,28 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_insights",
     {
-      title: "Insights",
-      description: "Daily verifications, streak, provenance, and climb keep-rate/holdout analytics.",
+      description: "Daily verifications, streak, provenance, transfer memory, and climb analytics.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
         days: z.number().int().min(1).max(365).default(30),
         track: z.string().optional(),
+        memoryQuery: z.string().optional(),
       },
     },
-    async ({ projectId, directory, days, track }) => {
+    async ({ projectId, directory, days, track, memoryQuery }) => {
       try {
         const pid = repo.resolveProjectId(projectId, directory);
         const dir = repo.getProject(pid)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 50, includeNotes: false }) : null;
-        const insights = computeInsights(repo, pid, { days, track: track ?? "main", scannedClimbs: scanned });
-        const summary = `Insights (${pid}, ${days}d): ${insights.totals.verifiedRatePct}% verified (${insights.totals.bySignal.verified}/${insights.totals.outcomes}), streak ${insights.streakDays}d, climbs ${insights.climbs.keptSteps}/${insights.climbs.totalSteps} kept (${insights.climbs.holdoutChecksRun} holdouts).`;
+        const scanned = dir ? scanAndSync(pid, { force: false }) : null;
+        const insights = computeInsights(repo, pid, {
+          days,
+          track: track ?? "main",
+          scannedClimbs: scanned,
+          memoryQuery,
+        });
+        const memNote = insights.transferMemory.length > 0 ? `, ${insights.transferMemory.length} transfer memory entr${insights.transferMemory.length === 1 ? "y" : "ies"}` : "";
+        const summary = `Insights (${pid}, ${days}d): ${insights.totals.verifiedRatePct}% verified (${insights.totals.bySignal.verified}/${insights.totals.outcomes}), streak ${insights.streakDays}d, climbs ${insights.climbs.keptSteps}/${insights.climbs.totalSteps} kept (${insights.climbs.holdoutChecksRun} holdouts${memNote}).`;
         return jsonResult(insights as unknown as Record<string, unknown>, summary);
       } catch (error) {
         return errorResult(error);
@@ -2061,7 +2042,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_artifact",
     {
-      title: "Artifacts & export",
       description: "List, get, save, generate from template, delete, or export HTML/Markdown snapshots.",
       inputSchema: {
         mode: z.enum(["list", "get", "save", "generate", "export", "delete"]).default("list"),
@@ -2145,7 +2125,6 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
   server.registerTool(
     "hillclimb_import",
     {
-      title: "Import blueprints/MD",
       description: "List blueprints or preview/import a blueprint or Markdown spec with 22-rule lint.",
       inputSchema: {
         mode: z.enum(["blueprints", "blueprint", "markdown"]).default("blueprints"),
@@ -3132,7 +3111,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     async ({ projectId, days, track }) => {
       try {
         const dir = repo.getProject(projectId)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 50, includeNotes: false }) : null;
+        const scanned = dir ? scanAndSync(projectId, { force: false }) : null;
         const insights = computeInsights(repo, projectId, { days: days ?? 30, track: track ?? "main", scannedClimbs: scanned });
         return appJsonResult(insights as unknown as Record<string, unknown>, `Insights ${projectId}`);
       } catch (error) {
@@ -3397,6 +3376,78 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
         const dir = repo.getProject(projectId)?.directory ?? null;
         const dataUri = readWorkspaceImageDataUri(dir, path);
         return appJsonResult({ dataUri }, dataUri ? "Loaded image" : "Image not found or outside workspace");
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "app_climb_steer",
+    {
+      description: "UI steer",
+      inputSchema: {
+        projectId: z.string(),
+        climbName: z.string(),
+        action: z.enum(["pareto_select", "archive_checkout", "race_graft", "attest", "verify_invariants"]),
+        target: z.string().optional(),
+        secondary: z.string().optional(),
+        directory: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ projectId, climbName, action, target, secondary, directory }) => {
+      try {
+        if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(climbName)) {
+          throw new Error(`Invalid climb name: ${climbName}`);
+        }
+        const projDir = repo.getProject(projectId)?.directory ?? null;
+        if (!projDir) throw new Error(`Project ${projectId} has no registered repository directory.`);
+        const scanned = scanProjectClimbs(projDir, { force: true });
+        const allowedDirs = new Set<string>([resolve(projDir), ...scanned.climbs.map((c) => resolve(c.directory))]);
+        const targetDir = directory ? resolve(directory) : resolve(projDir);
+        if (!allowedDirs.has(targetDir)) {
+          throw new Error("Target directory is outside this project's linked checkouts.");
+        }
+        const safeToken = (val: string | undefined, label: string): string => {
+          const s = (val ?? "").trim();
+          if (!s || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/.test(s)) {
+            throw new Error(`Invalid ${label}: ${val ?? ""}`);
+          }
+          return s;
+        };
+        const climbScript = existsSync(engineFile(targetDir, "climb.py"))
+          ? engineFile(targetDir, "climb.py")
+          : resolve(dirname(fileURLToPath(import.meta.url)), "..", "assets", "engine", "climb.py");
+        const invScript = existsSync(joinPath(engineDir(targetDir), "hc", "invariants.py"))
+          ? joinPath(engineDir(targetDir), "hc", "invariants.py")
+          : resolve(dirname(fileURLToPath(import.meta.url)), "..", "assets", "engine", "hc", "invariants.py");
+        let argv: string[];
+        if (action === "pareto_select") {
+          argv = ["-B", climbScript, "pareto", "select", safeToken(target, "frontier step"), "--name", climbName];
+        } else if (action === "archive_checkout") {
+          argv = ["-B", climbScript, "archive", "checkout", safeToken(target, "archive cell"), "--name", climbName];
+        } else if (action === "race_graft") {
+          argv = ["-B", climbScript, "race", "graft", safeToken(target, "lane A"), safeToken(secondary, "lane B"), "--name", climbName, "--json"];
+        } else if (action === "attest") {
+          argv = ["-B", climbScript, "attest", climbName, "--json"];
+        } else {
+          argv = ["-B", invScript, "--verify", "--live-conformance", "--json"];
+        }
+        const out = execFileSync("python3", argv, {
+          cwd: targetDir,
+          encoding: "utf8",
+          timeout: 60_000,
+          env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+        }).trim();
+        clearScanCache(projDir);
+        const repoClimbs = scanAndSync(projectId, { force: true });
+        const summaryLine = out.split(/\r?\n/).find((l: string) => l.trim().length > 0) ?? `${action} completed`;
+        return appJsonResult(
+          { ok: true, action, message: summaryLine.slice(0, 240), output: out.slice(0, 8000), repoClimbs },
+          `${action}: ${summaryLine.slice(0, 160)}`,
+        );
       } catch (error) {
         return errorResult(error);
       }

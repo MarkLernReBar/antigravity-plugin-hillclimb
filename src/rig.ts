@@ -42,6 +42,20 @@ const repoRigObject = z.object({
   scoreMode: z.enum(["numeric", "failure-count"]).optional(),
   paired: z.boolean().optional(),
   hard: z.boolean().optional(),
+  val: command.optional(),
+  selectOn: z.enum(["dev", "val", "min"]).optional(),
+  holdoutTarget: z.number().finite().optional(),
+  holdoutVault: z.string().trim().min(1).max(1024).optional(),
+  holdoutBudget: z.number().int().positive().max(1000).optional(),
+  thresholdout: z.boolean().optional(),
+  thresholdoutTol: z.number().positive().max(1000).optional(),
+  thresholdoutNoise: z.number().nonnegative().max(1000).optional(),
+  statTest: z.enum(["bootstrap", "mcnemar", "wilcoxon"]).optional(),
+  alpha: z.number().gt(0).lt(0.5).optional(),
+  raceEarlyStop: z.boolean().optional(),
+  autoMinGain: z.boolean().optional(),
+  objectives: z.string().trim().min(3).max(512).optional(),
+  preferSimpler: z.boolean().optional(),
 });
 
 const searchRigObject = z.object({

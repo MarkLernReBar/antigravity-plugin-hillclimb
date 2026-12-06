@@ -263,6 +263,22 @@ export interface Draft {
   lock: string
   holdout: string
   preflight: string
+  // 3-split & v0.13.0+ SOTA verification controls (repo engine)
+  val: string
+  selectOn: '' | 'dev' | 'val' | 'min'
+  holdoutTarget: string
+  holdoutVault: string
+  holdoutBudget: string
+  thresholdout: boolean
+  thresholdoutTol: string
+  thresholdoutNoise: string
+  statTest: '' | 'bootstrap' | 'mcnemar' | 'wilcoxon'
+  alpha: string
+  raceEarlyStop: boolean
+  autoMinGain: boolean
+  objectives: string
+  preferSimpler: boolean
+  showAdvanced?: boolean
   problemId: string
   metric: string
   verifier: string
@@ -306,6 +322,20 @@ export function emptyDraft(engine: 'repo' | 'search'): Draft {
     lock: '',
     holdout: '',
     preflight: '',
+    val: '',
+    selectOn: '',
+    holdoutTarget: '',
+    holdoutVault: '',
+    holdoutBudget: '',
+    thresholdout: false,
+    thresholdoutTol: '',
+    thresholdoutNoise: '',
+    statTest: '',
+    alpha: '',
+    raceEarlyStop: false,
+    autoMinGain: false,
+    objectives: '',
+    preferSimpler: false,
     problemId: '',
     metric: '',
     verifier: '',
@@ -486,6 +516,20 @@ export function seedDraft(existing: Rig | null, engine: 'repo' | 'search'): Draf
       maxHours: existing.maxHours === undefined ? '' : String(existing.maxHours),
       after: existing.after ?? 'stop',
       name: existing.name ?? '',
+      val: existing.val ?? '',
+      selectOn: existing.selectOn ?? '',
+      holdoutTarget: existing.holdoutTarget === undefined ? '' : String(existing.holdoutTarget),
+      holdoutVault: existing.holdoutVault ?? '',
+      holdoutBudget: existing.holdoutBudget === undefined ? '' : String(existing.holdoutBudget),
+      thresholdout: existing.thresholdout === true,
+      thresholdoutTol: existing.thresholdoutTol === undefined ? '' : String(existing.thresholdoutTol),
+      thresholdoutNoise: existing.thresholdoutNoise === undefined ? '' : String(existing.thresholdoutNoise),
+      statTest: existing.statTest ?? '',
+      alpha: existing.alpha === undefined ? '' : String(existing.alpha),
+      raceEarlyStop: existing.raceEarlyStop === true,
+      autoMinGain: existing.autoMinGain === true,
+      objectives: existing.objectives ?? '',
+      preferSimpler: existing.preferSimpler === true,
     }
   }
   const climber = existing.climber
@@ -607,6 +651,23 @@ export function validateDraft(draft: Draft, outcome: Outcome, kit: KitMeta | nul
     if (draft.maxSteps.trim() !== '' && (integer(draft.maxSteps) ?? 0) < 1) need('maxSteps', 'Max steps is a whole number, at least 1.')
     if (draft.maxHours.trim() !== '' && (numeric(draft.maxHours) ?? 0) <= 0) need('maxHours', 'Max hours is a positive number.')
     if (draft.hard && draft.maxSteps.trim() === '' && draft.maxHours.trim() === '') need('maxSteps', 'A hard stop needs a step or an hour limit to stop at.')
+    if (draft.holdoutTarget.trim() !== '' && numeric(draft.holdoutTarget) === null) need('holdoutTarget', 'Holdout target must be a number.')
+    if (draft.holdoutBudget.trim() !== '' && (integer(draft.holdoutBudget) ?? 0) < 1) need('holdoutBudget', 'Holdout budget is a whole number, at least 1.')
+    if (draft.thresholdoutTol.trim() !== '' && (numeric(draft.thresholdoutTol) ?? 0) <= 0) need('thresholdoutTol', 'Thresholdout tolerance must be a positive number.')
+    if (draft.thresholdoutNoise.trim() !== '' && (numeric(draft.thresholdoutNoise) ?? 0) <= 0) need('thresholdoutNoise', 'Thresholdout noise scale must be a positive number.')
+    if (draft.alpha.trim() !== '') {
+      const a = numeric(draft.alpha)
+      if (a === null || a <= 0 || a >= 1) need('alpha', 'Significance alpha must be between 0 and 1 (e.g. 0.05).')
+    }
+    if ((draft.selectOn === 'val' || draft.selectOn === 'min') && draft.val.trim() === '') {
+      need('val', 'Selecting on val or min requires a blind validation command.')
+    }
+    if (draft.objectives.trim() !== '' && (draft.paired || draft.val.trim() !== '')) {
+      need('objectives', 'Multi-objective Pareto mode cannot combine with paired measurement or a separate validation split.')
+    }
+    if (draft.statTest !== '' && (draft.selectOn === 'val' || draft.selectOn === 'min')) {
+      need('statTest', 'Statistical significance testing runs on Dev and cannot combine with select-on val or min.')
+    }
   } else {
     if (!PROBLEM_ID.test(draft.problemId.trim())) need('problemId', 'Problem id is lowercase letters, digits, dot, dash or underscore.')
     if (draft.metric.trim() === '') need('metric', 'Name the metric the verifier reports.')
@@ -697,6 +758,20 @@ export function buildRig(draft: Draft, outcome: Outcome, existing: Rig | null, k
       scoreMode: draft.scoreModeChosen ? draft.scoreMode : undefined,
       paired: draft.paired || undefined,
       hard: draft.hard || undefined,
+      val: draft.val.trim() === '' ? undefined : draft.val.trim(),
+      selectOn: draft.selectOn === '' ? undefined : draft.selectOn,
+      holdoutTarget: numeric(draft.holdoutTarget) ?? undefined,
+      holdoutVault: draft.holdoutVault.trim() === '' ? undefined : draft.holdoutVault.trim(),
+      holdoutBudget: integer(draft.holdoutBudget) ?? undefined,
+      thresholdout: draft.thresholdout || undefined,
+      thresholdoutTol: numeric(draft.thresholdoutTol) ?? undefined,
+      thresholdoutNoise: numeric(draft.thresholdoutNoise) ?? undefined,
+      statTest: draft.statTest === '' ? undefined : draft.statTest,
+      alpha: numeric(draft.alpha) ?? undefined,
+      raceEarlyStop: draft.raceEarlyStop || undefined,
+      autoMinGain: draft.autoMinGain || undefined,
+      objectives: draft.objectives.trim() === '' ? undefined : draft.objectives.trim(),
+      preferSimpler: draft.preferSimpler || undefined,
     }
     return { rig: omitUnset(rig), errors: [] }
   }
@@ -777,6 +852,23 @@ export function budgetPreview(draft: Draft, kit: KitMeta | null): BudgetLine[] {
       known: true,
     })
     if (draft.paired) out.push({ label: 'Paired measurement', detail: 'candidate and incumbent are measured alternately in the same step', known: true })
+    if (draft.holdoutVault.trim() !== '' || draft.holdoutBudget.trim() !== '') {
+      const budget = integer(draft.holdoutBudget)
+      out.push({
+        label: 'Holdout vault',
+        detail: `${draft.holdoutVault.trim() || 'sandboxed'}${budget === null ? '' : ` · ${budget} blind query budget`}${draft.thresholdout ? ' · Thresholdout DP' : ''}`,
+        known: budget !== null,
+      })
+    }
+    if (draft.statTest !== '' || draft.objectives.trim() !== '' || draft.preferSimpler) {
+      const modes = [
+        draft.statTest ? `stat-test ${draft.statTest}${draft.alpha.trim() ? ` (α=${draft.alpha.trim()})` : ''}` : null,
+        draft.objectives.trim() ? `Pareto (${draft.objectives.trim()})` : null,
+        draft.preferSimpler ? 'prefer-simpler parsimony' : null,
+        draft.raceEarlyStop ? 'race early-stop' : null,
+      ].filter(Boolean)
+      out.push({ label: 'Selection guards', detail: modes.join(' · '), known: true })
+    }
     out.push({
       label: 'Wall clock',
       detail: hours === null ? 'no hour limit recorded' : `${hours} h since init · ${draft.hard ? 'hard stop' : 'soft: keeps going while steps gain'}`,
@@ -907,6 +999,113 @@ const ALLOWANCE: readonly Spec[] = [
   { key: 'maxHours', label: 'Max hours', type: 'number', min: 0.01, step: 'any' },
 ]
 
+const SOTA_FIELDS: readonly Spec[] = [
+  { key: 'val', label: 'Blind validation command (--val)', placeholder: 'python3 eval_val.py', hint: 'Optional 3-split validation command scored blindly to block Dev overfitting.' },
+  {
+    key: 'selectOn',
+    label: 'Selection split (--select-on)',
+    kind: 'select',
+    hint: 'Which split decides keep vs undo.',
+    options: [
+      ['', 'default (dev)'],
+      ['dev', 'dev — visible split'],
+      ['val', 'val — blind validation split'],
+      ['min', 'min — worst of dev and val'],
+    ],
+  },
+  { key: 'holdoutTarget', label: 'Holdout bar (--holdout-target)', type: 'number', step: 'any', hint: 'Required blind holdout score before BAR REACHED fires.' },
+  { key: 'holdoutVault', label: 'Holdout vault path (--holdout-vault)', placeholder: '/secure/holdout-vault', hint: 'Out-of-repo directory staged read-only inside an isolated holdout sandbox.' },
+  { key: 'holdoutBudget', label: 'Holdout query budget (--holdout-budget)', type: 'number', min: 1, step: 1, hint: 'Hard cap on blind holdout queries to prevent adaptive overfitting.' },
+  {
+    key: 'statTest',
+    label: 'Statistical significance test (--stat-test)',
+    kind: 'select',
+    hint: 'Require statistically significant per-case gain before keeping.',
+    options: [
+      ['', 'off'],
+      ['bootstrap', 'bootstrap — paired resample test'],
+      ['mcnemar', 'mcnemar — binary pass/fail contingency'],
+      ['wilcoxon', 'wilcoxon — signed-rank test'],
+    ],
+  },
+  { key: 'alpha', label: 'Significance alpha (--alpha)', type: 'number', min: 0.001, step: 'any', placeholder: '0.05', hint: 'p-value threshold when stat-test is enabled.' },
+  { key: 'objectives', label: 'Multi-objective Pareto spec (--objectives)', placeholder: 'accuracy:max,latency_ms:min', hint: 'Comma-separated name:min|max pairs scored by dominated hypervolume.' },
+  { key: 'thresholdoutTol', label: 'Thresholdout tolerance (--thresholdout-tol)', type: 'number', min: 0.0001, step: 'any', placeholder: '0.04', hint: 'Gap tolerance before Thresholdout releases noisy holdout score.' },
+  { key: 'thresholdoutNoise', label: 'Thresholdout noise scale (--thresholdout-noise)', type: 'number', min: 0.0001, step: 'any', placeholder: '0.02', hint: 'Laplace noise scale for Thresholdout differential privacy.' },
+]
+
+const SOTA_ERROR_FIELDS = new Set([
+  'val',
+  'selectOn',
+  'holdoutTarget',
+  'holdoutVault',
+  'holdoutBudget',
+  'thresholdoutTol',
+  'thresholdoutNoise',
+  'statTest',
+  'alpha',
+  'objectives',
+])
+
+function hasSotaValues(draft: Draft): boolean {
+  return Boolean(
+    draft.val.trim() ||
+      draft.selectOn ||
+      draft.holdoutTarget.trim() ||
+      draft.holdoutVault.trim() ||
+      draft.holdoutBudget.trim() ||
+      draft.thresholdout ||
+      draft.thresholdoutTol.trim() ||
+      draft.thresholdoutNoise.trim() ||
+      draft.statTest ||
+      draft.alpha.trim() ||
+      draft.raceEarlyStop ||
+      draft.autoMinGain ||
+      draft.objectives.trim() ||
+      draft.preferSimpler,
+  )
+}
+
+function SotaControls(props: {
+  draft: Draft
+  errors: readonly FieldError[]
+  onChange: (patch: Partial<Draft>) => void
+}): React.ReactElement {
+  const { draft, errors, onChange } = props
+  const openByDefault = draft.showAdvanced === true || hasSotaValues(draft) || errors.some((e) => SOTA_ERROR_FIELDS.has(e.field))
+  return (
+    <details className="hc-disclosure-box" open={openByDefault ? true : undefined} style={{ marginTop: 10 }}>
+      <summary>
+        <span>Verification &amp; SOTA Controls (3-Split, Vault, Thresholdout, Stat-Test, Pareto, Parsimony)</span>
+        <span className="hc-hint">{hasSotaValues(draft) ? 'configured' : 'optional'}</span>
+      </summary>
+      <div className="hc-grid" style={{ marginTop: 8 }}>
+        {SOTA_FIELDS.map((spec) => (
+          <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
+        ))}
+      </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginTop: 8 }}>
+        <label className="hc-toggle" htmlFor="thresholdout">
+          <input id="thresholdout" name="thresholdout" type="checkbox" checked={draft.thresholdout} onChange={(event) => onChange({ thresholdout: event.target.checked })} />
+          Thresholdout DP holdout
+        </label>
+        <label className="hc-toggle" htmlFor="preferSimpler">
+          <input id="preferSimpler" name="preferSimpler" type="checkbox" checked={draft.preferSimpler} onChange={(event) => onChange({ preferSimpler: event.target.checked })} />
+          Prefer simpler on tie (parsimony)
+        </label>
+        <label className="hc-toggle" htmlFor="raceEarlyStop">
+          <input id="raceEarlyStop" name="raceEarlyStop" type="checkbox" checked={draft.raceEarlyStop} onChange={(event) => onChange({ raceEarlyStop: event.target.checked })} />
+          Race early-stop (futility pruning)
+        </label>
+        <label className="hc-toggle" htmlFor="autoMinGain">
+          <input id="autoMinGain" name="autoMinGain" type="checkbox" checked={draft.autoMinGain} onChange={(event) => onChange({ autoMinGain: event.target.checked })} />
+          Auto min-gain from baseline noise
+        </label>
+      </div>
+    </details>
+  )
+}
+
 const SEARCH_FIELDS: readonly Spec[] = [
   { key: 'problemId', label: 'Problem id', hint: 'Lowercase letters, digits, dot, dash or underscore.' },
   { key: 'metric', label: 'Metric name' },
@@ -972,7 +1171,7 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
           ...(commands.holdout === null ? [] : ([['Holdout', commands.holdout]] as Array<[string, string]>)),
           ['Preflight', commands.preflight],
         ]
-  const hasAdvancedError = errors.some((e) => ['dataDir', 'holdoutPath', 'candidate', 'holdoutCandidate', 'guards', 'runs', 'maxSteps', 'maxHours'].includes(e.field))
+  const hasAdvancedError = errors.some((e) => ['dataDir', 'holdoutPath', 'candidate', 'holdoutCandidate', 'guards', 'runs', 'maxSteps', 'maxHours'].includes(e.field) || SOTA_ERROR_FIELDS.has(e.field))
 
   return (
     <>
@@ -1110,7 +1309,7 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
             </p>
           </fieldset>
 
-          <details className="hc-disclosure-box" open={hasAdvancedError ? true : undefined}>
+          <details className="hc-disclosure-box" open={hasAdvancedError || draft.showAdvanced === true || hasSotaValues(draft) ? true : undefined}>
             <summary>
               <span>Advanced · project paths, guards, commands &amp; allowance</span>
               <span className="hc-hint">{generated.length} commands</span>
@@ -1171,6 +1370,7 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
               errors={errors}
               onChange={onChange}
             />
+            <SotaControls draft={draft} errors={errors} onChange={onChange} />
             <dl className="hc-commands" style={{ marginTop: 8 }}>
               {generated.map(([label, command]) => (
                 <div key={label}>
@@ -1333,6 +1533,7 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
                 errors={errors}
                 onChange={onChange}
               />
+              <SotaControls draft={draft} errors={errors} onChange={onChange} />
             </>
           ) : null}
           <div className="hc-budget" aria-label="What this run may spend">
