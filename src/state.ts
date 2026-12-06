@@ -1849,18 +1849,40 @@ export function summarize(files: ClimbFiles, recentLimit = 15, now = Date.now())
         : v0 - v1
       : devGain;
     const visDelta = hasWindowVis ? signedFmt(v1 - v0) : signedFmt(card.best.score - card.baseline);
-    const devSpan = typeof card.target === "number" ? Math.abs(card.target - card.baseline) : 0;
-    const hoSpan = typeof holdoutTarget === "number" ? Math.abs(holdoutTarget - h0) : 0;
+    const devDirSpan =
+      typeof card.target === "number"
+        ? card.direction === "max"
+          ? card.target - card.baseline
+          : card.baseline - card.target
+        : 0;
+    const hoDirSpan =
+      typeof holdoutTarget === "number"
+        ? card.direction === "max"
+          ? holdoutTarget - h0
+          : h0 - holdoutTarget
+        : 0;
     const isTargetNormalized =
-      devSpan > 1e-9 && hoSpan > 1e-9 && Math.abs(devSpan - hoSpan) / Math.max(devSpan, hoSpan) > 0.15;
+      devDirSpan > 1e-9 && hoDirSpan > 1e-9 && Math.abs(devDirSpan - hoDirSpan) / Math.max(devDirSpan, hoDirSpan) > 0.15;
     const isIncommensurableHvScalar =
       !isTargetNormalized &&
       Array.isArray(card.objectives) &&
       card.objectives.length >= 2 &&
-      !holdouts.some((h) => h.holdoutMode === "hypervolume");
+      holdouts.some((h) => h.holdoutMode !== "hypervolume");
+    const v0Base = v0 !== null ? v0 : card.baseline;
+    const isBaselineNormalized =
+      !isTargetNormalized &&
+      !isIncommensurableHvScalar &&
+      holdoutTarget === null &&
+      Math.abs(v0Base) > 1e-9 &&
+      Math.abs(h0) > 1e-9 &&
+      v0Base * h0 > 0 &&
+      Math.max(Math.abs(v0Base), Math.abs(h0)) / Math.min(Math.abs(v0Base), Math.abs(h0)) >= 1.5;
+    const isScaleNormalized = isTargetNormalized || isBaselineNormalized;
+    const devSpan = isTargetNormalized ? devDirSpan : Math.abs(v0Base);
+    const hoSpan = isTargetNormalized ? hoDirSpan : Math.abs(h0);
 
     if (winDevGain > 1e-9 && !isIncommensurableHvScalar) {
-      if (isTargetNormalized) {
+      if (isScaleNormalized) {
         const devProg = winDevGain / devSpan;
         const hoProg = holdoutGain / hoSpan;
         transferRatio = devProg > 1e-9 ? Math.round((hoProg / devProg) * 1000) / 1000 : null;
@@ -1881,7 +1903,7 @@ export function summarize(files: ClimbFiles, recentLimit = 15, now = Date.now())
         minG > 0 || targetSpan > 0
           ? Math.max(minG * 2, targetSpan * 0.15)
           : Math.max(0.02, Math.abs(card.baseline) * 0.03);
-      const rawRatio = isTargetNormalized ? (holdoutGain / hoSpan) / (winDevGain / devSpan) : holdoutGain / winDevGain;
+      const rawRatio = isScaleNormalized ? (holdoutGain / hoSpan) / (winDevGain / devSpan) : holdoutGain / winDevGain;
       if (winDevGain >= floor && rawRatio < LOW_TRANSFER_RATIO) {
         const pct = Math.round(rawRatio * 100);
         lowTransferWarning =
@@ -1910,7 +1932,7 @@ export function summarize(files: ClimbFiles, recentLimit = 15, now = Date.now())
         const afterDev = normGain(lastPt.visible, ep.visible);
         const afterH = normGain(lastPt.holdout, ep.holdout);
         if (earlyH > 1e-9 && afterDev >= satFloor) {
-          const incTr = isTargetNormalized
+          const incTr = isScaleNormalized
             ? (afterH / hoSpan) / (afterDev / devSpan)
             : isIncommensurableHvScalar
               ? afterH <= 1e-9
@@ -1932,14 +1954,14 @@ export function summarize(files: ClimbFiles, recentLimit = 15, now = Date.now())
           `(${pct}% incremental transfer). Dev cases appear saturated or boosted by Dev-only heuristics.`;
       }
     }
-    if (isTargetNormalized) {
+    if (isScaleNormalized) {
       const cumDev0 = normGain(firstPt.visible, firstPt.visible) / devSpan;
       const cumHo0 = normGain(firstPt.holdout, firstPt.holdout) / hoSpan;
       const startGapN = cumDev0 - cumHo0;
       const currentGapN = normGain(lastPt.visible, firstPt.visible) / devSpan - normGain(lastPt.holdout, firstPt.holdout) / hoSpan;
       if (currentGapN >= 0.15 && currentGapN - startGapN >= 0.05) {
         gapWideningWarning =
-          `DEV-HOLDOUT GAP WIDENING WARNING: target-normalized visible-vs-holdout gap widened from ${Math.round(startGapN * 100)}% -> ${Math.round(currentGapN * 100)}% ` +
+          `DEV-HOLDOUT GAP WIDENING WARNING: scale-normalized visible-vs-holdout gap widened from ${Math.round(startGapN * 100)}% -> ${Math.round(currentGapN * 100)}% ` +
           `(visible ${number(lastPt.visible)} vs holdout ${number(lastPt.holdout)}). ` +
           "Stop squeezing the same Dev split — diagnose baseline Dev privilege or architectural asymmetry.";
       }
@@ -2246,7 +2268,12 @@ export function formatSummary(summary: ClimbSummary): string {
     summary.holdoutTarget !== null &&
     summary.holdoutTargetMet === false
   ) {
-    const hCur = summary.holdouts.length > 0 ? number(summary.holdouts[summary.holdouts.length - 1]!.score) : "not yet run";
+    const hCur =
+      summary.holdouts.length > 0
+        ? summary.keptSinceHoldout > 0
+          ? `${number(summary.holdouts[summary.holdouts.length - 1]!.score)} (stale: ${summary.keptSinceHoldout} kept step(s) since holdout)`
+          : number(summary.holdouts[summary.holdouts.length - 1]!.score)
+        : "not yet run";
     lines.push(
       `SELECTION TARGET MET (${number(summary.best)} meets ${number(summary.target)}), BUT HOLDOUT TARGET NOT MET (${hCur} vs ${number(summary.holdoutTarget)}). Keep generalizing.`,
     );

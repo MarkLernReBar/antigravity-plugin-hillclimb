@@ -4,6 +4,8 @@ import type { Repository } from "./repository.js";
 import { actionSchema, type Action } from "./actions.js";
 import { scanProjectClimbs } from "./repo-ops.js";
 import { computeInsights } from "./insights.js";
+import { createAutoTracker } from "./auto-track.js";
+import { createTelemetryStore } from "./telemetry-store.js";
 import { exportShareableReport, generateArtifactFromTemplate, type ArtifactTemplateId } from "./artifacts.js";
 import { ingestAlert } from "./hooks.js";
 import { ingestProductionFailure } from "./production-feedback.js";
@@ -131,9 +133,25 @@ export function startLoopbackServer(
       if (method === "GET" && resource === "insights") {
         const days = Number(url.searchParams.get("days") ?? "30");
         const track = url.searchParams.get("track") ?? "main";
+        const memoryQuery = url.searchParams.get("memoryQuery") ?? url.searchParams.get("q") ?? undefined;
         const dir = repo.getProject(projectId)?.directory ?? null;
         const scanned = dir ? scanProjectClimbs(dir) : null;
-        sendJson(res, 200, computeInsights(repo, projectId, { days, track, scannedClimbs: scanned }));
+        if (scanned) {
+          createAutoTracker(repo).syncTelemetryAndMemory(projectId, scanned.climbs);
+        }
+        sendJson(res, 200, computeInsights(repo, projectId, { days, track, scannedClimbs: scanned, memoryQuery }));
+        return;
+      }
+
+      if (method === "GET" && resource === "memory") {
+        const q = url.searchParams.get("q") ?? url.searchParams.get("query") ?? undefined;
+        const dir = repo.getProject(projectId)?.directory ?? null;
+        if (dir) {
+          const scanned = scanProjectClimbs(dir, { rowLimit: 200, includeNotes: false, bypassCache: true });
+          createAutoTracker(repo).syncTelemetryAndMemory(projectId, scanned.climbs);
+        }
+        const entries = createTelemetryStore(repo.db).queryTransferMemory(projectId, q);
+        sendJson(res, 200, { projectId, query: q ?? null, entries });
         return;
       }
 

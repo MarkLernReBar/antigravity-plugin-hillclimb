@@ -312,6 +312,7 @@ function redactRigForDisplay(rig: Rig): Rig {
       check: rig.check.map(redactSecrets),
       guard: rig.guard.map(redactSecrets),
       holdout: redactSecrets(rig.holdout),
+      ...(rig.val !== undefined ? { val: redactSecrets(rig.val) } : {}),
       lock: rig.lock.map(redactSecrets),
       ...(rig.score !== undefined ? { score: rig.score.map(redactSecrets) } : {}),
       ...(rig.preflight !== undefined ? { preflight: redactSecrets(rig.preflight) } : {}),

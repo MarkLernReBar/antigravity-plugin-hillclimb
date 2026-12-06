@@ -1291,11 +1291,17 @@ function HealthStrip({ climb }: { climb: ScannedClimb }) {
     typeof climb.holdoutTarget === "number" &&
     climb.holdoutTargetMet === false
   ) {
-    const latestH = holdouts.length > 0 ? fmtNum(holdouts[holdouts.length - 1]!.score) : "not yet run";
+    const staleN = climb.keptSinceHoldout ?? 0;
+    const latestH =
+      holdouts.length > 0
+        ? staleN > 0
+          ? `${fmtNum(holdouts[holdouts.length - 1]!.score)} (stale: ${staleN} kept step${staleN === 1 ? "" : "s"} since holdout)`
+          : fmtNum(holdouts[holdouts.length - 1]!.score)
+        : "not yet run";
     alerts.push({
       tone: "warn",
       tag: "Holdout bar",
-      text: `Selection bar met (${fmtNum(climb.best)}), but blind holdout (${latestH}) is still below holdout target ${fmtNum(climb.holdoutTarget)} — keep generalizing before claiming victory.`,
+      text: `Selection bar met (${fmtNum(climb.best)}), but blind holdout (${latestH}) has not freshly met holdout target ${fmtNum(climb.holdoutTarget)} — re-run holdout or keep generalizing before claiming victory.`,
     });
   }
   if (h?.overfitWarning) alerts.push({ tone: "bad", tag: "Overfit", text: h.overfitWarning });
@@ -1726,6 +1732,9 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
           diffMeta: "",
           skeptic: null,
           time: relativeTime(row.time),
+          devScore: row.devScore ?? null,
+          valScore: row.valScore ?? null,
+          values: row.values ?? null,
         });
         continue;
       }
@@ -1929,10 +1938,19 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
                   </span>
                 ) : null}
                 {e.statTest ? (
-                  <span className={`cl-pill ${e.statTest.significant ? "cl-pill-ok" : "cl-pill-warn"}`}>
+                  <span
+                    className={`cl-pill ${
+                      e.statTest.sufficient === false
+                        ? "cl-pill-muted"
+                        : e.statTest.significant
+                          ? "cl-pill-ok"
+                          : "cl-pill-warn"
+                    }`}
+                  >
                     {e.statTest.method ?? "stat"}
-                    {typeof e.statTest.pValue === "number" ? ` p=${fmtNum(e.statTest.pValue)}` : ""}
-                    {typeof e.statTest.n === "number" ? ` (n=${e.statTest.n})` : ""}
+                    {e.statTest.sufficient === false
+                      ? ` insufficient (n=${e.statTest.n ?? 0})`
+                      : `${typeof e.statTest.pValue === "number" ? ` p=${fmtNum(e.statTest.pValue)}` : ""}${typeof e.statTest.n === "number" ? ` (n=${e.statTest.n})` : ""}`}
                   </span>
                 ) : null}
                 {e.thresholdoutTriggered ? <span className="cl-pill cl-pill-info">Thresholdout DP</span> : null}
@@ -2387,6 +2405,7 @@ export function RepoClimbsView({
 
                 {chosen.status === "active" ? (
                   <ParallelRaceTrack
+                    key={chosen.id}
                     climb={chosen}
                     selectedSource={chosenLogSource}
                     onSelectSource={setChosenLogSource}
@@ -2429,7 +2448,7 @@ export function RepoClimbsView({
                   <>
                     <HealthStrip climb={chosen} />
 
-                    <SotaInsightsPanel climb={chosen} onSteerClimb={onSteerClimb} />
+                    <SotaInsightsPanel key={chosen.id} climb={chosen} onSteerClimb={onSteerClimb} />
 
                     <div className="cl-stats">
                       <div className="cl-stat">

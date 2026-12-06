@@ -41,7 +41,7 @@ import {
 export { redactSecrets } from "./state.js";
 
 export const ENGINE_COMMANDS = [
-  'init <name> --goal "..." --check "<command>" --direction min|max [--objectives "acc:max,ms:min"] [--val "<blind-val-cmd>" --select-on dev|val|min] [--holdout-target <bar>] [--holdout-vault <dir> --holdout-budget N] [--thresholdout] [--stat-test bootstrap|mcnemar|wilcoxon] [--race-early-stop] [--prefer-simpler] [--probe "<fast-cmd>"] [--holdout-every N] --lock <check files>',
+  'init <name> --goal "..." --check "<command>" --direction min|max [--objectives "acc:max,ms:min"] [--val "<blind-val-cmd>" --select-on dev|val|min] [--holdout-target <bar>] [--holdout-vault <dir> --holdout-budget N] [--thresholdout] [--stat-test bootstrap|permutation|mcnemar|wilcoxon] [--race-early-stop] [--prefer-simpler] [--probe "<fast-cmd>"] [--holdout-every N] --lock <check files>',
   'try "<idea>"  [--fix] [--accept-drop] [--probe "<fast-cmd>"] [--guards-first]',
   "status [name]",
   'relock [name] --why "..."',
@@ -367,6 +367,21 @@ export function checkEngineDrift(repoPath: string): {
         };
       }
     }
+    for (const ciFile of bundledCiFiles()) {
+      const installedCi = readLocalFile(joinPath(stateDir(repoPath), "ci", ciFile.path));
+      if (installedCi.text === null) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/ci/${ciFile.path} is missing compared to the bundled Hill Climb plugin CI helper. Run hillclimb_setup to install it.`,
+        };
+      }
+      if (installedCi.text.replace(/\r\n/g, "\n") !== ciFile.content.replace(/\r\n/g, "\n")) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/ci/${ciFile.path} differs from the bundled Hill Climb plugin CI helper. Run hillclimb_setup to upgrade it.`,
+        };
+      }
+    }
     return { status: "current", hint: null };
   } catch {
     return { status: "current", hint: null };
@@ -513,6 +528,8 @@ export function getClimbCard(repoPath: string, name?: string) {
       raceEarlyStop: Boolean(card.race_early_stop),
       preferSimpler: Boolean(card.prefer_simpler),
       thresholdout: Boolean(card.thresholdout),
+      thresholdoutTol: typeof card.thresholdout_tol === "number" ? card.thresholdout_tol : null,
+      thresholdoutNoise: typeof card.thresholdout_noise === "number" ? card.thresholdout_noise : null,
       holdoutVault: card.holdout_vault ?? null,
       holdoutBudget: typeof card.holdout_budget === "number" ? card.holdout_budget : null,
       timeout: card.timeout ?? null,
@@ -539,6 +556,7 @@ export function getClimbCard(repoPath: string, name?: string) {
       notesWarning: summary.notesWarning,
       paretoFront: readParetoFront(climbDir),
       archiveSummary: readArchiveSummary(climbDir, card.direction),
+      telemetrySummary: readTelemetrySummary(climbDir),
       vaultStatus: readVaultStatus(
         card as unknown as Record<string, unknown>,
         state.rows as unknown as Array<Record<string, unknown>>,
@@ -897,13 +915,21 @@ function readTelemetrySummary(climbDir: string): ScannedTelemetrySummary | null 
     }
     const cCases = new Map<string, Set<string>>();
     const cCounts = new Map<string, number>();
-    for (const r of rows.filter((x) => x.step === latestStep)) {
+    const addFailure = (r: { caseId: string; passed: boolean; errorClass: string | null }) => {
       if (!r.passed || r.errorClass) {
         const label = r.errorClass ?? "failed";
         const s = cCases.get(label) ?? new Set<string>();
         s.add(r.caseId);
         cCases.set(label, s);
         cCounts.set(label, (cCounts.get(label) ?? 0) + 1);
+      }
+    };
+    for (const r of rows.filter((x) => x.step === latestStep)) {
+      addFailure(r);
+    }
+    if (cCounts.size === 0) {
+      for (const r of rows) {
+        if (r.errorClass) addFailure(r);
       }
     }
     const failureClusters = [...cCounts.entries()]
@@ -940,17 +966,53 @@ function readAttestationSummary(climbDir: string): ScannedAttestationSummary | n
 }
 
 function readVaultStatus(card: Record<string, unknown>, rawRows: Array<Record<string, unknown>>): ScannedVaultStatus | null {
-  const explicitVault = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0;
+  const vaultPath = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0 ? card.holdout_vault.trim() : null;
+  const explicitVault = vaultPath !== null;
   const budget = typeof card.holdout_budget === "number" && Number.isFinite(card.holdout_budget) ? card.holdout_budget : null;
   const enabled = explicitVault || budget !== null;
   const thresholdout = card.thresholdout === true;
   if (!enabled && !thresholdout) return null;
-  let remaining: number | null = budget;
-  for (const r of rawRows) {
-    if (r.kind === "holdout" && r.receipt && typeof r.receipt === "object") {
-      const rem = (r.receipt as Record<string, unknown>).budget_remaining;
-      if (typeof rem === "number" && Number.isFinite(rem)) remaining = rem;
+  let queriesUsed: number | null = null;
+  if (vaultPath) {
+    try {
+      const st = JSON.parse(readFileSync(join(vaultPath, "state.json"), "utf8")) as Record<string, unknown>;
+      if (typeof st.queries_used === "number" && Number.isFinite(st.queries_used)) {
+        queriesUsed = st.queries_used;
+      }
+    } catch {
+      // fall through to log receipt inspection
     }
+  }
+  let receiptRemaining: number | null = null;
+  let maxQueryIdx = 0;
+  let holdoutCount = 0;
+  for (const r of rawRows) {
+    if (r.kind === "holdout") {
+      holdoutCount += 1;
+      if (r.receipt && typeof r.receipt === "object") {
+        const rec = r.receipt as Record<string, unknown>;
+        if (typeof rec.query_index === "number" && Number.isFinite(rec.query_index)) {
+          maxQueryIdx = Math.max(maxQueryIdx, rec.query_index);
+        }
+        if (typeof rec.budget_remaining === "number" && Number.isFinite(rec.budget_remaining)) {
+          receiptRemaining = rec.budget_remaining;
+        }
+      }
+    }
+  }
+  let remaining: number | null = null;
+  if (budget !== null) {
+    if (queriesUsed !== null) {
+      remaining = Math.max(0, budget - queriesUsed);
+    } else if (maxQueryIdx > 0) {
+      remaining = Math.max(0, budget - maxQueryIdx);
+    } else if (receiptRemaining !== null) {
+      remaining = Math.min(budget, receiptRemaining);
+    } else {
+      remaining = Math.max(0, budget - holdoutCount);
+    }
+  } else {
+    remaining = receiptRemaining;
   }
   return { enabled, budget, remaining, thresholdout };
 }
@@ -1271,10 +1333,12 @@ function readRaceLanes(climbDir: string, card: ClimbCard, nowMs: number): Scanne
       const valScore = typeof raw.val_score === "number" && Number.isFinite(raw.val_score) ? raw.val_score : null;
       const delta = score !== null ? Math.round((score - best) * 1e6) / 1e6 : null;
       const guardsOk = typeof raw.guards_ok === "boolean" ? raw.guards_ok : null;
-      const beatsBest =
-        score !== null &&
-        guardsOk !== false &&
-        (card.direction === "max" ? score > best + gain : score < best - gain);
+      const isMultiObjective = Array.isArray(card.objectives) && card.objectives.length >= 2;
+      const beatsBest = isMultiObjective
+        ? raw.beats_best === true && guardsOk !== false
+        : score !== null &&
+          guardsOk !== false &&
+          (card.direction === "max" ? score > best + gain : score < best - gain);
       const effectiveStatus = beatsBest && status !== "promoted" && status !== "running" ? "winner" : status;
       out.push({
         lane: laneName,

@@ -249,6 +249,7 @@ function climbMeetsTargetWithGain(climb: ScannedClimb): boolean {
   // `climb.py audit --strict` fails on any of these; never auto-verify over them.
   if (climb.health?.overfitWarning || climb.health?.lowTransferWarning) return false;
   if (climb.health?.holdoutPlateauWarning || climb.health?.gapWideningWarning) return false;
+  if (climb.vaultStatus?.enabled && (climb.keptSinceHoldout ?? 0) > 0) return false;
   if (climb.best === null) return false;
   const targetMet =
     climb.target === null
@@ -989,6 +990,47 @@ export function createAutoTracker(repo: Repository) {
       if (holdoutIndices.length < 2) continue;
       const isMin = climb.direction === "min";
       const gainOf = (next: number, prev: number) => (isMin ? prev - next : next - prev);
+      const firstHoRow = climb.rows[holdoutIndices[0]!]!;
+      const hBase = firstHoRow.score!;
+      const vBase =
+        typeof firstHoRow.visible === "number" && Number.isFinite(firstHoRow.visible)
+          ? firstHoRow.visible
+          : typeof climb.baseline === "number"
+            ? climb.baseline
+            : null;
+      let devSpan: number | null = null;
+      let hoSpan: number | null = null;
+      if (
+        typeof climb.baseline === "number" &&
+        typeof climb.target === "number" &&
+        typeof climb.holdoutTarget === "number"
+      ) {
+        const dSpan = gainOf(climb.target, climb.baseline);
+        const hSpan = gainOf(climb.holdoutTarget, hBase);
+        if (dSpan > 1e-9 && hSpan > 1e-9 && Math.abs(dSpan - hSpan) / Math.max(dSpan, hSpan) > 0.15) {
+          devSpan = dSpan;
+          hoSpan = hSpan;
+        }
+      } else if (
+        climb.holdoutTarget === null &&
+        vBase !== null &&
+        Math.abs(vBase) > 1e-9 &&
+        Math.abs(hBase) > 1e-9 &&
+        vBase * hBase > 0 &&
+        Math.max(Math.abs(vBase), Math.abs(hBase)) / Math.min(Math.abs(vBase), Math.abs(hBase)) >= 1.5
+      ) {
+        devSpan = Math.abs(vBase);
+        hoSpan = Math.abs(hBase);
+      }
+      const isIncommensurableMo =
+        Boolean(climb.objectives && climb.objectives.length > 0) &&
+        devSpan === null &&
+        holdoutIndices.some((idx) => {
+          const hr = climb.rows[idx] as unknown as Record<string, unknown>;
+          return hr.holdout_mode !== "hypervolume" && !hr.values;
+        });
+      if (isIncommensurableMo) continue;
+
       for (let h = 1; h < holdoutIndices.length; h += 1) {
         const prevIdx = holdoutIndices[h - 1]!;
         const curIdx = holdoutIndices[h]!;
@@ -1013,20 +1055,31 @@ export function createAutoTracker(repo: Repository) {
         const keptInWindow = climb.rows
           .slice(prevIdx + 1, curIdx)
           .filter((r) => r.kind === "step" && r.result === "kept");
-        const fallbackKept = climb.rows
-          .slice(0, curIdx)
-          .filter((r) => r.kind === "step" && r.result === "kept");
-        const rep = keptInWindow[keptInWindow.length - 1] ?? fallbackKept[fallbackKept.length - 1] ?? null;
-        const stepNum = rep?.step ?? h;
+        if (keptInWindow.length === 0) {
+          continue;
+        }
+        const rep = keptInWindow[keptInWindow.length - 1]!;
+        const stepNum = rep.step ?? h;
         const idea =
           keptInWindow.length > 1
             ? keptInWindow
                 .map((r) => r.idea ?? `step ${r.step ?? "?"}`)
                 .join(" + ")
                 .slice(0, 240)
-            : (rep?.idea ?? curHo.why ?? `checkpoint ${h}`);
+            : (rep.idea ?? curHo.why ?? `checkpoint ${h}`);
         const files = [...new Set(keptInWindow.flatMap((r) => r.files ?? []))];
-        const ratio = devDelta > 1e-9 ? Number((hoDelta / devDelta).toFixed(3)) : hoDelta > 0 ? 1 : 0;
+        let ratio: number;
+        if (devDelta > 1e-9) {
+          if (devSpan !== null && hoSpan !== null) {
+            const devProg = devDelta / devSpan;
+            const hoProg = hoDelta / hoSpan;
+            ratio = devProg > 1e-9 ? Number((hoProg / devProg).toFixed(3)) : 0;
+          } else {
+            ratio = Number((hoDelta / devDelta).toFixed(3));
+          }
+        } else {
+          ratio = hoDelta > 0 ? 1 : 0;
+        }
         try {
           telemetryStore.recordTransferEntry(projectId, {
             climbName: climb.name,
@@ -1246,6 +1299,7 @@ export function createAutoTracker(repo: Repository) {
     setAutoTrackEnabled,
     trackClimb,
     syncScannedClimbs,
+    syncTelemetryAndMemory,
     liveForOutcome,
     linkedClimbForOutcome,
   };

@@ -39,8 +39,10 @@ function isSensitiveKey(key: string): boolean {
 const SECRET_VALUE_PATTERNS: RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
-  /\b(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi,
-  /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{8,}\b/g,
+  /\b([a-z][a-z0-9+.-]*:\/\/)[^/\s@]*:[^/\s@]+@/gi,
+  /\b(?:sk|rk)[-_](?:proj[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{8,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{12,}\b/g,
+  /\bglpat-[A-Za-z0-9_-]{12,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
@@ -156,7 +158,7 @@ export function ingestProductionFailure(
   const outcomeEvidence = snapAfter.evidence.filter((e) => e.key === failure.outcomeKey);
   const latestEvidence = outcomeEvidence[outcomeEvidence.length - 1];
   const evidenceId = latestEvidence?.id ?? `ev-${safeTrace}`;
-  const suggestedGuardCommand = `python3 .hill-climb/engine/climb.py relock --why "lock production regression ${safeTrace}" # lock fixture: ${relFixture}`;
+  const suggestedGuardCommand = `python3 -c 'import json; json.load(open(${JSON.stringify(relFixture)}))' && python3 .hill-climb/engine/climb.py relock --why ${JSON.stringify(`lock production regression ${safeTrace} (${relFixture})`)}`;
 
   return {
     fixturePath,

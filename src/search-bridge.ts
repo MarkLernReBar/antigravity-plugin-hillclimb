@@ -130,7 +130,7 @@ export interface RepoRig {
   thresholdout?: boolean;
   thresholdoutTol?: number;
   thresholdoutNoise?: number;
-  statTest?: "bootstrap" | "mcnemar" | "wilcoxon";
+  statTest?: "bootstrap" | "permutation" | "mcnemar" | "wilcoxon";
   alpha?: number;
   raceEarlyStop?: boolean;
   autoMinGain?: boolean;
@@ -703,7 +703,7 @@ export function parseRigBlock(body: string): Rig | null {
       thresholdoutNoise: num("thresholdoutNoise"),
       statTest: ((): RepoRig["statTest"] => {
         const s = one("statTest");
-        return s === "bootstrap" || s === "mcnemar" || s === "wilcoxon" ? s : undefined;
+        return s === "bootstrap" || s === "permutation" || s === "mcnemar" || s === "wilcoxon" ? s : undefined;
       })(),
       alpha: num("alpha"),
       raceEarlyStop: bool("raceEarlyStop"),
@@ -893,7 +893,7 @@ function repoRecipe(args: {
     // line (and therefore its stored activation) byte for byte.
     ...(rig.scoreMode !== undefined ? ["--score-mode", rig.scoreMode] : []),
     "--direction",
-    rig.direction,
+    rig.objectives !== undefined ? "max" : rig.direction,
     "--target",
     shellQuote(String(rig.target)),
     ...rig.guard.flatMap((command) => ["--guard", shellQuote(command)]),
@@ -1500,18 +1500,23 @@ export async function readWith(files: FilePort, input: ReadInput): Promise<Bridg
     return { live: state.live, receipt: null, runId: marker.runId, reason: state.reason ?? "the engine has recorded no holdout score yet" };
   }
   const target = marker.rig.target;
+  const holdoutTarget =
+    marker.rig.engine === "repo" && marker.rig.holdoutTarget !== undefined ? marker.rig.holdoutTarget : target;
   const direction = marker.rig.engine === "repo" ? marker.rig.direction : marker.rig.higherIsBetter ? "max" : "min";
-  const judged: Array<[string, number | null]> =
+  const judged: Array<[string, number | null, number]> =
     marker.rig.engine === "repo"
-      ? [["visible best", state.live.best], ["holdout", state.holdout]]
-      : [["holdout", state.holdout]];
-  for (const [label, value] of judged) {
-    if (reaches(value, target, marker.rig)) continue;
+      ? [
+          ["visible best", state.live.best, target],
+          ["holdout", state.holdout, holdoutTarget],
+        ]
+      : [["holdout", state.holdout, holdoutTarget]];
+  for (const [label, value, bar] of judged) {
+    if (reaches(value, bar, marker.rig)) continue;
     return {
       live: state.live,
       receipt: null,
       runId: marker.runId,
-      reason: `${label} ${formatNumber(value ?? Number.NaN)} has not reached the bar ${formatNumber(target)} (${direction})`,
+      reason: `${label} ${formatNumber(value ?? Number.NaN)} has not reached the bar ${formatNumber(bar)} (${direction})`,
     };
   }
 
@@ -1795,10 +1800,28 @@ async function readRepo(files: FilePort, root: string, marker: Marker): Promise<
   };
   const identity = `climb ${card.name}${card.best.commit ? `@${card.best.commit.slice(0, 12)}` : ""}${card.branch ? ` (${card.branch})` : ""}, ${keptCount} ${keptCount === 1 ? "step" : "steps"} kept`;
   const lastVisible = finite(lastHoldout?.visible);
-  // Exact IEEE-754 equality is intentional here: both values come directly from
-  // Python json.dumps in card.json/log.jsonl (unlike stdout strings compared via agrees()),
-  // so a tolerance like 1e-4 could falsely accept a stale holdout after a small gain.
-  const reached = lastHoldout !== null && lastVisible !== null && lastVisible === card.best.score;
+  let lastHoldoutIndex = -1;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i];
+    if (r && r.kind === "holdout" && finite(r.score) !== null) {
+      lastHoldoutIndex = i;
+      break;
+    }
+  }
+  let editsSinceHoldout = 0;
+  if (lastHoldoutIndex >= 0) {
+    for (let i = lastHoldoutIndex + 1; i < rows.length; i += 1) {
+      const r = rows[i];
+      if (r && ((r.kind === "step" && r.result === "kept") || r.kind === "relock")) {
+        editsSinceHoldout += 1;
+      }
+    }
+  }
+  const reached =
+    lastHoldout !== null &&
+    lastVisible !== null &&
+    lastVisible === card.best.score &&
+    editsSinceHoldout === 0;
   return {
     live,
     holdout: reached ? finite(lastHoldout.score) : null,
@@ -1807,7 +1830,9 @@ async function readRepo(files: FilePort, root: string, marker: Marker): Promise<
       ? null
       : lastHoldout === null
         ? "no holdout has been run; run the proof command at the bar"
-        : "the last holdout was measured against an older best; run the proof command again",
+        : editsSinceHoldout > 0
+          ? `the last holdout is stale (${editsSinceHoldout} kept step(s) or relock(s) since holdout); run the proof command again`
+          : "the last holdout was measured against an older best; run the proof command again",
   };
 }
 

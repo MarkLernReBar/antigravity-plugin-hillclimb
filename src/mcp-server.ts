@@ -3443,7 +3443,30 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
         }).trim();
         clearScanCache(projDir);
         const repoClimbs = scanAndSync(projectId, { force: true });
-        const summaryLine = out.split(/\r?\n/).find((l: string) => l.trim().length > 0) ?? `${action} completed`;
+        let summaryLine = out.split(/\r?\n/).find((l: string) => l.trim().length > 0) ?? `${action} completed`;
+        if (action === "race_graft" || action === "attest" || action === "verify_invariants") {
+          try {
+            const parsed = JSON.parse(out) as Record<string, unknown>;
+            if (action === "race_graft") {
+              const lane = String(parsed.lane ?? "graft");
+              const score = parsed.score !== undefined ? String(parsed.score) : "n/a";
+              const beats = parsed.beats_best === true ? "beats best" : "checked";
+              summaryLine = `Grafted ${lane}: score ${score} (${beats})`;
+            } else if (action === "attest") {
+              const sha = typeof parsed.commit_sha === "string" ? parsed.commit_sha.slice(0, 7) : "?";
+              const clean = parsed.strict_audit_clean === true ? "clean" : `findings=${String(parsed.audit_findings_count ?? "?")}`;
+              summaryLine = `Signed attestation (${sha}, ${clean})`;
+            } else {
+              const ok = parsed.verified === true ? "verified" : "FAILED";
+              const states = String(parsed.states_explored ?? "?");
+              const live = parsed.live_conformance as { passed?: boolean; checks_run?: number } | undefined;
+              const liveText = live ? `, live ${live.passed ? "passed" : "FAILED"} (${live.checks_run ?? 0} checks)` : "";
+              summaryLine = `Invariants ${ok} (${states} BFS states${liveText})`;
+            }
+          } catch {
+            // keep non-JSON fallback line
+          }
+        }
         return appJsonResult(
           { ok: true, action, message: summaryLine.slice(0, 240), output: out.slice(0, 8000), repoClimbs },
           `${action}: ${summaryLine.slice(0, 160)}`,

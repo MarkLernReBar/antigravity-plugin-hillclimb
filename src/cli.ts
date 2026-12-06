@@ -360,10 +360,14 @@ async function main(): Promise<number> {
         const project = activeRepo.resolveProjectId(str(options.project), str(options.dir));
         const dir = str(options.dir) ?? activeRepo.getProject(project)?.directory ?? null;
         const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 50, includeNotes: false }) : null;
+        if (scanned) {
+          createAutoTracker(activeRepo).syncTelemetryAndMemory(project, scanned.climbs);
+        }
         const ins = computeInsights(activeRepo, project, {
           days: num(options.days) ?? 30,
           track: str(options.track) ?? "main",
           scannedClimbs: scanned,
+          memoryQuery: str(options.query),
         });
         console.log(JSON.stringify(ins, null, 2));
         return 0;
@@ -435,9 +439,15 @@ async function main(): Promise<number> {
       case "artifact": {
         const activeRepo = ensureRepo();
         const project = activeRepo.resolveProjectId(str(options.project), str(options.dir));
-        const sub = positionals[0] && ["list", "get", "generate", "save", "delete"].includes(positionals[0])
-          ? positionals[0]
-          : "generate";
+        const validArtifactSubs = ["list", "get", "generate", "save", "delete"] as const;
+        const rawSub = positionals[0];
+        if (rawSub && !(validArtifactSubs as readonly string[]).includes(rawSub)) {
+          throw new HillClimbError(
+            `Unknown artifact subcommand ${JSON.stringify(rawSub)}. Use: ${validArtifactSubs.join(" | ")}.`,
+            { code: "invalid_artifact_subcommand" },
+          );
+        }
+        const sub = rawSub ?? "generate";
         if (sub === "list") {
           const artifacts = activeRepo.listArtifacts(project, str(options.folder));
           if (bool(options.json)) {
@@ -538,10 +548,12 @@ async function main(): Promise<number> {
                 "GET /api/v1/projects/:id/next",
                 "GET /api/v1/projects/:id/search?q=...",
                 "GET /api/v1/projects/:id/insights",
+                "GET /api/v1/projects/:id/memory?q=...",
                 "GET /api/v1/projects/:id/artifacts",
                 "GET /api/v1/projects/:id/export?format=html|markdown",
                 "POST /api/v1/projects/:id/act",
                 "POST /api/v1/projects/:id/alerts",
+                "POST /api/v1/projects/:id/failures",
                 "POST /api/v1/projects/:id/artifacts",
               ],
             },
@@ -628,6 +640,9 @@ async function main(): Promise<number> {
             parsedInput = rawInput;
           }
         }
+        const rawSev = str(options.severity);
+        const severity =
+          rawSev === "critical" || rawSev === "error" || rawSev === "warning" ? rawSev : undefined;
         const result = ingestProductionFailure(activeRepo, {
           project,
           outcomeKey,
@@ -637,6 +652,7 @@ async function main(): Promise<number> {
           input: parsedInput,
           expectedBehavior,
           actualError,
+          severity,
           source: str(options.source) ?? "cli:prod",
           track: str(options.track),
           actor: "cli",
@@ -650,11 +666,18 @@ async function main(): Promise<number> {
         try {
           const tempRepo = createRepository(db);
           const project = str(options.project) === "*" ? "*" : tempRepo.resolveProjectId(str(options.project), str(options.dir));
-          if (project !== "*") {
+          const tracker = createAutoTracker(tempRepo);
+          if (project === "*") {
+            for (const p of tempRepo.listProjects()) {
+              if (!p.directory) continue;
+              const scanned = scanProjectClimbs(p.directory, { rowLimit: 200, includeNotes: false, bypassCache: true });
+              tracker.syncTelemetryAndMemory(p.id, scanned.climbs);
+            }
+          } else {
             const repoDir = str(options.dir) ?? tempRepo.getProject(project)?.directory ?? null;
             if (repoDir) {
               const scanned = scanProjectClimbs(repoDir, { rowLimit: 200, includeNotes: false, bypassCache: true });
-              createAutoTracker(tempRepo).syncScannedClimbs(project, scanned);
+              tracker.syncTelemetryAndMemory(project, scanned.climbs);
             }
           }
           const store = createTelemetryStore(db);

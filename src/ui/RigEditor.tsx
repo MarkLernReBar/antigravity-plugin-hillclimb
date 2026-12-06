@@ -272,7 +272,7 @@ export interface Draft {
   thresholdout: boolean
   thresholdoutTol: string
   thresholdoutNoise: string
-  statTest: '' | 'bootstrap' | 'mcnemar' | 'wilcoxon'
+  statTest: '' | 'bootstrap' | 'permutation' | 'mcnemar' | 'wilcoxon'
   alpha: string
   raceEarlyStop: boolean
   autoMinGain: boolean
@@ -654,16 +654,22 @@ export function validateDraft(draft: Draft, outcome: Outcome, kit: KitMeta | nul
     if (draft.holdoutTarget.trim() !== '' && numeric(draft.holdoutTarget) === null) need('holdoutTarget', 'Holdout target must be a number.')
     if (draft.holdoutBudget.trim() !== '' && (integer(draft.holdoutBudget) ?? 0) < 1) need('holdoutBudget', 'Holdout budget is a whole number, at least 1.')
     if (draft.thresholdoutTol.trim() !== '' && (numeric(draft.thresholdoutTol) ?? 0) <= 0) need('thresholdoutTol', 'Thresholdout tolerance must be a positive number.')
-    if (draft.thresholdoutNoise.trim() !== '' && (numeric(draft.thresholdoutNoise) ?? 0) <= 0) need('thresholdoutNoise', 'Thresholdout noise scale must be a positive number.')
+    if (draft.thresholdoutNoise.trim() !== '' && (numeric(draft.thresholdoutNoise) ?? -1) < 0) need('thresholdoutNoise', 'Thresholdout noise scale must be a non-negative number.')
     if (draft.alpha.trim() !== '') {
       const a = numeric(draft.alpha)
-      if (a === null || a <= 0 || a >= 1) need('alpha', 'Significance alpha must be between 0 and 1 (e.g. 0.05).')
+      if (a === null || a <= 0 || a >= 0.5) need('alpha', 'Significance alpha must be between 0 and 0.5 (e.g. 0.05).')
     }
     if ((draft.selectOn === 'val' || draft.selectOn === 'min') && draft.val.trim() === '') {
       need('val', 'Selecting on val or min requires a blind validation command.')
     }
-    if (draft.objectives.trim() !== '' && (draft.paired || draft.val.trim() !== '')) {
-      need('objectives', 'Multi-objective Pareto mode cannot combine with paired measurement or a separate validation split.')
+    if (draft.paired && (draft.selectOn === 'val' || draft.selectOn === 'min')) {
+      need('selectOn', 'Paired measurement is only supported with select-on dev.')
+    }
+    if (draft.objectives.trim() !== '' && draft.direction === 'min') {
+      need('objectives', 'Multi-objective Pareto mode always maximizes hypervolume; set direction to max.')
+    }
+    if (draft.objectives.trim() !== '' && (draft.paired || draft.val.trim() !== '' || draft.statTest !== '')) {
+      need('objectives', 'Multi-objective Pareto mode cannot combine with paired measurement, a separate validation split, or single-scalar stat-test.')
     }
     if (draft.statTest !== '' && (draft.selectOn === 'val' || draft.selectOn === 'min')) {
       need('statTest', 'Statistical significance testing runs on Dev and cannot combine with select-on val or min.')
@@ -860,12 +866,13 @@ export function budgetPreview(draft: Draft, kit: KitMeta | null): BudgetLine[] {
         known: budget !== null,
       })
     }
-    if (draft.statTest !== '' || draft.objectives.trim() !== '' || draft.preferSimpler) {
+    if (draft.statTest !== '' || draft.objectives.trim() !== '' || draft.preferSimpler || draft.raceEarlyStop || draft.autoMinGain) {
       const modes = [
         draft.statTest ? `stat-test ${draft.statTest}${draft.alpha.trim() ? ` (α=${draft.alpha.trim()})` : ''}` : null,
         draft.objectives.trim() ? `Pareto (${draft.objectives.trim()})` : null,
         draft.preferSimpler ? 'prefer-simpler parsimony' : null,
         draft.raceEarlyStop ? 'race early-stop' : null,
+        draft.autoMinGain ? 'auto min-gain' : null,
       ].filter(Boolean)
       out.push({ label: 'Selection guards', detail: modes.join(' · '), known: true })
     }
@@ -1024,14 +1031,15 @@ const SOTA_FIELDS: readonly Spec[] = [
     options: [
       ['', 'off'],
       ['bootstrap', 'bootstrap — paired resample test'],
+      ['permutation', 'permutation — exact/MC sign-flip test'],
       ['mcnemar', 'mcnemar — binary pass/fail contingency'],
       ['wilcoxon', 'wilcoxon — signed-rank test'],
     ],
   },
-  { key: 'alpha', label: 'Significance alpha (--alpha)', type: 'number', min: 0.001, step: 'any', placeholder: '0.05', hint: 'p-value threshold when stat-test is enabled.' },
+  { key: 'alpha', label: 'Significance alpha (--alpha)', type: 'number', min: 0.001, step: 'any', placeholder: '0.05', hint: 'p-value threshold when stat-test is enabled (0 < alpha < 0.5).' },
   { key: 'objectives', label: 'Multi-objective Pareto spec (--objectives)', placeholder: 'accuracy:max,latency_ms:min', hint: 'Comma-separated name:min|max pairs scored by dominated hypervolume.' },
-  { key: 'thresholdoutTol', label: 'Thresholdout tolerance (--thresholdout-tol)', type: 'number', min: 0.0001, step: 'any', placeholder: '0.04', hint: 'Gap tolerance before Thresholdout releases noisy holdout score.' },
-  { key: 'thresholdoutNoise', label: 'Thresholdout noise scale (--thresholdout-noise)', type: 'number', min: 0.0001, step: 'any', placeholder: '0.02', hint: 'Laplace noise scale for Thresholdout differential privacy.' },
+  { key: 'thresholdoutTol', label: 'Thresholdout tolerance (--thresholdout-tol)', type: 'number', min: 0.0001, step: 'any', placeholder: '0.02', hint: 'Gap tolerance before Thresholdout releases noisy holdout score.' },
+  { key: 'thresholdoutNoise', label: 'Thresholdout noise scale (--thresholdout-noise)', type: 'number', min: 0, step: 'any', placeholder: '0.01', hint: 'Laplace noise scale for Thresholdout differential privacy (0 disables noise).' },
 ]
 
 const SOTA_ERROR_FIELDS = new Set([

@@ -50,7 +50,7 @@ const repoRigObject = z.object({
   thresholdout: z.boolean().optional(),
   thresholdoutTol: z.number().positive().max(1000).optional(),
   thresholdoutNoise: z.number().nonnegative().max(1000).optional(),
-  statTest: z.enum(["bootstrap", "mcnemar", "wilcoxon"]).optional(),
+  statTest: z.enum(["bootstrap", "permutation", "mcnemar", "wilcoxon"]).optional(),
   alpha: z.number().gt(0).lt(0.5).optional(),
   raceEarlyStop: z.boolean().optional(),
   autoMinGain: z.boolean().optional(),
