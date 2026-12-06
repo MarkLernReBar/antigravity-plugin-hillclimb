@@ -24,17 +24,24 @@ _COMPILED_RE = re.compile(
 _ARCHIVE_FILE = "archive.json"
 
 
+def _norm_rel(path: str) -> str:
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
 def _is_locked_path(rel_path: str, locked: list[str]) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = _norm_rel(rel_path)
     for item in locked or []:
-        l_norm = item.replace("\\", "/").rstrip("/").lstrip("./")
-        if norm == l_norm or norm.startswith(l_norm + "/"):
+        l_norm = _norm_rel(item).rstrip("/")
+        if l_norm and (norm == l_norm or norm.startswith(l_norm + "/")):
             return True
     return False
 
 
 def _is_prod_file(rel_path: str, locked: list[str]) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = _norm_rel(rel_path)
     if not norm or norm.startswith(".hill-climb/") or norm.startswith(".git/"):
         return False
     if _is_locked_path(norm, locked):

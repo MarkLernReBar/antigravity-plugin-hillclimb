@@ -27,7 +27,11 @@ def parse_case_records(output_text: str) -> list[dict[str, Any]]:
             continue
         if not isinstance(obj, dict):
             continue
-        cid = obj.get("case_id") if obj.get("case_id") is not None else obj.get("case")
+        cid = None
+        for key in ("case_id", "case", "id"):
+            if obj.get(key) is not None:
+                cid = obj.get(key)
+                break
         if cid is None:
             continue
         case_id = str(cid).strip()

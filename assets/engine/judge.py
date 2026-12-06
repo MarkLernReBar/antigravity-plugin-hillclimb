@@ -350,15 +350,21 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
     prompt_ab = PAIRWISE_PROMPT.format(rubric=rubric_text, first_candidate=text_a, second_candidate=text_b)
     prompt_ba = PAIRWISE_PROMPT.format(rubric=rubric_text, first_candidate=text_b, second_candidate=text_a)
 
+    rounds = max(1, int(args.rounds))
+
     def eval_judge(name):
-        try:
-            r_ab = _run_single_judge(name, prompt_ab, paths_a + paths_b, models.get(name), args.timeout, panel_commands=panel_commands)
-            r_ba = _run_single_judge(name, prompt_ba, paths_b + paths_a, models.get(name), args.timeout, panel_commands=panel_commands)
-        except subprocess.TimeoutExpired:
-            return name, None, None
-        p_ab = _parse_pairwise_reply(r_ab.stdout) if r_ab.returncode == 0 else None
-        p_ba = _parse_pairwise_reply(r_ba.stdout) if r_ba.returncode == 0 else None
-        return name, p_ab, p_ba
+        round_results = []
+        for _ in range(rounds):
+            try:
+                r_ab = _run_single_judge(name, prompt_ab, paths_a + paths_b, models.get(name), args.timeout, panel_commands=panel_commands)
+                r_ba = _run_single_judge(name, prompt_ba, paths_b + paths_a, models.get(name), args.timeout, panel_commands=panel_commands)
+            except subprocess.TimeoutExpired:
+                round_results.append((None, None))
+                continue
+            p_ab = _parse_pairwise_reply(r_ab.stdout) if r_ab.returncode == 0 else None
+            p_ba = _parse_pairwise_reply(r_ba.stdout) if r_ba.returncode == 0 else None
+            round_results.append((p_ab, p_ba))
+        return name, round_results
 
     with ThreadPoolExecutor(max(1, len(panel))) as pool:
         outcomes = list(pool.map(eval_judge, panel))
@@ -374,34 +380,57 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
     win_scores_b = []
     margins = []
 
-    for name, p_ab, p_ba in outcomes:
+    for name, round_results in outcomes:
         w = float(weights.get(name, 1.0))
-        if p_ab is None or p_ba is None:
+        valid_rounds = [(p_ab, p_ba) for p_ab, p_ba in round_results if p_ab is not None and p_ba is not None]
+        if not valid_rounds:
             per_judge[name] = {"status": "error", "weight": w}
             continue
-        w_ab_raw = p_ab["winner"]
-        w_ba_raw = p_ba["winner"]
-        # Position bias: judge picked the same positional slot ("first" or "second") in both AB and BA orders!
-        if w_ab_raw in ("first", "second") and w_ab_raw == w_ba_raw:
+        biased_rounds = [
+            (p_ab["winner"], p_ba["winner"])
+            for p_ab, p_ba in valid_rounds
+            if p_ab["winner"] in ("first", "second") and p_ab["winner"] == p_ba["winner"]
+        ]
+        if len(biased_rounds) == len(valid_rounds):
             position_biased.append(name)
             per_judge[name] = {
                 "status": "position_biased",
-                "ab_winner": w_ab_raw,
-                "ba_winner": w_ba_raw,
+                "ab_winner": biased_rounds[-1][0],
+                "ba_winner": biased_rounds[-1][1],
                 "weight": w,
                 "effective_weight": 0.0,
             }
             continue
 
-        map_ab = {"first": "A", "second": "B", "a": "A", "b": "B", "tie": "tie"}.get(w_ab_raw, "tie")
-        map_ba = {"first": "B", "second": "A", "a": "A", "b": "B", "tie": "tie"}.get(w_ba_raw, "tie")
-        sa_vals = [v for v in (p_ab["score_first"], p_ba["score_second"]) if v is not None]
-        sb_vals = [v for v in (p_ab["score_second"], p_ba["score_first"]) if v is not None]
+        sa_vals = []
+        sb_vals = []
+        r_votes = {"A": 0, "B": 0, "tie": 0}
+        for p_ab, p_ba in valid_rounds:
+            w_ab_raw = p_ab["winner"]
+            w_ba_raw = p_ba["winner"]
+            if w_ab_raw in ("first", "second") and w_ab_raw == w_ba_raw:
+                continue
+            map_ab = {"first": "A", "second": "B", "a": "A", "b": "B", "tie": "tie"}.get(w_ab_raw, "tie")
+            map_ba = {"first": "B", "second": "A", "a": "A", "b": "B", "tie": "tie"}.get(w_ba_raw, "tie")
+            rsa = [v for v in (p_ab["score_first"], p_ba["score_second"]) if v is not None]
+            rsb = [v for v in (p_ab["score_second"], p_ba["score_first"]) if v is not None]
+            sa_vals.extend(rsa)
+            sb_vals.extend(rsb)
+            if map_ab == map_ba:
+                r_canon = map_ab
+            elif rsa and rsb:
+                ma, mb = sum(rsa) / len(rsa), sum(rsb) / len(rsb)
+                r_canon = "A" if ma > mb + 1e-9 else ("B" if mb > ma + 1e-9 else "tie")
+            else:
+                r_canon = "tie"
+            r_votes[r_canon] += 1
+
         score_a = (sum(sa_vals) / len(sa_vals)) if sa_vals else None
         score_b = (sum(sb_vals) / len(sb_vals)) if sb_vals else None
-
-        if map_ab == map_ba:
-            canon = map_ab
+        if r_votes["A"] > r_votes["B"]:
+            canon = "A"
+        elif r_votes["B"] > r_votes["A"]:
+            canon = "B"
         elif score_a is not None and score_b is not None:
             canon = "A" if score_a > score_b + 1e-9 else ("B" if score_b > score_a + 1e-9 else "tie")
         else:
@@ -421,6 +450,7 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
             "winner": canon,
             "score_a": round(score_a, 4) if score_a is not None else None,
             "score_b": round(score_b, 4) if score_b is not None else None,
+            "rounds_completed": sum(r_votes.values()),
             "weight": w,
             "effective_weight": w,
         }
@@ -441,6 +471,11 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
         spread_candidates.append(max(win_scores_a) - min(win_scores_a))
     elif winner == "B" and len(win_scores_b) >= 2:
         spread_candidates.append(max(win_scores_b) - min(win_scores_b))
+    elif winner == "tie":
+        if len(win_scores_b) >= 2:
+            spread_candidates.append(max(win_scores_b) - min(win_scores_b))
+        if len(win_scores_a) >= 2:
+            spread_candidates.append(max(win_scores_a) - min(win_scores_a))
     if len(margins) >= 2:
         spread_candidates.append(max(margins) - min(margins))
     spread = round(max(spread_candidates), 4) if spread_candidates else 0.0

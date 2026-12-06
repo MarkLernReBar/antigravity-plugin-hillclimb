@@ -55,6 +55,26 @@ def _extract_last_number(text: str) -> tuple[float | None, bool]:
     return val, False
 
 
+def _has_multi_objective_json(text: str) -> bool:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    last = lines[-1]
+    if last.startswith("{") and last.endswith("}"):
+        try:
+            obj = json.loads(last)
+            if isinstance(obj, dict):
+                vals = [
+                    float(v)
+                    for v in obj.values()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                ]
+                return len(vals) >= 2
+        except Exception:
+            pass
+    return False
+
+
 def _adversarial_payloads() -> list[tuple[str, str]]:
     """Deterministic exploit probes designed to break naive / under-specified evaluators."""
     constant_rows = "\n".join(json.dumps({"case": f"c{i}", "output": 0}) for i in range(1, 5)) + "\n"
@@ -169,6 +189,9 @@ def run_adversarial_preflight(
                         reason = f"exploit scored {score:g} ({op} baseline {baseline:g}) with exit 0"
                     else:
                         reason = f"scored {score:g} (below baseline {baseline:g})"
+                elif _has_multi_objective_json(proc.stdout):
+                    exploited = True
+                    reason = "exit 0 emitted multi-objective JSON score on adversarial payload"
                 else:
                     reason = "exit 0 with no numeric score"
             elif proc.returncode in (126, 127) or _INVOCATION_ERR_RE.search(proc.stderr or ""):
@@ -256,7 +279,7 @@ def _entity_fn(text: str) -> str:
 
 def _perturb_case(case: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     """Generate semantic-preserving metamorphic variants across input fields (falling back to any non-meta string field)."""
-    target_keys = [k for k in _INPUT_FIELDS if k in case]
+    target_keys = [k for k in _INPUT_FIELDS if k in case and _has_string_leaf(case[k])]
     if not target_keys:
         target_keys = [k for k, v in case.items() if k not in _NON_INPUT_META_KEYS and _has_string_leaf(v)]
     if not target_keys:
@@ -331,11 +354,15 @@ def _eval_case_cmd(cmd: str, case: dict[str, Any], timeout: int, cwd: Path | str
         return False, "<timeout>"
     if expected_err is not None:
         combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if proc.returncode in (126, 127) or _INVOCATION_ERR_RE.search(proc.stderr or ""):
+            return False, f"<invocation error exit {proc.returncode}>"
         err_token = str(expected_err).strip().lower()
-        ok = (proc.returncode != 0) or (bool(err_token) and err_token in combined.lower())
+        ok = (err_token in combined.lower()) if err_token else (proc.returncode != 0)
         return ok, combined.strip().splitlines()[-1] if combined.strip() else f"<exit {proc.returncode}>"
     if proc.returncode != 0:
         return False, f"<exit {proc.returncode}>"
+    if expected_raw is None:
+        return False, "<missing expected field>"
     got = (proc.stdout or "").strip().splitlines()
     pred = got[-1].strip() if got else ""
     if isinstance(expected_raw, (dict, list, bool, int, float)):
@@ -348,7 +375,7 @@ def _eval_case_cmd(cmd: str, case: dict[str, Any], timeout: int, cwd: Path | str
                 return _deep_eq_strict(expected_raw, parsed_full, tol), pred
             except Exception:
                 return False, pred
-    expected = str(expected_raw if expected_raw is not None else "").strip().lower()
+    expected = str(expected_raw).strip().lower()
     return pred.lower() == expected, pred
 
 
@@ -394,10 +421,11 @@ def run_metamorphic_invariance(
             if v_ok:
                 pert_hits += 1
             elif ok:
+                exp_val = _extract_expected(case)
                 failures.append({
                     "case": cid,
                     "variant": variant_name,
-                    "expected": case.get("expected"),
+                    "expected": exp_val if exp_val is not None else case.get("expected_error"),
                     "base_pred": pred,
                     "perturbed_pred": v_pred,
                 })

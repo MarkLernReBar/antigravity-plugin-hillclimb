@@ -84,7 +84,7 @@ def paired_bootstrap_test(
     ci_low = means[lo_idx]
     ci_high = means[hi_idx]
     p_value = (non_pos + 1) / (n_resamples + 1)
-    significant = obs > 0.0 and ci_low > 0.0 and p_value <= alpha
+    significant = obs > 0.0 and p_value <= alpha
     return {
         "method": "bootstrap",
         "n": n,

@@ -447,7 +447,7 @@ def run_final(kit: dict, args: argparse.Namespace) -> dict:
         payload["errors"].append("final guards failed: " + json.dumps(failed_guards))
         payload["code"] = EXIT_BASELINE
         return payload
-    if "expected" in kit["finalBaseline"] and not numbers_equal(result["score"], kit["finalBaseline"]["expected"]):
+    if args.candidate is None and args.results is None and "expected" in kit["finalBaseline"] and not numbers_equal(result["score"], kit["finalBaseline"]["expected"]):
         payload["errors"].append(
             f"final score {result['score']} does not match declared {kit['finalBaseline']['expected']}"
         )

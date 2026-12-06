@@ -22,16 +22,36 @@ function parseArgs(argv) {
     keyEnv: "HILLCLIMB_ATTEST_KEY",
     requireHoldout: false,
     json: false,
+    argErrors: [],
+  };
+  const VALUE_FLAGS = {
+    "--attestation": "attestation",
+    "--commit": "commit",
+    "--repo": "repo",
+    "--key-env": "keyEnv",
   };
   for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a === "--attestation" && argv[i + 1]) out.attestation = argv[++i];
-    else if (a === "--commit" && argv[i + 1]) out.commit = argv[++i];
-    else if (a === "--verify-tree") out.verifyTree = true;
-    else if (a === "--repo" && argv[i + 1]) out.repo = argv[++i];
-    else if (a === "--key-env" && argv[i + 1]) out.keyEnv = argv[++i];
-    else if (a === "--require-holdout") out.requireHoldout = true;
-    else if (a === "--json") out.json = true;
+    const raw = argv[i];
+    const eqIdx = raw.startsWith("--") ? raw.indexOf("=") : -1;
+    const flag = eqIdx > 0 ? raw.slice(0, eqIdx) : raw;
+    const inlineVal = eqIdx > 0 ? raw.slice(eqIdx + 1) : null;
+    if (flag === "--verify-tree" && inlineVal === null) {
+      out.verifyTree = true;
+    } else if (flag === "--require-holdout" && inlineVal === null) {
+      out.requireHoldout = true;
+    } else if (flag === "--json" && inlineVal === null) {
+      out.json = true;
+    } else if (Object.prototype.hasOwnProperty.call(VALUE_FLAGS, flag)) {
+      const val = inlineVal !== null ? inlineVal : argv[i + 1];
+      if (inlineVal === null) i += 1;
+      if (val === undefined || val === "" || (inlineVal === null && val.startsWith("--"))) {
+        out.argErrors.push(`Missing value for ${flag}`);
+      } else {
+        out[VALUE_FLAGS[flag]] = val;
+      }
+    } else {
+      out.argErrors.push(`Unknown argument: ${raw}`);
+    }
   }
   return out;
 }
@@ -97,6 +117,9 @@ function fail(reasons, asJson) {
 }
 
 const args = parseArgs(process.argv.slice(2));
+if (args.argErrors.length > 0) {
+  fail(args.argErrors, args.json);
+}
 if (!args.attestation || (!args.commit && !args.verifyTree)) {
   fail(["--attestation <file> and either --commit <sha> or --verify-tree are required"], args.json);
 }

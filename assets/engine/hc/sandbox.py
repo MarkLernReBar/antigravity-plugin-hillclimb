@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import io
 import json
 import math
 import os
+import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -118,14 +121,49 @@ def _readonly_mode(src: Path) -> int:
         return 0o444
 
 
+_PRIVATE_STATE_FILES = frozenset({
+    "card.json", "log.jsonl", "notes.md", "last.txt", "best.txt", "last-base.txt",
+    "noise-last.txt", "cases.jsonl", "archive.json", "pareto.json", "attestation.json",
+    "running.json", "running.log", "pending-tree", "candidate-cache.json",
+    ".val-scores.txt", "thresholdout-state.json",
+})
+
+
+def _referenced_hillclimb_paths(holdout_cmd: str) -> list[str]:
+    """Extract safe .hill-climb/... paths referenced in holdout_cmd (e.g. kit score.py or eval scripts)."""
+    if not holdout_cmd or ".hill-climb" not in holdout_cmd:
+        return []
+    found: list[str] = []
+    try:
+        tokens = shlex.split(holdout_cmd)
+    except ValueError:
+        tokens = re.findall(r"[^\s'\"`]+", holdout_cmd)
+    for tok in tokens:
+        cand = tok.split("=", 1)[-1] if "=" in tok and not tok.startswith(".hill-climb") else tok
+        cand = cand.replace("\\", "/").strip()
+        while cand.startswith("./"):
+            cand = cand[2:]
+        if not cand.startswith(".hill-climb/"):
+            continue
+        p = Path(cand)
+        if ".." in p.parts or p.name in _PRIVATE_STATE_FILES:
+            continue
+        if cand not in found:
+            found.append(cand)
+    return found
+
+
 def _stage_locked_paths(
     repo_root: Path,
     snap_dir: Path,
     extra_locked_paths: list[str] | None,
     holdout_cmd: str = "",
 ) -> list[Path]:
-    """Copy locked non-git-tracked paths (and referenced kitcore.py) read-only into snap_dir."""
+    """Copy locked non-git-tracked paths (and referenced kit/eval scripts) read-only into snap_dir."""
     paths_to_stage = list(extra_locked_paths or [])
+    for ref in _referenced_hillclimb_paths(holdout_cmd):
+        if ref not in paths_to_stage:
+            paths_to_stage.append(ref)
     kits_dir = repo_root / ".hill-climb" / "kits"
     if (kits_dir / "kitcore.py").is_file() and (
         ".hill-climb/kits" in holdout_cmd
@@ -167,27 +205,41 @@ def _stage_locked_paths(
                 pass
             staged_files.append(dst)
         elif src.is_dir():
-            for child in src.rglob("*"):
-                if "__pycache__" in child.parts or child.name.endswith(".pyc"):
-                    continue
-                if child.is_symlink():
-                    try:
-                        child.resolve().relative_to(root_res)
-                    except ValueError:
+            rel_parts = Path(rel).parts
+            explicit_hc = ".hill-climb" in rel_parts
+            for dirpath, dirnames, filenames in os.walk(src):
+                kept_dirs = []
+                for d in sorted(dirnames):
+                    if d in (".git", "__pycache__"):
                         continue
-                if not child.is_file():
-                    continue
-                sub_rel = child.relative_to(src)
-                target = dst / sub_rel
-                if target.exists():
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(child, target)
-                try:
-                    os.chmod(target, _readonly_mode(child))
-                except OSError:
-                    pass
-                staged_files.append(target)
+                    if d == ".hill-climb" and not explicit_hc:
+                        continue
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
+                for fname in sorted(filenames):
+                    if fname.endswith(".pyc"):
+                        continue
+                    if explicit_hc and fname in _PRIVATE_STATE_FILES:
+                        continue
+                    child = Path(dirpath) / fname
+                    if child.is_symlink():
+                        try:
+                            child.resolve().relative_to(root_res)
+                        except ValueError:
+                            continue
+                    if not child.is_file():
+                        continue
+                    sub_rel = child.relative_to(src)
+                    target = dst / sub_rel
+                    if target.exists():
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(child, target)
+                    try:
+                        os.chmod(target, _readonly_mode(child))
+                    except OSError:
+                        pass
+                    staged_files.append(target)
     return staged_files
 
 
@@ -257,7 +309,12 @@ def run_sandboxed_holdout(
                 diag = _sanitize_stderr_tail(proc.stderr)
                 suffix = f": {diag}" if diag else ""
                 raise SandboxError(f"Sandboxed holdout exited {proc.returncode}{suffix}")
-            raw_score = float(parse_score(proc.stdout))
+            try:
+                params = list(inspect.signature(parse_score).parameters.values())
+                accepts_two = len(params) >= 2 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+            except (TypeError, ValueError):
+                accepts_two = False
+            raw_score = float(parse_score(proc.stdout, proc.stderr) if accepts_two else parse_score(proc.stdout))
         finally:
             for sf in staged_files:
                 try:
