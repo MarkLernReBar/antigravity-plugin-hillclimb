@@ -359,7 +359,7 @@ async function main(): Promise<number> {
         const activeRepo = ensureRepo();
         const project = activeRepo.resolveProjectId(str(options.project), str(options.dir));
         const dir = str(options.dir) ?? activeRepo.getProject(project)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 50, includeNotes: false }) : null;
+        const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 50, includeNotes: false, bypassCache: true }) : null;
         if (scanned) {
           createAutoTracker(activeRepo).syncTelemetryAndMemory(project, scanned.climbs);
         }

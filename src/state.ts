@@ -1780,6 +1780,9 @@ export function summarize(files: ClimbFiles, recentLimit = 15, now = Date.now())
       : rows
           .slice(lastHoldoutRowIdx + 1)
           .filter((row) => (row.kind === "step" && row.result === "kept") || row.kind === "relock").length;
+  const relockAfterLastHoldout =
+    lastHoldoutRowIdx >= 0 && rows.slice(lastHoldoutRowIdx + 1).some((row) => row.kind === "relock");
+  const hasHoldoutConfigured = typeof card.holdout === "string" && card.holdout !== "";
   const holdoutTargetMet: boolean | null =
     holdoutTarget === null
       ? null
@@ -1788,7 +1791,9 @@ export function summarize(files: ClimbFiles, recentLimit = 15, now = Date.now())
         (card.direction === "max"
           ? holdouts[holdouts.length - 1]!.score >= holdoutTarget
           : holdouts[holdouts.length - 1]!.score <= holdoutTarget);
+  const staleRelockBlocksBar = hasHoldoutConfigured && !card.holdout_once && relockAfterLastHoldout;
   const reached =
+    !staleRelockBlocksBar &&
     (card.target !== null || holdoutTarget !== null) &&
     (card.target === null || devTargetReached) &&
     (holdoutTarget === null || holdoutTargetMet === true);
@@ -1875,6 +1880,7 @@ export function summarize(files: ClimbFiles, recentLimit = 15, now = Date.now())
       holdoutTarget === null &&
       Math.abs(v0Base) > 1e-9 &&
       Math.abs(h0) > 1e-9 &&
+      Math.max(Math.abs(v0Base), Math.abs(h0)) > 1 &&
       v0Base * h0 > 0 &&
       Math.max(Math.abs(v0Base), Math.abs(h0)) / Math.min(Math.abs(v0Base), Math.abs(h0)) >= 1.5;
     const isScaleNormalized = isTargetNormalized || isBaselineNormalized;

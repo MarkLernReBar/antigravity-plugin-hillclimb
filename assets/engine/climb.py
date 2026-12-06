@@ -2287,6 +2287,7 @@ def _split_scale_info(card, holdouts):
         and isinstance(h0, (int, float))
         and abs(float(v0)) > 1e-9
         and abs(float(h0)) > 1e-9
+        and max(abs(float(v0)), abs(float(h0))) > 1.0
         and (float(v0) * float(h0) > 0)
     ):
         ratio_mag = max(abs(float(v0)), abs(float(h0))) / min(abs(float(v0)), abs(float(h0)))

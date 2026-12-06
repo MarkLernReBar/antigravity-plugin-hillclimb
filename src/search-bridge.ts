@@ -925,7 +925,7 @@ function repoRecipe(args: {
   ].join(" ");
 
   const runDir = `.hill-climb/${name}`;
-  const verifier = `python3 ${shellQuote(climb)} holdout --why ${shellQuote(`outcome ${outcome.key} v${outcome.version}`)}`;
+  const verifier = `python3 ${shellQuote(climb)} holdout ${shellQuote(name)} --why ${shellQuote(`outcome ${outcome.key} v${outcome.version}`)}`;
   const activation = [
     "set -eu",
     `# climb.py init for ${binding.id} (${binding.digest.slice(0, 12)})`,
@@ -940,7 +940,7 @@ function repoRecipe(args: {
     `  ${init}`,
     "fi",
   ].join("\n");
-  const argv = ["python3", climb, "holdout", "--why", `outcome ${outcome.key} v${outcome.version}`];
+  const argv = ["python3", climb, "holdout", name, "--why", `outcome ${outcome.key} v${outcome.version}`];
   const proof = receiptCommand({
     engine: "repo",
     runId: binding.id,
@@ -1502,7 +1502,14 @@ export async function readWith(files: FilePort, input: ReadInput): Promise<Bridg
   const target = marker.rig.target;
   const holdoutTarget =
     marker.rig.engine === "repo" && marker.rig.holdoutTarget !== undefined ? marker.rig.holdoutTarget : target;
-  const direction = marker.rig.engine === "repo" ? marker.rig.direction : marker.rig.higherIsBetter ? "max" : "min";
+  const direction =
+    marker.rig.engine === "repo"
+      ? marker.rig.objectives !== undefined
+        ? "max"
+        : marker.rig.direction
+      : marker.rig.higherIsBetter
+        ? "max"
+        : "min";
   const judged: Array<[string, number | null, number]> =
     marker.rig.engine === "repo"
       ? [
@@ -1643,7 +1650,7 @@ interface LiveState {
 
 function reaches(best: number | null, target: number, rig: Rig): boolean {
   if (best === null || !Number.isFinite(target)) return false;
-  const higher = rig.engine === "repo" ? rig.direction === "max" : rig.higherIsBetter;
+  const higher = rig.engine === "repo" ? (rig.objectives !== undefined ? true : rig.direction === "max") : rig.higherIsBetter;
   return higher ? best >= target : best <= target;
 }
 

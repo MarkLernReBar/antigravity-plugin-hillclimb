@@ -135,7 +135,7 @@ export function startLoopbackServer(
         const track = url.searchParams.get("track") ?? "main";
         const memoryQuery = url.searchParams.get("memoryQuery") ?? url.searchParams.get("q") ?? undefined;
         const dir = repo.getProject(projectId)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir) : null;
+        const scanned = dir ? scanProjectClimbs(dir, { bypassCache: true }) : null;
         if (scanned) {
           createAutoTracker(repo).syncTelemetryAndMemory(projectId, scanned.climbs);
         }
@@ -165,7 +165,7 @@ export function startLoopbackServer(
         const body = await readJsonBody(req);
         if (typeof body.template === "string") {
           const dir = repo.getProject(projectId)?.directory ?? null;
-          const scanned = dir ? scanProjectClimbs(dir) : null;
+          const scanned = dir ? scanProjectClimbs(dir, { bypassCache: true }) : null;
           const gen = generateArtifactFromTemplate(repo, projectId, {
             template: body.template as ArtifactTemplateId,
             title: typeof body.title === "string" ? body.title : undefined,
@@ -195,7 +195,7 @@ export function startLoopbackServer(
       if (method === "GET" && resource === "export") {
         const format = url.searchParams.get("format") === "markdown" ? "markdown" : "html";
         const dir = repo.getProject(projectId)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir) : null;
+        const scanned = dir ? scanProjectClimbs(dir, { bypassCache: true }) : null;
         const out = exportShareableReport(repo, projectId, {
           format,
           track: url.searchParams.get("track") ?? "main",

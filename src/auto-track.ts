@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { LiveData } from "./view-props.js";
 import type { Outcome, Tree } from "./model.js";
@@ -250,6 +252,9 @@ function climbMeetsTargetWithGain(climb: ScannedClimb): boolean {
   if (climb.health?.overfitWarning || climb.health?.lowTransferWarning) return false;
   if (climb.health?.holdoutPlateauWarning || climb.health?.gapWideningWarning) return false;
   if (climb.vaultStatus?.enabled && (climb.keptSinceHoldout ?? 0) > 0) return false;
+  if (climb.holdout && (climb.relockCount ?? 0) > 0 && (climb.keptSinceHoldout ?? 0) > 0) {
+    return false;
+  }
   if (climb.best === null) return false;
   const targetMet =
     climb.target === null
@@ -980,9 +985,51 @@ export function createAutoTracker(repo: Repository) {
       } catch {
         // telemetry file absent or unreadable
       }
+      let fullRows: Array<{
+        kind: string;
+        step?: number | null;
+        result?: string | null;
+        score?: number | null;
+        visible?: number | null;
+        idea?: string | null;
+        why?: string | null;
+        files?: string[];
+        holdoutMode?: string | null;
+        values?: Record<string, number> | null;
+      }> = climb.rows;
+      try {
+        const logPath = join(climb.directory, ".hill-climb", climb.name, "log.jsonl");
+        if (existsSync(logPath)) {
+          const parsed: typeof fullRows = [];
+          for (const line of readFileSync(logPath, "utf8").split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              const obj = JSON.parse(trimmed) as Record<string, unknown>;
+              parsed.push({
+                kind: String(obj.kind ?? ""),
+                step: typeof obj.step === "number" ? obj.step : null,
+                result: typeof obj.result === "string" ? obj.result : null,
+                score: typeof obj.score === "number" && Number.isFinite(obj.score) ? obj.score : null,
+                visible: typeof obj.visible === "number" && Number.isFinite(obj.visible) ? obj.visible : null,
+                idea: typeof obj.idea === "string" ? obj.idea : null,
+                why: typeof obj.why === "string" ? obj.why : null,
+                files: Array.isArray(obj.files) ? obj.files.filter((f): f is string => typeof f === "string") : [],
+                holdoutMode: typeof obj.holdout_mode === "string" ? obj.holdout_mode : null,
+                values: obj.values && typeof obj.values === "object" ? (obj.values as Record<string, number>) : null,
+              });
+            } catch {
+              // skip malformed line
+            }
+          }
+          if (parsed.length > 0) fullRows = parsed;
+        }
+      } catch {
+        // fall back to climb.rows
+      }
       const holdoutIndices: number[] = [];
-      for (let i = 0; i < climb.rows.length; i += 1) {
-        const r = climb.rows[i];
+      for (let i = 0; i < fullRows.length; i += 1) {
+        const r = fullRows[i];
         if (r && r.kind === "holdout" && typeof r.score === "number" && Number.isFinite(r.score)) {
           holdoutIndices.push(i);
         }
@@ -990,7 +1037,7 @@ export function createAutoTracker(repo: Repository) {
       if (holdoutIndices.length < 2) continue;
       const isMin = climb.direction === "min";
       const gainOf = (next: number, prev: number) => (isMin ? prev - next : next - prev);
-      const firstHoRow = climb.rows[holdoutIndices[0]!]!;
+      const firstHoRow = fullRows[holdoutIndices[0]!]!;
       const hBase = firstHoRow.score!;
       const vBase =
         typeof firstHoRow.visible === "number" && Number.isFinite(firstHoRow.visible)
@@ -1016,6 +1063,7 @@ export function createAutoTracker(repo: Repository) {
         vBase !== null &&
         Math.abs(vBase) > 1e-9 &&
         Math.abs(hBase) > 1e-9 &&
+        Math.max(Math.abs(vBase), Math.abs(hBase)) > 1 &&
         vBase * hBase > 0 &&
         Math.max(Math.abs(vBase), Math.abs(hBase)) / Math.min(Math.abs(vBase), Math.abs(hBase)) >= 1.5
       ) {
@@ -1026,16 +1074,20 @@ export function createAutoTracker(repo: Repository) {
         Boolean(climb.objectives && climb.objectives.length > 0) &&
         devSpan === null &&
         holdoutIndices.some((idx) => {
-          const hr = climb.rows[idx] as unknown as Record<string, unknown>;
-          return hr.holdout_mode !== "hypervolume" && !hr.values;
+          const hr = fullRows[idx];
+          return hr?.holdoutMode !== "hypervolume" && !hr?.values;
         });
       if (isIncommensurableMo) continue;
 
       for (let h = 1; h < holdoutIndices.length; h += 1) {
         const prevIdx = holdoutIndices[h - 1]!;
         const curIdx = holdoutIndices[h]!;
-        const prevHo = climb.rows[prevIdx]!;
-        const curHo = climb.rows[curIdx]!;
+        const windowRows = fullRows.slice(prevIdx + 1, curIdx);
+        if (windowRows.some((r) => r.kind === "relock")) {
+          continue;
+        }
+        const prevHo = fullRows[prevIdx]!;
+        const curHo = fullRows[curIdx]!;
         const h0 = prevHo.score!;
         const h1 = curHo.score!;
         const hoDelta = Number(gainOf(h1, h0).toFixed(6));
@@ -1052,9 +1104,7 @@ export function createAutoTracker(repo: Repository) {
               ? climb.best
               : null;
         const devDelta = v0 !== null && v1 !== null ? Number(gainOf(v1, v0).toFixed(6)) : 0;
-        const keptInWindow = climb.rows
-          .slice(prevIdx + 1, curIdx)
-          .filter((r) => r.kind === "step" && r.result === "kept");
+        const keptInWindow = windowRows.filter((r) => r.kind === "step" && r.result === "kept");
         if (keptInWindow.length === 0) {
           continue;
         }

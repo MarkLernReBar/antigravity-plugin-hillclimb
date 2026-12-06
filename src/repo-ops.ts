@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
@@ -414,6 +415,7 @@ export function getClimbStatus(repoPath: string, name?: string, last = 15) {
   const vaultStatus = readVaultStatus(
     state.card as unknown as Record<string, unknown>,
     state.rows as unknown as Array<Record<string, unknown>>,
+    climbDir,
   );
   const attestation = readAttestationSummary(climbDir);
   const enrichedSummary = {
@@ -560,6 +562,7 @@ export function getClimbCard(repoPath: string, name?: string) {
       vaultStatus: readVaultStatus(
         card as unknown as Record<string, unknown>,
         state.rows as unknown as Array<Record<string, unknown>>,
+        climbDir,
       ),
       attestation: readAttestationSummary(climbDir),
     },
@@ -649,7 +652,10 @@ export interface ScannedClimbRow {
     sufficient?: boolean;
     significant?: boolean;
     n?: number | null;
+    ciLow?: number | null;
+    ciHigh?: number | null;
   } | null;
+  holdoutMode?: string | null;
   earlyStopped?: boolean;
   runsSaved?: number | null;
   simpler?: boolean;
@@ -965,13 +971,24 @@ function readAttestationSummary(climbDir: string): ScannedAttestationSummary | n
   }
 }
 
-function readVaultStatus(card: Record<string, unknown>, rawRows: Array<Record<string, unknown>>): ScannedVaultStatus | null {
-  const vaultPath = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0 ? card.holdout_vault.trim() : null;
-  const explicitVault = vaultPath !== null;
+function readVaultStatus(
+  card: Record<string, unknown>,
+  rawRows: Array<Record<string, unknown>>,
+  climbDir?: string,
+): ScannedVaultStatus | null {
+  const explicitPath = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0 ? card.holdout_vault.trim() : null;
   const budget = typeof card.holdout_budget === "number" && Number.isFinite(card.holdout_budget) ? card.holdout_budget : null;
-  const enabled = explicitVault || budget !== null;
+  const enabled = explicitPath !== null || budget !== null;
   const thresholdout = card.thresholdout === true;
   if (!enabled && !thresholdout) return null;
+  let vaultPath = explicitPath;
+  if (!vaultPath && budget !== null && climbDir && typeof card.name === "string" && card.name.trim()) {
+    const repoRoot = dirname(dirname(climbDir));
+    const realRoot = safeRealpath(repoRoot) ?? resolve(repoRoot);
+    const repoHash = createHash("sha256").update(realRoot, "utf8").digest("hex").slice(0, 12);
+    const vaultBase = process.env.HILL_CLIMB_VAULT?.trim() || join(homedir(), ".hill-climb-vault");
+    vaultPath = join(vaultBase, repoHash, card.name.trim());
+  }
   let queriesUsed: number | null = null;
   if (vaultPath) {
     try {
@@ -1333,8 +1350,9 @@ function readRaceLanes(climbDir: string, card: ClimbCard, nowMs: number): Scanne
       const valScore = typeof raw.val_score === "number" && Number.isFinite(raw.val_score) ? raw.val_score : null;
       const delta = score !== null ? Math.round((score - best) * 1e6) / 1e6 : null;
       const guardsOk = typeof raw.guards_ok === "boolean" ? raw.guards_ok : null;
-      const isMultiObjective = Array.isArray(card.objectives) && card.objectives.length >= 2;
-      const beatsBest = isMultiObjective
+      const isMultiObjectiveDev =
+        Array.isArray(card.objectives) && card.objectives.length >= 2 && (!card.select_on || card.select_on === "dev");
+      const beatsBest = isMultiObjectiveDev
         ? raw.beats_best === true && guardsOk !== false
         : score !== null &&
           guardsOk !== false &&
@@ -1743,8 +1761,11 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
                       sufficient: typeof r.stat_test.sufficient === "boolean" ? r.stat_test.sufficient : undefined,
                       significant: typeof r.stat_test.significant === "boolean" ? r.stat_test.significant : undefined,
                       n: typeof r.stat_test.n === "number" && Number.isFinite(r.stat_test.n) ? r.stat_test.n : null,
+                      ciLow: typeof r.stat_test.ci_low === "number" && Number.isFinite(r.stat_test.ci_low) ? r.stat_test.ci_low : null,
+                      ciHigh: typeof r.stat_test.ci_high === "number" && Number.isFinite(r.stat_test.ci_high) ? r.stat_test.ci_high : null,
                     }
                   : null,
+              holdoutMode: typeof r.holdout_mode === "string" ? r.holdout_mode : null,
               earlyStopped: r.early_stopped === true,
               runsSaved: typeof r.runs_saved === "number" && Number.isFinite(r.runs_saved) ? r.runs_saved : null,
               simpler: r.simpler === true,
@@ -1861,7 +1882,7 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         paretoFront: readParetoFront(climbDir),
         archiveSummary: readArchiveSummary(climbDir, card.direction),
         telemetrySummary: readTelemetrySummary(climbDir),
-        vaultStatus: readVaultStatus(card as unknown as Record<string, unknown>, allRows as unknown as Array<Record<string, unknown>>),
+        vaultStatus: readVaultStatus(card as unknown as Record<string, unknown>, allRows as unknown as Array<Record<string, unknown>>, climbDir),
         attestation: readAttestationSummary(climbDir),
         statTest: typeof card.stat_test === "string" && card.stat_test.trim() ? card.stat_test.trim() : null,
         alpha: typeof card.alpha === "number" && Number.isFinite(card.alpha) ? card.alpha : null,
