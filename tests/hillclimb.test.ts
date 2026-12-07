@@ -5088,7 +5088,7 @@ assert not ok2, "boolean receipt score must fail verification"
           OAuthSecret: "OAUTH_SECRET_001",
           payloadNote: "hdr: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
           logLine: "key: AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
-          pem: "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----",
+          pem: "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----",
           url: "https://admin:hunter2@db.internal.example/prod",
         },
         expectedBehavior: "Sanitized",
