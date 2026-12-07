@@ -146,16 +146,6 @@ function summarizeRows(rows: CaseTelemetryRow[]): {
       clusterCounts.set(label, (clusterCounts.get(label) ?? 0) + 1);
     }
   }
-  if (clusterCounts.size === 0) {
-    for (const r of rows) {
-      if (r.errorClass) {
-        const set = clusterCases.get(r.errorClass) ?? new Set<string>();
-        set.add(r.caseId);
-        clusterCases.set(r.errorClass, set);
-        clusterCounts.set(r.errorClass, (clusterCounts.get(r.errorClass) ?? 0) + 1);
-      }
-    }
-  }
 
   const failureClusters: FailureCluster[] = [...clusterCounts.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))

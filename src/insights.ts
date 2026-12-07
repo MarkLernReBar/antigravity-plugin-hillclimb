@@ -93,7 +93,8 @@ export function computeInsights(
   projectId: string,
   opts?: { days?: number; track?: string; scannedClimbs?: ScannedProjectClimbs | null; memoryQuery?: string },
 ): ProjectInsights {
-  const days = Math.min(Math.max(Math.floor(opts?.days ?? 30), 1), 365);
+  const rawDays = typeof opts?.days === "number" && Number.isFinite(opts.days) ? opts.days : 30;
+  const days = Math.min(Math.max(Math.floor(rawDays), 1), 365);
   const track = opts?.track ?? "main";
   const now = new Date();
   const cutoffMs = now.getTime() - days * 86_400_000;

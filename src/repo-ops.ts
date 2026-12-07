@@ -942,11 +942,6 @@ function readTelemetrySummary(climbDir: string): ScannedTelemetrySummary | null 
     for (const r of rows.filter((x) => x.step === latestStep)) {
       addFailure(r);
     }
-    if (cCounts.size === 0) {
-      for (const r of rows) {
-        if (r.errorClass) addFailure(r);
-      }
-    }
     const failureClusters = [...cCounts.entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, 8)

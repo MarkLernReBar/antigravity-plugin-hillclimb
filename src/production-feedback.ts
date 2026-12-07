@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Repository } from "./repository.js";
 import { redactSecrets } from "./state.js";
@@ -96,16 +96,27 @@ export function ingestProductionFailure(
     throw new Error(`Outcome ${failure.outcomeKey} not found in project ${failure.project}`);
   }
   const version = outcomeNode.version;
+  const knownCriteria = new Set(outcomeNode.criteria.map((c) => c.id));
   const criterionIds =
     failure.criterionIds && failure.criterionIds.length > 0
       ? failure.criterionIds
       : outcomeNode.criteria.map((c) => c.id);
+  const unknownCriteria = criterionIds.filter((id) => !knownCriteria.has(id));
+  if (unknownCriteria.length > 0) {
+    throw new Error(`criterion ${unknownCriteria.join(", ")} is not in ${failure.outcomeKey} v${version}`);
+  }
+  const treeNow = repo.read(failure.project);
+  if (!treeNow.tracks.some((t) => t.name === track)) {
+    throw new Error(`unknown track ${track}`);
+  }
 
   const safeOutcome = safeSegment(failure.outcomeKey, "outcome");
   const safeTrace = safeSegment(failure.traceId, "trace");
   const regressionsDir = join(projectDir, ".hill-climb", "regressions", safeOutcome);
   mkdirSync(regressionsDir, { recursive: true });
   const fixturePath = join(regressionsDir, `${safeTrace}.json`);
+  const existedBefore = existsSync(fixturePath);
+  const previousContent = existedBefore ? readFileSync(fixturePath, "utf8") : null;
 
   const fixturePayload = {
     schema: "hc-regression-fixture/1",
@@ -156,7 +167,11 @@ export function ingestProductionFailure(
     );
   } catch (err) {
     try {
-      rmSync(fixturePath, { force: true });
+      if (existedBefore && previousContent !== null) {
+        writeFileSync(fixturePath, previousContent, { encoding: "utf8", mode: 0o600 });
+      } else if (!existedBefore) {
+        rmSync(fixturePath, { force: true });
+      }
     } catch {
       // ignore cleanup error
     }

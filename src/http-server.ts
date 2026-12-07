@@ -131,7 +131,16 @@ export function startLoopbackServer(
       }
 
       if (method === "GET" && resource === "insights") {
-        const days = Number(url.searchParams.get("days") ?? "30");
+        const rawDays = url.searchParams.get("days");
+        let days = 30;
+        if (rawDays !== null) {
+          const parsedDays = Number(rawDays);
+          if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 365) {
+            sendJson(res, 400, { error: "invalid_days", message: "days must be an integer between 1 and 365" });
+            return;
+          }
+          days = parsedDays;
+        }
         const track = url.searchParams.get("track") ?? "main";
         const memoryQuery = url.searchParams.get("memoryQuery") ?? url.searchParams.get("q") ?? undefined;
         const dir = repo.getProject(projectId)?.directory ?? null;
@@ -166,16 +175,20 @@ export function startLoopbackServer(
         if (typeof body.template === "string") {
           const dir = repo.getProject(projectId)?.directory ?? null;
           const scanned = dir ? scanProjectClimbs(dir, { bypassCache: true }) : null;
-          const gen = generateArtifactFromTemplate(repo, projectId, {
-            template: body.template as ArtifactTemplateId,
-            title: typeof body.title === "string" ? body.title : undefined,
-            folder: typeof body.folder === "string" ? body.folder : undefined,
-            releaseName: typeof body.releaseName === "string" ? body.releaseName : undefined,
-            scannedClimbs: scanned,
-            actor: "rest-api",
-            save: true,
-          });
-          sendJson(res, 201, { artifact: gen.saved });
+          try {
+            const gen = generateArtifactFromTemplate(repo, projectId, {
+              template: body.template as ArtifactTemplateId,
+              title: typeof body.title === "string" ? body.title : undefined,
+              folder: typeof body.folder === "string" ? body.folder : undefined,
+              releaseName: typeof body.releaseName === "string" ? body.releaseName : undefined,
+              scannedClimbs: scanned,
+              actor: "rest-api",
+              save: true,
+            });
+            sendJson(res, 201, { artifact: gen.saved });
+          } catch (err) {
+            sendJson(res, 400, { error: "invalid_template", message: err instanceof Error ? err.message : String(err) });
+          }
           return;
         }
         const saved = repo.saveArtifact(projectId, {

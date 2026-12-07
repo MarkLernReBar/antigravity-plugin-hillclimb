@@ -73,6 +73,13 @@ export type BridgeErrorCode =
   | "bad_paired"
   | "bad_objectives"
   | "bad_stat_test"
+  | "bad_select_on"
+  | "bad_holdout_target"
+  | "bad_holdout_budget"
+  | "bad_alpha"
+  | "bad_thresholdout_tol"
+  | "bad_thresholdout_noise"
+  | "bad_name"
   | "missing_rig";
 
 export class BridgeError extends Error {
@@ -695,20 +702,14 @@ export function parseRigBlock(body: string): Rig | null {
       paired: bool("paired"),
       hard: bool("hard"),
       val: one("val"),
-      selectOn: ((): RepoRig["selectOn"] => {
-        const s = one("selectOn");
-        return s === "dev" || s === "val" || s === "min" ? s : undefined;
-      })(),
+      selectOn: one("selectOn") as RepoRig["selectOn"],
       holdoutTarget: num("holdoutTarget"),
       holdoutVault: one("holdoutVault"),
       holdoutBudget: num("holdoutBudget"),
       thresholdout: bool("thresholdout"),
       thresholdoutTol: num("thresholdoutTol"),
       thresholdoutNoise: num("thresholdoutNoise"),
-      statTest: ((): RepoRig["statTest"] => {
-        const s = one("statTest");
-        return s === "bootstrap" || s === "permutation" || s === "mcnemar" || s === "wilcoxon" ? s : undefined;
-      })(),
+      statTest: one("statTest") as RepoRig["statTest"],
       alpha: num("alpha"),
       raceEarlyStop: bool("raceEarlyStop"),
       autoMinGain: bool("autoMinGain"),
@@ -763,6 +764,10 @@ function climberOf(name: string | undefined, tuner: string | undefined, features
   });
 }
 
+export function validateRig(outcome: Outcome, rig: Rig): void {
+  validate(outcome, rig);
+}
+
 function validate(outcome: Outcome, rig: Rig): void {
   if (outcome.criteria.length === 0) {
     throw new BridgeError("bad_criterion", `${outcome.key} has no criteria, so there is nothing to score`);
@@ -794,11 +799,35 @@ function validate(outcome: Outcome, rig: Rig): void {
       throw new BridgeError("bad_preflight", "rig.preflight must name a command that verifies the check, or be omitted");
     }
     const sel = rig.selectOn ?? "dev";
+    if (sel !== "dev" && sel !== "val" && sel !== "min") {
+      throw new BridgeError("bad_select_on", `rig.selectOn must be dev, val, or min, got ${JSON.stringify(rig.selectOn)}`);
+    }
     if ((sel === "val" || sel === "min") && (!rig.val || rig.val.trim() === "")) {
       throw new BridgeError("missing_val", `rig.selectOn "${sel}" requires rig.val`);
     }
     if (rig.paired && sel !== "dev") {
       throw new BridgeError("bad_paired", 'rig.paired is only supported with rig.selectOn "dev"');
+    }
+    if (rig.holdoutTarget !== undefined && !Number.isFinite(rig.holdoutTarget)) {
+      throw new BridgeError("bad_holdout_target", `rig.holdoutTarget must be a finite number, got ${JSON.stringify(rig.holdoutTarget)}`);
+    }
+    if (rig.holdoutBudget !== undefined && (!Number.isSafeInteger(rig.holdoutBudget) || rig.holdoutBudget < 1 || rig.holdoutBudget > 1000)) {
+      throw new BridgeError("bad_holdout_budget", `rig.holdoutBudget must be a positive integer between 1 and 1000, got ${JSON.stringify(rig.holdoutBudget)}`);
+    }
+    if (rig.statTest !== undefined && !["bootstrap", "permutation", "mcnemar", "wilcoxon"].includes(rig.statTest)) {
+      throw new BridgeError("bad_stat_test", `rig.statTest must be bootstrap, permutation, mcnemar, or wilcoxon, got ${JSON.stringify(rig.statTest)}`);
+    }
+    if (rig.alpha !== undefined && (!Number.isFinite(rig.alpha) || rig.alpha <= 0 || rig.alpha >= 1)) {
+      throw new BridgeError("bad_alpha", `rig.alpha must be strictly between 0 and 1, got ${JSON.stringify(rig.alpha)}`);
+    }
+    if (rig.thresholdoutTol !== undefined && (!Number.isFinite(rig.thresholdoutTol) || rig.thresholdoutTol < 0)) {
+      throw new BridgeError("bad_thresholdout_tol", `rig.thresholdoutTol must be a finite number >= 0, got ${JSON.stringify(rig.thresholdoutTol)}`);
+    }
+    if (rig.thresholdoutNoise !== undefined && (!Number.isFinite(rig.thresholdoutNoise) || rig.thresholdoutNoise < 0)) {
+      throw new BridgeError("bad_thresholdout_noise", `rig.thresholdoutNoise must be a finite number >= 0, got ${JSON.stringify(rig.thresholdoutNoise)}`);
+    }
+    if (rig.name !== undefined && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(rig.name)) {
+      throw new BridgeError("bad_name", "climb name must be lowercase letters, digits and dashes, at most 41 characters");
     }
     if (rig.objectives !== undefined) {
       const parts = rig.objectives.split(",").map((s) => s.trim()).filter(Boolean);
@@ -958,7 +987,8 @@ function repoRecipe(args: {
   ].join(" ");
 
   const runDir = `.hill-climb/${name}`;
-  const verifier = `python3 ${shellQuote(climb)} holdout ${shellQuote(name)} --why ${shellQuote(`outcome ${outcome.key} v${outcome.version}`)}`;
+  const hasVault = Boolean(rig.holdoutVault || rig.holdoutBudget !== undefined);
+  const verifier = `python3 ${shellQuote(climb)} holdout ${shellQuote(name)} --why ${shellQuote(`outcome ${outcome.key} v${outcome.version}`)}${hasVault ? " --reuse-verified" : ""}`;
   const activation = [
     "set -eu",
     `# climb.py init for ${binding.id} (${binding.digest.slice(0, 12)})`,
@@ -973,7 +1003,15 @@ function repoRecipe(args: {
     `  ${init}`,
     "fi",
   ].join("\n");
-  const argv = ["python3", climb, "holdout", name, "--why", `outcome ${outcome.key} v${outcome.version}`];
+  const argv = [
+    "python3",
+    climb,
+    "holdout",
+    name,
+    "--why",
+    `outcome ${outcome.key} v${outcome.version}`,
+    ...(hasVault ? ["--reuse-verified"] : []),
+  ];
   const proof = receiptCommand({
     engine: "repo",
     runId: binding.id,
@@ -1865,22 +1903,26 @@ async function readRepo(files: FilePort, root: string, marker: Marker): Promise<
       }
     }
   }
+  const relockCount = rows.filter((r) => r.kind === "relock").length;
   const reached =
     lastHoldout !== null &&
     lastVisible !== null &&
     lastVisible === card.best.score &&
-    editsSinceHoldout === 0;
+    editsSinceHoldout === 0 &&
+    relockCount === 0;
   return {
     live,
     holdout: reached ? finite(lastHoldout.score) : null,
     identity,
     reason: reached
       ? null
-      : lastHoldout === null
-        ? "no holdout has been run; run the proof command at the bar"
-        : editsSinceHoldout > 0
-          ? `the last holdout is stale (${editsSinceHoldout} kept step(s) or relock(s) since holdout); run the proof command again`
-          : "the last holdout was measured against an older best; run the proof command again",
+      : relockCount > 0
+        ? `locked check was modified via relock (${relockCount}x) during this dispatched run; re-bind rig or get human approval before confirming`
+        : lastHoldout === null
+          ? "no holdout has been run; run the proof command at the bar"
+          : editsSinceHoldout > 0
+            ? `the last holdout is stale (${editsSinceHoldout} kept step(s) or relock(s) since holdout); run the proof command again`
+            : "the last holdout was measured against an older best; run the proof command again",
   };
 }
 

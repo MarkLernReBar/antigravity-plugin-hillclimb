@@ -63,7 +63,7 @@ const repoRigObject = z.object({
   guard: commands,
   holdout: command,
   lock: commands,
-  name: z.string().trim().min(1).max(96).optional(),
+  name: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,40}$/, "climb name must be lowercase letters, digits and dashes, at most 41 characters").optional(),
   score: z.array(command).min(1).max(64).optional(),
   runs: z.number().int().positive().max(1000).optional(),
   minGain: z.string().trim().min(1).max(64).regex(/^(?:\d+(?:\.\d*)?|\.\d+)%?$/, "Minimum gain must be a nonnegative number or percentage").optional(),

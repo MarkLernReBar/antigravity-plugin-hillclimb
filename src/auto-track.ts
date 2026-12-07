@@ -251,9 +251,10 @@ function climbMeetsTargetWithGain(climb: ScannedClimb): boolean {
   // `climb.py audit --strict` fails on any of these; never auto-verify over them.
   if (climb.health?.overfitWarning || climb.health?.lowTransferWarning) return false;
   if (climb.health?.holdoutPlateauWarning || climb.health?.gapWideningWarning) return false;
-  if (climb.vaultStatus?.enabled && (climb.keptSinceHoldout ?? 0) > 0) return false;
-  if (climb.holdout && (climb.relockCount ?? 0) > 0 && (climb.keptSinceHoldout ?? 0) > 0) {
-    return false;
+  // Whenever a blind holdout is configured, never auto-verify until holdout has actually passed on HEAD.
+  if (climb.holdout) {
+    const hasHoldoutRow = climb.rows.some((r) => r.kind === "holdout" && r.score !== null);
+    if (!hasHoldoutRow || (climb.keptSinceHoldout ?? 0) > 0) return false;
   }
   if (climb.best === null) return false;
   const targetMet =
