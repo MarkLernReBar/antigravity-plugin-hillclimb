@@ -5182,6 +5182,10 @@ def cmd_preflight_adversarial(args):
     check_cmd = args.check
     baseline = args.baseline
     direction = args.direction
+    score_pattern = None
+    score_mode = "numeric"
+    objectives = None
+    baseline_values = None
     run_cwd = Path.cwd()
     if getattr(args, "name", None):
         repo_dir = repo()
@@ -5190,11 +5194,21 @@ def cmd_preflight_adversarial(args):
         card = load(folder)
         if not check_cmd:
             checks = card.get("check")
-            check_cmd = checks[0] if isinstance(checks, list) and checks else (checks if isinstance(checks, str) else None)
+            if isinstance(checks, list) and checks:
+                check_cmd = checks if len(checks) > 1 else checks[0]
+            elif isinstance(checks, str):
+                check_cmd = checks
         if baseline is None:
             baseline = float(card.get("best", {}).get("score", card.get("baseline", 0.0)))
         if not args.direction:
             direction = card.get("direction") or "max"
+        score_pattern = card.get("score")
+        score_mode = card.get("score_mode") or "numeric"
+        objectives = card.get("objectives")
+        if objectives:
+            pstate = hc_pareto.load_pareto_state(folder)
+            if pstate and pstate.get("frontier"):
+                baseline_values = pstate["frontier"][0].get("values")
     if not check_cmd or baseline is None:
         raise Fail("Provide --check and --baseline (or --name <climb> to load them from card.json).")
     direction = direction or "max"
@@ -5204,6 +5218,10 @@ def cmd_preflight_adversarial(args):
         direction=direction,
         timeout=int(args.timeout),
         cwd=run_cwd,
+        score_pattern=score_pattern,
+        score_mode=score_mode,
+        objectives=objectives,
+        baseline_values=baseline_values,
     )
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2))

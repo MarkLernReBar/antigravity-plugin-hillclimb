@@ -335,8 +335,8 @@ class FlowSession:
         self.overlap_count = max(self.overlap_count, dom["overlap_count"])
         self.a11y_critical = max(self.a11y_critical, dom["a11y_critical"])
 
-        self.steps += 1
-        img_path = self.out_dir / f"step_{self.steps:02d}.png"
+        next_step = self.steps + 1
+        img_path = self.out_dir / f"step_{next_step:02d}.png"
         refs: list[dict[str, Any]] = []
         if annotate:
             refs = annotate_interactive(audit_target)
@@ -345,6 +345,7 @@ class FlowSession:
         finally:
             if annotate:
                 clear_annotations(audit_target)
+        self.steps = next_step
 
         if settle_ms is not None:
             self.max_settle_ms = max(self.max_settle_ms, int(settle_ms))
@@ -434,6 +435,7 @@ class FlowSession:
 
         has_issue = (
             not self.completed
+            or (self.expected_outcome is not None and self.outcome != self.expected_outcome)
             or self.dead_ends > 0
             or self.backtracks > 0
             or self.console_errors > 0

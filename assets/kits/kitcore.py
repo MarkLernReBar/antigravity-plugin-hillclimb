@@ -35,7 +35,7 @@ EXIT_INVALID = 2
 EXIT_CANDIDATE = 3
 EXIT_USAGE = 4
 
-KIT_IDS = ("correctness", "latency-cost", "retrieval", "agent-outcomes", "tuning")
+KIT_IDS = ("correctness", "latency-cost", "retrieval", "agent-outcomes", "tuning", "flow-ux")
 
 
 class Invalid(Exception):
@@ -64,7 +64,14 @@ def load_json(path: str | Path) -> object:
 
 
 def load_rows(path: str | Path) -> list[dict]:
-    text = Path(path).read_text(encoding="utf-8")
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise Invalid(f"missing file: {path}")
+    except UnicodeDecodeError as error:
+        raise Invalid(f"invalid UTF-8 in {path}: {error}")
+    except OSError as error:
+        raise Invalid(f"cannot read {path}: {error}")
     return parse_rows_text(text, source=str(path))
 
 
@@ -1115,7 +1122,8 @@ def _flow_ux_score(manifest: dict, rows: list[dict], _holdout: dict | None = Non
         optimal = _nonneg_int(spec.get("optimal_steps", 1), f"manifest flow {fid}: optimal_steps")
         require(optimal >= 1, f"manifest flow {fid}: optimal_steps must be >= 1")
         steps = _nonneg_int(row.get("steps"), f"flow {fid}: steps")
-        require(steps >= 1, f"flow {fid}: steps must be >= 1")
+        if completed:
+            require(steps >= 1, f"flow {fid}: steps must be >= 1")
         backtracks = _nonneg_int(row.get("backtracks", 0), f"flow {fid}: backtracks")
         dead_ends = _nonneg_int(row.get("dead_ends", 0), f"flow {fid}: dead_ends")
         dead_air_s = _nonneg_float(row.get("dead_air_s", 0.0), f"flow {fid}: dead_air_s")
@@ -1130,14 +1138,8 @@ def _flow_ux_score(manifest: dict, rows: list[dict], _holdout: dict | None = Non
         require(isinstance(frames, list), f"flow {fid}: frames must be a list")
 
         visual_score: float | None = None
-        if row.get("visual_score") is not None:
-            raw_vs = row["visual_score"]
-            require(
-                is_finite_number(raw_vs) and 0.0 <= float(raw_vs) <= 10.0,
-                f"flow {fid}: visual_score must be finite in [0, 10]",
-            )
-            visual_score = float(raw_vs)
-        elif row.get("visual_axes") is not None:
+        axes_score: float | None = None
+        if row.get("visual_axes") is not None:
             axes = row["visual_axes"]
             require(isinstance(axes, dict) and axes, f"flow {fid}: visual_axes must be a nonempty object")
             vals: list[float] = []
@@ -1148,7 +1150,16 @@ def _flow_ux_score(manifest: dict, rows: list[dict], _holdout: dict | None = Non
                     f"flow {fid}: visual_axes.{k} must be finite in [0, 10]",
                 )
                 vals.append(float(v))
-            visual_score = sum(vals) / len(vals)
+            axes_score = sum(vals) / len(vals)
+        if row.get("visual_score") is not None:
+            raw_vs = row["visual_score"]
+            require(
+                is_finite_number(raw_vs) and 0.0 <= float(raw_vs) <= 10.0,
+                f"flow {fid}: visual_score must be finite in [0, 10]",
+            )
+            visual_score = float(raw_vs)
+        elif axes_score is not None:
+            visual_score = axes_score
 
         expected_outcome = spec.get("expected_outcome")
         matched_outcome = completed and (expected_outcome is None or outcome == expected_outcome)
@@ -1211,7 +1222,12 @@ def _flow_ux_guards(
     flow_specs = cases(manifest, "flows")
     by_id = {spec["id"]: spec for spec in flow_specs}
     by_flow = {row["flow"]: row for row in rows if isinstance(row.get("flow"), str)}
-    max_allowed_settle = float(manifest.get("max_settle_ms", 5000))
+    raw_max_settle = manifest.get("max_settle_ms", 5000)
+    require(
+        is_finite_number(raw_max_settle) and float(raw_max_settle) >= 0.0,
+        "manifest max_settle_ms must be a finite number >= 0",
+    )
+    max_allowed_settle = float(raw_max_settle)
 
     completeness: list[str] = []
     task_completion: list[str] = []
@@ -1414,7 +1430,8 @@ def _case_telemetry_rows(kit: str, result: dict) -> list[dict]:
         for item in result["trials"]:
             out.append({
                 "case_id": str(item.get("id", "")),
-                "passed": bool(item.get("selected")),
+                "passed": True,
+                "selected": bool(item.get("selected")),
                 "score": float(item.get("validation", 0.0)),
             })
     return out
@@ -1472,21 +1489,27 @@ def score_main(kit: str, argv: list[str]) -> int:
         if cache_path is not None and cache_key is not None and not loaded_from_cache:
             _write_cached_rows(cache_path, cache_key, rows)
         guards = guard_failures(kit, score_manifest, rows, result, score_holdout)
+        is_blind = args.holdout is not None
         if len(args.guard) == 1 and not args.all_guards and args.guards is None:
             guard_name = args.guard[0]
             require(guard_name in guards, f"unknown guard: {guard_name}; choose from {', '.join(guards)}", EXIT_USAGE)
             failures = guards[guard_name]
+            visible_failures = (
+                [f"{len(failures)} holdout failure(s) (details redacted)"]
+                if (is_blind and failures)
+                else failures
+            )
             payload = {
                 "ok": not failures,
                 "kit": kit,
                 "guard": guard_name,
-                "failures": failures,
+                "failures": visible_failures,
                 "score": result["score"],
             }
             if args.json:
                 print(json.dumps(payload, indent=2, default=str))
             elif failures:
-                print(f"guard {guard_name} failed: {'; '.join(failures)}", file=sys.stderr)
+                print(f"guard {guard_name} failed: {'; '.join(visible_failures)}", file=sys.stderr)
             return EXIT_OK if not failures else EXIT_GUARD_FAIL
         if guard_mode:
             selected: list[str] = []
@@ -1503,7 +1526,11 @@ def score_main(kit: str, argv: list[str]) -> int:
                 selected = list(guards.keys())
             for name in selected:
                 require(name in guards, f"unknown guard: {name}; choose from {', '.join(guards)}", EXIT_USAGE)
-            selected_failures = {name: guards[name] for name in selected if guards[name]}
+            selected_failures = {
+                name: ([f"{len(guards[name])} holdout failure(s) (details redacted)"] if is_blind else guards[name])
+                for name in selected
+                if guards[name]
+            }
             ok = not selected_failures
             payload = {
                 "ok": ok,
@@ -1518,15 +1545,33 @@ def score_main(kit: str, argv: list[str]) -> int:
                 for name, failures in selected_failures.items():
                     print(f"guard {name} failed: {'; '.join(failures)}", file=sys.stderr)
             return EXIT_OK if ok else EXIT_GUARD_FAIL
-        payload = {
-            "ok": True,
-            "kit": kit,
-            "valid": True,
-            "sample": bool(manifest.get("sample")),
-            "guards": {name: not failures for name, failures in guards.items()},
-            "guard_failures": {name: failures for name, failures in guards.items() if failures},
-            **result,
-        }
+        if is_blind:
+            payload = {
+                "ok": True,
+                "kit": kit,
+                "valid": True,
+                "holdout": True,
+                "score": result["score"],
+                "metric": result["metric"],
+                "direction": result["direction"],
+                "unit": result["unit"],
+                "guards": {name: not failures for name, failures in guards.items()},
+                "guard_failures": {
+                    name: [f"{len(failures)} holdout failure(s) (details redacted)"]
+                    for name, failures in guards.items()
+                    if failures
+                },
+            }
+        else:
+            payload = {
+                "ok": True,
+                "kit": kit,
+                "valid": True,
+                "sample": bool(manifest.get("sample")),
+                "guards": {name: not failures for name, failures in guards.items()},
+                "guard_failures": {name: failures for name, failures in guards.items() if failures},
+                **result,
+            }
         if args.json:
             print(json.dumps(payload, indent=2, default=str))
             return EXIT_OK
@@ -1552,10 +1597,14 @@ def score_main(kit: str, argv: list[str]) -> int:
         if not guard_mode and cache_path is not None:
             cache_path.unlink(missing_ok=True)
         err_msg = str(error)
-        if args.holdout is not None and not args.json:
+        if args.holdout is not None:
             low = err_msg.lower()
-            if "missing " in low or ("expected " in low and "trials" in low):
+            if "missing file:" in low or "cannot read " in low or "unknown guard:" in low or "manifest" in low or "disjoint" in low or "overlap" in low:
+                pass
+            elif "missing " in low or ("expected " in low and "trials" in low):
                 err_msg = "missing holdout case(s) or trial(s) (IDs redacted)"
+            else:
+                err_msg = "holdout candidate output invalid (details redacted)"
         payload = {"ok": False, "kit": kit, "valid": False, "error": err_msg, "code": error.code}
         if args.json:
             print(json.dumps(payload, indent=2, default=str))
