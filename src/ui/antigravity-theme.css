@@ -1082,6 +1082,12 @@ body,
   flex-direction: column;
   gap: 5px;
 }
+.cl-summary-ok { border-color: var(--cl-ok); background: var(--cl-ok-soft); }
+.cl-summary-live { border-color: var(--cl-live); background: var(--cl-live-soft); }
+.cl-summary-prep { border-color: var(--cl-prep); background: var(--cl-prep-soft); }
+.cl-summary-warn { border-color: var(--cl-warn); background: var(--cl-warn-soft); }
+.cl-summary-bad { border-color: var(--cl-bad); background: var(--cl-bad-soft); }
+.cl-loading { padding: 14px 16px; margin: 0; font-size: 12.5px; color: var(--cl-muted); }
 
 .cl-summary p { margin: 0; }
 .cl-goal { font-size: 12.5px; color: var(--cl-muted); }
@@ -1167,6 +1173,7 @@ body,
   transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 .cl-lane-card:hover { border-color: var(--cl-line-strong); }
+.cl-lane-card:focus-visible { outline: 2px solid var(--cl-accent); outline-offset: 1px; }
 .cl-lane-card.is-selected { box-shadow: 0 0 0 2px var(--cl-accent-soft); border-color: var(--cl-accent); }
 .cl-lane-card.is-winner { border-color: var(--cl-ok); background: linear-gradient(180deg, var(--cl-ok-soft), var(--cl-surface) 44%); }
 .cl-lane-card.is-running { border-color: var(--cl-live); background: linear-gradient(180deg, var(--cl-live-soft), var(--cl-surface) 44%); }
@@ -1315,6 +1322,11 @@ body,
 .cl-seg-sm button { padding: 3px 8px; font-size: 11px; }
 .cl-timeline { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .cl-event { padding: 9px 11px; border-radius: 8px; border: 1px solid var(--cl-line); background: var(--cl-sunken); display: flex; flex-direction: column; gap: 4px; }
+.cl-event-ok { border-left: 3px solid var(--cl-ok); }
+.cl-event-muted { border-left: 3px solid var(--cl-line-strong); }
+.cl-event-warn { border-left: 3px solid var(--cl-warn); }
+.cl-event-bad { border-left: 3px solid var(--cl-bad); }
+.cl-event-info { border-left: 3px solid var(--cl-accent); }
 .cl-event-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 12px; }
 .cl-event-score { font-variant-numeric: tabular-nums; }
 .cl-event-time { margin-left: auto; font-size: 11px; }

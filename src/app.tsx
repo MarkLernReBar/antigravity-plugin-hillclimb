@@ -594,9 +594,11 @@ function HillClimbApp() {
   );
 
   const loadInsights = useCallback(
-    async (days: number): Promise<InsightsDto> => {
+    async (days: number, memoryQuery?: string): Promise<InsightsDto> => {
       if (!project) throw new Error("Select a project first.");
-      return callTool<InsightsDto>("app_insights", { projectId: project, days, track });
+      const args: Record<string, unknown> = { projectId: project, days, track };
+      if (memoryQuery && memoryQuery.trim()) args.memoryQuery = memoryQuery.trim();
+      return callTool<InsightsDto>("app_insights", args);
     },
     [project, track, callTool],
   );

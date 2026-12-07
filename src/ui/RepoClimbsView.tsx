@@ -702,11 +702,18 @@ function ParallelRaceTrack({
                     : { label: "READY", tone: "prep" };
 
           return (
-            <button
+            <div
               key={lane.lane}
-              type="button"
+              role="button"
+              tabIndex={0}
               className={`cl-lane-card${isWinner ? " is-winner" : ""}${isRunning ? " is-running" : ""}${isSelected ? " is-selected" : ""}`}
               onClick={() => onSelectSource(lane.lane)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onSelectSource(lane.lane);
+                }
+              }}
             >
               <div className="cl-lane-top">
                 <span className="cl-lane-name">{lane.lane}</span>
@@ -794,11 +801,10 @@ function ParallelRaceTrack({
                 </span>
                 <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
                   {lane.beatsBest && lane.status !== "promoted" && !isRunning ? (
-                    <span
-                      role="button"
-                      tabIndex={onSteerClimb ? 0 : -1}
+                    <button
+                      type="button"
                       className="hill-action-btn"
-                      aria-disabled={!onSteerClimb || graftBusy}
+                      disabled={!onSteerClimb || graftBusy}
                       onClick={(e) => {
                         e.stopPropagation();
                         if (!onSteerClimb || graftBusy) return;
@@ -816,7 +822,7 @@ function ParallelRaceTrack({
                       }}
                     >
                       Promote
-                    </span>
+                    </button>
                   ) : null}
                   {lane.seconds !== null
                     ? fmtDuration(lane.seconds)
@@ -825,7 +831,7 @@ function ParallelRaceTrack({
                       : ""}
                 </span>
               </div>
-            </button>
+            </div>
           );
         })}
       </div>
@@ -976,6 +982,9 @@ function SotaInsightsPanel({
   const [yAxisIdx, setYAxisIdx] = useState(1);
   const [steerBusy, setSteerBusy] = useState<string | null>(null);
   const [steerNotice, setSteerNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showInvariance, setShowInvariance] = useState(false);
+  const [invCases, setInvCases] = useState("");
+  const [invCmd, setInvCmd] = useState(() => climb.check[0] ?? "");
 
   if (!pf && !arch && !tel && !vault && !att && !onSteerClimb) return null;
 
@@ -1199,8 +1208,58 @@ function SotaInsightsPanel({
           >
             {steerBusy === "invariants" ? "Checking…" : "Verify Invariants"}
           </button>
+          <button
+            type="button"
+            className="hill-action-btn"
+            disabled={!onSteerClimb || steerBusy !== null}
+            aria-expanded={showInvariance}
+            onClick={() => setShowInvariance((v) => !v)}
+          >
+            {steerBusy === "invariance" ? "Testing…" : "Check Invariance"}
+          </button>
         </span>
       </div>
+      {showInvariance ? (
+        <form
+          style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", margin: "6px 0" }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            const casesPath = invCases.trim();
+            const cmdStr = invCmd.trim();
+            if (!casesPath || !cmdStr) {
+              setSteerNotice({ ok: false, text: "Provide both a cases JSON path and candidate command." });
+              return;
+            }
+            void runSteer("invariance", {
+              climbName: climb.name,
+              directory: climb.directory,
+              action: "check_invariance",
+              target: casesPath,
+              secondary: cmdStr,
+            });
+          }}
+        >
+          <input
+            type="text"
+            aria-label="Invariance cases JSON path"
+            placeholder="cases.json (repo-relative)"
+            value={invCases}
+            onChange={(e) => setInvCases(e.target.value)}
+            style={{ flex: "1 1 160px", minWidth: 140 }}
+          />
+          <input
+            type="text"
+            aria-label="Invariance candidate command"
+            placeholder="candidate command"
+            value={invCmd}
+            onChange={(e) => setInvCmd(e.target.value)}
+            style={{ flex: "2 1 200px", minWidth: 160 }}
+          />
+          <button type="submit" className="hill-action-btn" disabled={!onSteerClimb || steerBusy !== null}>
+            {steerBusy === "invariance" ? "Running…" : "Run"}
+          </button>
+        </form>
+      ) : null}
       {steerNotice ? (
         <p className={`cl-small ${steerNotice.ok ? "cl-split-delta-ok" : "cl-split-delta-warn"}`} role="status" style={{ margin: "4px 0 6px" }}>
           {steerNotice.text}

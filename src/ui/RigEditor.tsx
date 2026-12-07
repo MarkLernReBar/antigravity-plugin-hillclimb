@@ -420,6 +420,7 @@ export function draftForKit(draft: Draft, kit: KitMeta, outcome?: Outcome): Draf
     dataDir: replaceDataDir && starter ? starter.dataDir : draft.dataDir,
     candidate: replaceCandidate && starter ? starter.candidate : draft.candidate,
     holdoutCandidate: replaceHoldout && starter ? starter.holdoutCandidate : draft.holdoutCandidate,
+    objectives: '',
   }
 }
 
@@ -644,6 +645,9 @@ export function validateDraft(draft: Draft, outcome: Outcome, kit: KitMeta | nul
   }
 
   if (draft.engine === 'repo') {
+    if (draft.name.trim() !== '' && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(draft.name.trim())) {
+      need('name', 'Climb name is lowercase letters, digits and dashes, at most 41 characters.')
+    }
     const runs = integer(draft.runs)
     if (draft.runs.trim() !== '' && (runs === null || runs < 1 || runs > 1000)) need('runs', 'Runs is a whole number between 1 and 1000.')
     if (draft.minGain.trim() !== '' && !MIN_GAIN.test(draft.minGain.trim())) need('minGain', 'Minimum gain is a number or a percentage, like 1.5 or 2%.')
@@ -670,7 +674,7 @@ export function validateDraft(draft: Draft, outcome: Outcome, kit: KitMeta | nul
     if (draft.paired && (draft.selectOn === 'val' || draft.selectOn === 'min')) {
       need('selectOn', 'Paired measurement is only supported with select-on dev.')
     }
-    if (draft.objectives.trim() !== '') {
+    if (kit === null && draft.objectives.trim() !== '') {
       const parts = draft.objectives.split(',').map((s) => s.trim()).filter(Boolean)
       const seenObj = new Set<string>()
       let badObj = false
@@ -700,10 +704,23 @@ export function validateDraft(draft: Draft, outcome: Outcome, kit: KitMeta | nul
     if (draft.verifier.trim() === '') need('verifier', 'Paste the verifier script: it prints the score.')
     if (draft.baseline.trim() === '') need('baseline', 'Paste the starting solution; it is scored as the baseline candidate.')
     if (draft.budget.trim() !== '' && !BUDGET.test(draft.budget.trim())) need('budget', 'Budget is a wall-clock span like 30m or 2h.')
-    if (draft.parallelSearches.trim() !== '' && (integer(draft.parallelSearches) ?? 0) < 1) need('parallelSearches', 'Parallel searches is a whole number, at least 1.')
-    if (draft.features.trim() !== '' && draft.climber !== 'openevolve') need('features', 'Feature dimensions are a MAP-Elites setting, and this climber has no grid.')
-    if (draft.tuneBudget.trim() !== '' && (integer(draft.tuneBudget) ?? -1) < 0) need('tuneBudget', 'Tuning trials is a whole number, 0 to switch tuning off.')
-    if (draft.tuner === 'optuna' && integer(draft.tuneBudget) === 0) need('tuneBudget', 'Optuna is selected and no trial is allowed, so the tuner would never run.')
+    const ps = integer(draft.parallelSearches)
+    if (draft.parallelSearches.trim() !== '' && (ps === null || ps < 1 || ps > 64)) {
+      need('parallelSearches', 'Parallel searches is a whole number between 1 and 64.')
+    }
+    const featureList = draft.features.split(/[,\n]/).map((s) => s.trim()).filter(Boolean)
+    if (featureList.length > 0 && draft.climber !== 'openevolve') {
+      need('features', 'Feature dimensions are a MAP-Elites setting, and this climber has no grid.')
+    } else if (featureList.length > 3 || featureList.some((f) => !/^[a-z0-9][a-z0-9_]*$/.test(f))) {
+      need('features', 'Give 1 to 3 lowercase feature dimension names (letters, digits, underscores).')
+    }
+    const tb = integer(draft.tuneBudget)
+    if (draft.tuneBudget.trim() !== '' && draft.climber === 'gepa') {
+      need('tuneBudget', 'Tuning trials do not apply to the GEPA climber.')
+    } else if (draft.tuneBudget.trim() !== '' && (tb === null || tb < 0 || tb > 1000)) {
+      need('tuneBudget', 'Tuning trials is a whole number between 0 and 1000.')
+    }
+    if (draft.tuner === 'optuna' && tb === 0) need('tuneBudget', 'Optuna is selected and no trial is allowed, so the tuner would never run.')
   }
   return errors
 }
@@ -796,7 +813,7 @@ export function buildRig(draft: Draft, outcome: Outcome, existing: Rig | null, k
       alpha: numeric(draft.alpha) ?? undefined,
       raceEarlyStop: draft.raceEarlyStop || undefined,
       autoMinGain: draft.autoMinGain || undefined,
-      objectives: draft.objectives.trim() === '' ? undefined : draft.objectives.trim(),
+      objectives: kit === null && draft.objectives.trim() !== '' ? draft.objectives.trim() : undefined,
       preferSimpler: draft.preferSimpler || undefined,
     }
     return { rig: omitUnset(rig), errors: [] }
@@ -1533,9 +1550,11 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
           <legend>{outcome.criteria.length === 0 ? '3' : '4'} · Target &amp; allowance</legend>
           <div className="hc-grid">
             <Control spec={{ key: 'target', label: 'Target score (the bar)', type: 'number', step: 'any', placeholder: 'e.g. 0.90' }} draft={draft} errors={errors} onChange={onChange} />
-            {ALLOWANCE.map((spec) => (
-              <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
-            ))}
+            {draft.engine === 'repo'
+              ? ALLOWANCE.map((spec) => (
+                  <Control key={spec.key} spec={spec} draft={draft} errors={errors} onChange={onChange} />
+                ))
+              : null}
           </div>
           {draft.engine === 'repo' ? (
             <>

@@ -68,10 +68,10 @@ When an outcome changes UI or the user asks to design/mock up a screen, use **`h
 
 ### UI dispatch, verifier rigs & `relock`
 
-In the Outcome Drawer **Live** tab (`hillclimb_open`), a person clicks **Configure verifier** and **Dispatch to repo** / **Dispatch to search** (authorizing the outcome, check, and bar). Agents can also inspect/save rigs with `hillclimb_rig`, dispatch with `hillclimb_search_start`, monitor via `hillclimb_search_status`, and reconcile/verify receipts via `hillclimb_search_summit` (which checks the binding marker and `receipt.py` proof against the contract `version` and `criterionIds`).
+In the Outcome Drawer **Climb** tab (`hillclimb_open`), a person clicks **Set up verifier** (or **Verifier**) and **Start climb** / **Dispatch to search** (authorizing the outcome, check, and bar). Agents can also inspect/save rigs with `hillclimb_rig`, dispatch with `hillclimb_search_start`, monitor via `hillclimb_search_status`, and reconcile/verify receipts via `hillclimb_search_summit` (which checks the binding marker and `receipt.py` proof against the contract `version` and `criterionIds`).
 
 - Criteria are the definition of done; the climb's bar is a measurable proxy. Record `confirms` only for criteria the check actually covers.
-- If check and criteria disagree, criteria win. Fix local check files with `climb.py relock --why "..."`. **Important:** `relock` updates local `.hill-climb/<name>/card.json` only—it does **not** update the DB verifier rig (`hc_rigs`). For UI/DB-dispatched climbs, keep `hillclimb_rig` / **Configure verifier** in sync whenever check or holdout semantics change so `receipt.py` verification stays valid.
+- If check and criteria disagree, criteria win. Fix local check files with `climb.py relock --why "..."`. **Important:** `relock` updates local `.hill-climb/<name>/card.json` only—it does **not** update the DB verifier rig (`hc_rigs`). For UI/DB-dispatched climbs, keep `hillclimb_rig` / **Verifier** in sync whenever check or holdout semantics change so `receipt.py` verification stays valid.
 
 ### CI evidence
 

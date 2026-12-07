@@ -5,7 +5,7 @@ import type { InsightsDto } from "../view-props.js";
 export interface InsightsViewProps {
   projectId: string;
   track: string;
-  loadInsights: (days: number) => Promise<InsightsDto>;
+  loadInsights: (days: number, memoryQuery?: string) => Promise<InsightsDto>;
   onSelectOutcome: (key: string) => void;
   onOpenClimbs: () => void;
   initialData?: InsightsDto | null;
@@ -16,6 +16,8 @@ const DAY_OPTIONS = [7, 14, 30, 90] as const;
 export function InsightsView(props: InsightsViewProps): JSX.Element {
   const { projectId, track, loadInsights, onSelectOutcome, onOpenClimbs, initialData = null } = props;
   const [days, setDays] = useState<number>(30);
+  const [memoryQuery, setMemoryQuery] = useState<string>("");
+  const [appliedMemoryQuery, setAppliedMemoryQuery] = useState<string>("");
   const [data, setData] = useState<InsightsDto | null>(initialData);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -25,7 +27,7 @@ export function InsightsView(props: InsightsViewProps): JSX.Element {
     let alive = true;
     setLoading(true);
     setError(null);
-    void loadInsights(days)
+    void loadInsights(days, appliedMemoryQuery || undefined)
       .then((res) => {
         if (!alive) return;
         setData(res);
@@ -41,12 +43,12 @@ export function InsightsView(props: InsightsViewProps): JSX.Element {
     return () => {
       alive = false;
     };
-  }, [projectId, track, days, loadInsights]);
+  }, [projectId, track, days, appliedMemoryQuery, loadInsights]);
 
   const refresh = () => {
     setLoading(true);
     setError(null);
-    void loadInsights(days)
+    void loadInsights(days, appliedMemoryQuery || undefined)
       .then((res) => setData(res))
       .catch((err) => setError(err instanceof Error ? err.message : String(err)))
       .finally(() => setLoading(false));
@@ -298,9 +300,34 @@ export function InsightsView(props: InsightsViewProps): JSX.Element {
                   Observed dev-to-holdout transfer across climbs so future edits reuse patterns that generalize.
                 </p>
               </div>
-              <span className="pf-muted pf-small">
-                {data.transferMemory?.length ?? 0} entr{(data.transferMemory?.length ?? 0) === 1 ? "y" : "ies"}
-              </span>
+              <div className="pf-actions" style={{ gap: 6, alignItems: "center" }}>
+                <form
+                  style={{ display: "inline-flex", gap: 6, alignItems: "center" }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setAppliedMemoryQuery(memoryQuery.trim());
+                  }}
+                >
+                  <input
+                    type="search"
+                    aria-label="Filter transfer memory"
+                    placeholder="Filter transfer memory…"
+                    value={memoryQuery}
+                    onChange={(e) => {
+                      setMemoryQuery(e.target.value);
+                      if (e.target.value.trim() === "" && appliedMemoryQuery !== "") {
+                        setAppliedMemoryQuery("");
+                      }
+                    }}
+                  />
+                  <button type="submit" className="pf-btn pf-btn-ghost" disabled={loading}>
+                    Filter
+                  </button>
+                </form>
+                <span className="pf-muted pf-small">
+                  {data.transferMemory?.length ?? 0} entr{(data.transferMemory?.length ?? 0) === 1 ? "y" : "ies"}
+                </span>
+              </div>
             </header>
             {!data.transferMemory || data.transferMemory.length === 0 ? (
               <p className="pf-muted pf-small">
