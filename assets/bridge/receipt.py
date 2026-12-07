@@ -81,6 +81,22 @@ def parse(argv: list[str]) -> tuple[dict[str, str], list[str]]:
     missing = [key for key in REQUIRED if values.get(key) is None]
     if missing:
         raise SystemExit("receipt.py: missing " + ", ".join("--" + key.replace("_", "-") for key in missing))
+    try:
+        int(values["version"])
+    except ValueError:
+        raise SystemExit(f"receipt.py: --version must be an integer, got {values['version']!r}")
+    if values.get("score_pattern") is not None:
+        try:
+            re.compile(values["score_pattern"])
+        except re.error as err:
+            raise SystemExit(f"receipt.py: invalid --score-pattern regex {values['score_pattern']!r}: {err}")
+    if values.get("timeout") is not None:
+        try:
+            t_val = float(values["timeout"])
+            if not (t_val > 0):
+                raise ValueError
+        except ValueError:
+            raise SystemExit(f"receipt.py: --timeout must be a positive number, got {values['timeout']!r}")
     return values, command
 
 

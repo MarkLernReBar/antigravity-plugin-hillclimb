@@ -136,15 +136,31 @@ def complexity_bucket(lines: int) -> str:
     return "xlarge"
 
 
-def describe_niche(complexity: dict[str, int], output_text: str = "") -> tuple[str, dict[str, Any]]:
+def describe_niche(
+    complexity: dict[str, int],
+    output_text: str = "",
+    direction: str = "max",
+) -> tuple[str, dict[str, Any]]:
     """Compute a deterministic MAP-Elites behavioral niche key from complexity & pass profile."""
     bucket = complexity_bucket(int(complexity.get("lines", 0)))
     case_scores = hc_stats.parse_case_scores(output_text or "")
     pass_sig = None
     if len(case_scores) >= 2:
         # Distinguish behavioral regimes when multiple cases exist with mixed pass/fail profiles.
-        passed_names = sorted(k for k, v in case_scores.items() if v > 0)
-        failed_names = sorted(k for k, v in case_scores.items() if v <= 0)
+        if direction == "min":
+            vals = list(case_scores.values())
+            if any(v <= 0 for v in vals) and any(v > 0 for v in vals):
+                passed_names = sorted(k for k, v in case_scores.items() if v <= 0)
+                failed_names = sorted(k for k, v in case_scores.items() if v > 0)
+            elif max(vals) - min(vals) > 1e-9:
+                mid = (min(vals) + max(vals)) / 2.0
+                passed_names = sorted(k for k, v in case_scores.items() if v <= mid)
+                failed_names = sorted(k for k, v in case_scores.items() if v > mid)
+            else:
+                passed_names, failed_names = [], []
+        else:
+            passed_names = sorted(k for k, v in case_scores.items() if v > 0)
+            failed_names = sorted(k for k, v in case_scores.items() if v <= 0)
         if passed_names and failed_names:
             digest = hashlib.sha1(",".join(passed_names).encode("utf-8")).hexdigest()[:6]
             pass_sig = f"{len(passed_names)}of{len(case_scores)}-{digest}"
@@ -229,9 +245,9 @@ def record_archive_candidate(
         git_ref="HEAD" if from_head else None,
         start_commit=start_commit,
     )
-    cell_key, desc = describe_niche(comp, output_text)
-    existing = cells.get(cell_key)
     direction = card.get("direction") or "max"
+    cell_key, desc = describe_niche(comp, output_text, direction=direction)
+    existing = cells.get(cell_key)
     should_store = existing is None or _score_is_better(score, float(existing.get("score", 0.0)), direction)
     if not should_store:
         return {"stored": False, "cell": cell_key, "total_cells": len(cells)}

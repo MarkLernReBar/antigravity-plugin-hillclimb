@@ -13,7 +13,7 @@ from hc import stats as hc_stats
 _CASES_FILE = "cases.jsonl"
 
 
-def parse_case_records(output_text: str) -> list[dict[str, Any]]:
+def parse_case_records(output_text: str, direction: str = "max") -> list[dict[str, Any]]:
     """Parse structured JSONL per-case rows (or key=value fallback) from check stdout."""
     records: list[dict[str, Any]] = []
     seen_json_ids: set[str] = set()
@@ -42,7 +42,7 @@ def parse_case_records(output_text: str) -> list[dict[str, Any]]:
         if isinstance(raw_passed, bool):
             passed = raw_passed
         elif not isinstance(raw_score, bool) and isinstance(raw_score, (int, float)) and math.isfinite(float(raw_score)):
-            passed = float(raw_score) > 0
+            passed = (float(raw_score) <= 0) if direction == "min" else (float(raw_score) > 0)
         else:
             passed = False
         if not isinstance(raw_score, bool) and isinstance(raw_score, (int, float)) and math.isfinite(float(raw_score)):
@@ -71,7 +71,7 @@ def parse_case_records(output_text: str) -> list[dict[str, Any]]:
         for case_id, val in kv.items():
             records.append({
                 "case_id": case_id,
-                "passed": val > 0,
+                "passed": (val <= 0) if direction == "min" else (val > 0),
                 "score": float(val),
                 "latency_ms": None,
                 "error_class": None,
@@ -86,6 +86,7 @@ def record_run_outputs(
     step: int,
     commit: str | None = None,
     lane: str | None = None,
+    direction: str = "max",
 ) -> int:
     """Append structured per-case rows from each check attempt into target_dir/cases.jsonl."""
     if not run_outputs:
@@ -93,7 +94,7 @@ def record_run_outputs(
     rows_to_write: list[str] = []
     now = time.time()
     for run_idx, text in enumerate(run_outputs):
-        parsed = parse_case_records(text)
+        parsed = parse_case_records(text, direction=direction)
         for rec in parsed:
             row = {
                 "step": int(step),
@@ -173,7 +174,7 @@ def analyze_telemetry(folder: Path) -> dict[str, Any]:
         if len(passed_vals) > 1 or (max(scores) - min(scores) > 1e-9):
             flaky_set.add(cid)
 
-    # Failure clusters from latest step (plus all historical explicit error_classes if latest passed all).
+    # Failure clusters reflect active failures on the latest step (do not resurrect already-fixed clusters).
     cluster_cases: dict[str, set[str]] = defaultdict(set)
     cluster_counts: dict[str, int] = defaultdict(int)
     latest_rows = [r for r in rows if int(r.get("step", 0)) == latest_step] if latest_step >= 0 else []
@@ -184,13 +185,6 @@ def analyze_telemetry(folder: Path) -> dict[str, Any]:
             label = str(err) if err else "failed"
             cluster_cases[label].add(str(r["case_id"]))
             cluster_counts[label] += 1
-    if not cluster_counts:
-        for r in rows:
-            err = r.get("error_class")
-            if err:
-                label = str(err)
-                cluster_cases[label].add(str(r["case_id"]))
-                cluster_counts[label] += 1
 
     failure_clusters = [
         {"error_class": k, "count": cluster_counts[k], "cases": sorted(cluster_cases[k])}

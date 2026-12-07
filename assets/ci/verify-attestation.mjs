@@ -67,7 +67,26 @@ function computeContentTreeSha(repoDir, attestationPath, ref = "HEAD", signedAtt
   if (typeof signedAttestationPath === "string" && signedAttestationPath.trim()) {
     const cleanSigned = signedAttestationPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
     if (cleanSigned && !cleanSigned.startsWith("..") && !cleanSigned.startsWith(".git/")) {
-      excludes.add(cleanSigned);
+      // Only exclude signedAttestationPath when verifying the in-repo file itself,
+      // OR when the committed blob at cleanSigned matches the verified attestation bytes
+      // (or does not exist in ref). Prevents malicious file injection at doc.attestation_path.
+      let allowExclude = rel === cleanSigned;
+      if (!allowExclude) {
+        try {
+          const committedBlob = execFileSync("git", ["show", `${ref}:${cleanSigned}`], {
+            cwd: realRepo,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          const localBlob = readFileSync(realAtt);
+          allowExclude = committedBlob.equals(localBlob);
+        } catch {
+          // Path not present in ref -> safe to ignore
+          allowExclude = true;
+        }
+      }
+      if (allowExclude) {
+        excludes.add(cleanSigned);
+      }
     }
   }
   const tmp = mkdtempSync(join(tmpdir(), "hc-verify-tree-"));
