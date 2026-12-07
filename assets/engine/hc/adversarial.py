@@ -338,7 +338,7 @@ def run_adversarial_preflight(
     }
 
 
-_INPUT_FIELDS = ("text", "input", "prompt", "query", "question", "content", "goal", "story")
+_INPUT_FIELDS = ("text", "input", "prompt", "query", "question", "content", "messages", "goal", "story")
 _GROUND_TRUTH_KEYS = frozenset({
     "expected", "expected_error", "relevant", "expect", "expected_outcome",
     "label", "answer", "target",
@@ -347,13 +347,17 @@ _NON_INPUT_META_KEYS = frozenset({
     "id", "case", "case_id", "tolerance", "options", "type", "kind", "category",
     "tags", "metadata", "weight",
 }) | _GROUND_TRUTH_KEYS
+_STRUCTURAL_NESTED_KEYS = frozenset({
+    "role", "type", "kind", "name", "id", "case", "case_id", "tool_call_id",
+    "status", "method", "format", "language", "lang", "model",
+})
 
 
 def _has_string_leaf(val: Any) -> bool:
     if isinstance(val, str):
         return bool(val.strip())
     if isinstance(val, dict):
-        return any(_has_string_leaf(v) for v in val.values())
+        return any(_has_string_leaf(v) for k, v in val.items() if k not in _STRUCTURAL_NESTED_KEYS)
     if isinstance(val, list):
         return any(_has_string_leaf(item) for item in val)
     return False
@@ -363,7 +367,10 @@ def _mutate_string_value(val: Any, fn) -> Any:
     if isinstance(val, str):
         return fn(val)
     if isinstance(val, dict):
-        return {k: _mutate_string_value(v, fn) for k, v in val.items()}
+        return {
+            k: (v if k in _STRUCTURAL_NESTED_KEYS else _mutate_string_value(v, fn))
+            for k, v in val.items()
+        }
     if isinstance(val, list):
         return [_mutate_string_value(item, fn) for item in val]
     return val

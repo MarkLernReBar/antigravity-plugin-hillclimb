@@ -5044,7 +5044,7 @@ def cmd_race_graft(args):
             _hydrate_lane_worktree(main_root, card, graft_wt, eff_clone, eff_link, eff_excl)
             for lane_name, patch_file in ((lane_a, dir_a / "patch.diff"), (lane_b, dir_b / "patch.diff")):
                 ap = subprocess.run(
-                    ["git", "apply", "--3way", "--whitespace=nowarn", str(patch_file)],
+                    ["git", "apply", "--index", "--3way", "--whitespace=nowarn", str(patch_file)],
                     cwd=graft_wt, capture_output=True, text=True,
                 )
                 unmerged = subprocess.run(["git", "ls-files", "-u"], cwd=graft_wt, capture_output=True, text=True).stdout.strip()
@@ -5053,7 +5053,7 @@ def cmd_race_graft(args):
                         f"Graft conflict applying {lane_name!r} onto {lane_a}+{lane_b}: "
                         f"{(ap.stderr or ap.stdout or 'merge conflict').strip()}"
                     )
-                git("reset", "-q", cwd=graft_wt)
+            git("reset", "-q", cwd=graft_wt)
             if card["lock"] and fingerprint(card["lock"], root=graft_wt) != card["fingerprint"]:
                 raise Fail("Grafted patches modified locked files.")
             graft_files, graft_lines = diff_stats([graft_wt], base_root=graft_wt)
@@ -5459,7 +5459,7 @@ def cmd_preflight_adversarial(args):
         score_mode = card.get("score_mode") or "numeric"
         objectives = card.get("objectives")
         if objectives:
-            pstate = hc_pareto.load_pareto_state(folder)
+            pstate = hc_pareto.load_pareto(folder)
             if pstate and pstate.get("frontier"):
                 baseline_values = pstate["frontier"][0].get("values")
     if not check_cmd or baseline is None:
