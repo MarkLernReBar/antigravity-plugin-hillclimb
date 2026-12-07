@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { HillClimbError } from "./errors.js";
 import {
   bundledCiFiles,
@@ -54,6 +56,7 @@ export const ENGINE_COMMANDS = [
   'budget [name] [--hours N] [--steps N] [--probe "..."] [--holdout-every N] [--holdout-target <bar>] [--holdout-budget N] [--race-clone ...] [--off]',
   'race start <lane...> [--clone ...] [--exclude "*holdout*"] [--seed-patch ...]',
   'race check <lane> "<idea>"',
+  "race run [lane...] [--all] [--parallel 4] [--asha] [--auto-graft] [--json]",
   'race graft <lane-a> <lane-b> [--json]',
   'race status [name] [--json]',
   'race promote <lane>',
@@ -64,6 +67,12 @@ export const ENGINE_COMMANDS = [
   'attest [name] [--out hillclimb-attestation.json] [--json]',
   'preflight-adversarial --check "<cmd>" --baseline <num> [--direction max|min] [--json]',
   'check-invariance --cases <file.json> --cmd "<cmd>" [--max-drop 0.1] [--json]',
+  'stress-test --cases <file.json> --cmd "<cmd>" [--max-drop 0.1] [--json]',
+  "discover [--dir <repo>] [--json]",
+  'forge <name> [--kind auto|code|perf|agent|prompt|rag|api|ui] [--dataset <file>] [--apply] [--json]',
+  "next [name] [--json]",
+  "ablate [name] [--apply] [--json]",
+  "cache [status|clear] [--name <climb>] [--json]",
   "drop [name]",
   "list",
   "save [name]",
@@ -769,6 +778,108 @@ export interface ScannedParetoFront {
   frontier: ParetoFrontierPoint[];
 }
 
+export interface ScannedCacheStats {
+  entries: number;
+  hits: number;
+  misses: number;
+  hitRate: number;
+  secondsSaved: number;
+}
+
+export interface ScannedSliceSummary {
+  sliceCount: number;
+  worstSlice: { slice: string; passRate: number; cases: number; failedCases: string[] } | null;
+  sliceGap: number;
+  topStageBottleneck: { stage: string; failedCases: number; share: number } | null;
+}
+
+export interface RepoDiscoveryBlueprint {
+  id: string;
+  kind: string;
+  title: string;
+  why: string;
+  command: string;
+}
+
+export interface RepoDiscoveryResult {
+  directory: string;
+  languages: string[];
+  guards: string[];
+  test_commands: Array<{ runner: string; cmd: string; format: string }>;
+  datasets: string[];
+  has_playwright: boolean;
+  has_agent_code: boolean;
+  recommended_kind: string;
+  blueprints: RepoDiscoveryBlueprint[];
+}
+
+export interface ForgeClimbOptions {
+  name: string;
+  kind?: "auto" | "code" | "perf" | "agent" | "prompt" | "rag" | "api" | "ui";
+  goal?: string;
+  dataset?: string;
+  groupKey?: string;
+  candidate?: string;
+  vault?: string;
+  apply?: boolean;
+}
+
+export interface ForgeClimbResult {
+  name: string;
+  kind: string;
+  title: string;
+  applied: boolean;
+  split_counts: {
+    dev: number;
+    val: number;
+    holdout: number;
+    group_key: string | null;
+    groups: number;
+    leaked_groups: number;
+  };
+  vault_dir: string;
+  files_written: string[];
+  guards: string[];
+  check: string;
+  val: string;
+  holdout: string;
+  init_command: string;
+}
+
+export interface ClimbCompassResult {
+  name: string;
+  phase: string;
+  action: string;
+  headline: string;
+  next_command: string;
+  direction: string;
+  select_on: string;
+  scores: {
+    baseline: number | null;
+    best: number | null;
+    dev_best: number | null;
+    val_best: number | null;
+    target: number | null;
+    holdout_latest: number | null;
+    holdout_target: number | null;
+    holdout_target_met: boolean | null;
+    transfer_ratio: number | null;
+  };
+  steps: { total: number; kept: number; kept_since_holdout: number };
+  top_failure_clusters: Array<{ error_class: string; count: number; cases: string[] }>;
+  flaky_cases: string[];
+  worst_slice: { slice: string; cases: number; pass_rate: number; mean_score: number; failed_cases: string[] } | null;
+  slice_gap: number;
+  forgetting_slices: Array<{ slice: string; peak_pass_rate: number; current_pass_rate: number; drop: number }>;
+  stage_bottlenecks: Array<{ stage: string; failed_cases: number; share: number; cases: string[] }>;
+  dead_ends: string[];
+  winning_lanes: string[];
+  complementary_lanes: Array<{ lanes: [string, string]; only_a: string[]; only_b: string[]; combined_fixed: number }>;
+  pareto_points: number;
+  cache: { enabled: boolean; entries: number; hits: number; misses: number; hit_rate: number; seconds_saved: number };
+  locked: string[];
+}
+
 export interface ScannedClimb {
   id: string;
   name: string;
@@ -832,6 +943,8 @@ export interface ScannedClimb {
   paretoFront?: ScannedParetoFront | null;
   archiveSummary?: ScannedArchiveSummary | null;
   telemetrySummary?: ScannedTelemetrySummary | null;
+  cacheStats?: ScannedCacheStats | null;
+  sliceSummary?: ScannedSliceSummary | null;
   vaultStatus?: ScannedVaultStatus | null;
   attestation?: ScannedAttestationSummary | null;
   statTest?: string | null;
@@ -1245,10 +1358,216 @@ function conversationIdFromPath(dir: string): string | null {
   return m?.[1] ?? null;
 }
 
-const SCAN_CACHE_TTL_MS = 4_000;
+const SCAN_CACHE_TTL_MS = 60_000;
 const LIVE_RECENCY_MS = 15 * 60 * 1000;
 const CLIMB_STAT_MEMO_MAX = 500;
-const scanCache = new Map<string, { at: number; value: ScannedProjectClimbs }>();
+const scanCache = new Map<string, { at: number; fp: string; value: ScannedProjectClimbs }>();
+
+function safeStatTag(path: string): string {
+  try {
+    const st = statSync(path);
+    return `${Math.floor(st.mtimeMs)}:${st.size}`;
+  } catch {
+    return "-";
+  }
+}
+
+/** Fast (<0.5ms) stat-only repo fingerprint so unchanged repos skip git subprocesses while any change invalidates immediately. */
+function repoFastFingerprint(repoPath: string): string {
+  const parts: string[] = [
+    safeStatTag(join(repoPath, ".git", "HEAD")),
+    safeStatTag(join(repoPath, ".git", "worktrees")),
+  ];
+  const base = stateDir(repoPath);
+  if (!existsSync(base)) return parts.join("|");
+  parts.push(safeStatTag(base));
+  try {
+    const entries = readdirSync(base, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (!ent.isDirectory() || isIgnoredStateDir(ent.name)) continue;
+      const cdir = join(base, ent.name);
+      parts.push(
+        ent.name,
+        safeStatTag(cdir),
+        safeStatTag(join(cdir, "card.json")),
+        safeStatTag(join(cdir, "log.jsonl")),
+        safeStatTag(join(cdir, "running.json")),
+        safeStatTag(join(cdir, "pareto.json")),
+        safeStatTag(join(cdir, "archive.json")),
+        safeStatTag(join(cdir, "cases.jsonl")),
+        safeStatTag(join(cdir, "attestation.json")),
+        safeStatTag(join(cdir, "eval-cache.sqlite")),
+        safeStatTag(join(cdir, "lanes")),
+      );
+    }
+  } catch {
+    parts.push("err");
+  }
+  return parts.join("|");
+}
+
+function readEvalCacheStats(climbDir: string): ScannedCacheStats | null {
+  const dbPath = joinPath(climbDir, "eval-cache.sqlite");
+  if (!existsSync(dbPath)) return null;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+    const cntRow = db.prepare("SELECT COUNT(*) as c FROM eval_cache").get() as { c?: number } | undefined;
+    const sRow = db.prepare("SELECT hits, misses, seconds_saved FROM cache_stats WHERE id = 1").get() as
+      | { hits?: number; misses?: number; seconds_saved?: number }
+      | undefined;
+    const entries = Number(cntRow?.c ?? 0);
+    const hits = Number(sRow?.hits ?? 0);
+    const misses = Number(sRow?.misses ?? 0);
+    const secondsSaved = Number(Number(sRow?.seconds_saved ?? 0).toFixed(3));
+    const total = hits + misses;
+    return { entries, hits, misses, hitRate: total > 0 ? Number((hits / total).toFixed(4)) : 0, secondsSaved };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+function readSliceSummary(climbDir: string): ScannedSliceSummary | null {
+  const casesPath = joinPath(climbDir, "cases.jsonl");
+  if (!existsSync(casesPath)) return null;
+  try {
+    const raw = readFileSync(casesPath, "utf8");
+    const rows: Array<{ step: number; caseId: string; passed: boolean; slice: string; stage: string | null }> = [];
+    let latestStep = -1;
+    for (const line of raw.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s.startsWith("{")) continue;
+      try {
+        const o = JSON.parse(s) as Record<string, unknown>;
+        const cid = typeof o.case_id === "string" ? o.case_id : "";
+        if (!cid) continue;
+        const step = typeof o.step === "number" ? o.step : 0;
+        if (step > latestStep) latestStep = step;
+        const sl = String(o.slice ?? o.category ?? o.tag ?? o.domain ?? "").trim();
+        const st = typeof o.stage === "string" && o.stage.trim() ? o.stage.trim() : null;
+        rows.push({ step, caseId: cid, passed: Boolean(o.passed), slice: sl || "default", stage: st });
+      } catch {
+        continue;
+      }
+    }
+    if (latestStep < 0) return null;
+    const latest = rows.filter((r) => r.step === latestStep);
+    const bySlice = new Map<string, Map<string, boolean>>();
+    const stageFails = new Map<string, Set<string>>();
+    const totalFailed = new Set<string>();
+    for (const r of latest) {
+      let m = bySlice.get(r.slice);
+      if (!m) {
+        m = new Map<string, boolean>();
+        bySlice.set(r.slice, m);
+      }
+      const prev = m.get(r.caseId);
+      m.set(r.caseId, prev === undefined ? r.passed : prev && r.passed);
+      if (!r.passed) {
+        totalFailed.add(r.caseId);
+        if (r.stage) {
+          let sSet = stageFails.get(r.stage);
+          if (!sSet) {
+            sSet = new Set<string>();
+            stageFails.set(r.stage, sSet);
+          }
+          sSet.add(r.caseId);
+        }
+      }
+    }
+    const sliceArr = [...bySlice.entries()].map(([slice, cMap]) => {
+      const failedCases = [...cMap.entries()].filter(([, ok]) => !ok).map(([id]) => id).sort();
+      const total = cMap.size;
+      const passRate = total > 0 ? Number(((total - failedCases.length) / total).toFixed(4)) : 1;
+      return { slice, passRate, cases: total, failedCases };
+    });
+    sliceArr.sort((a, b) => a.passRate - b.passRate || a.slice.localeCompare(b.slice));
+    const worstSlice = sliceArr[0] ?? null;
+    const bestRate = sliceArr.reduce((acc, s) => Math.max(acc, s.passRate), 0);
+    const sliceGap = worstSlice ? Number((bestRate - worstSlice.passRate).toFixed(4)) : 0;
+    let topStageBottleneck: ScannedSliceSummary["topStageBottleneck"] = null;
+    if (stageFails.size > 0 && totalFailed.size > 0) {
+      const sortedStages = [...stageFails.entries()].sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0]));
+      const [stage, set] = sortedStages[0]!;
+      topStageBottleneck = { stage, failedCases: set.size, share: Number((set.size / totalFailed.size).toFixed(4)) };
+    }
+    if (sliceArr.length <= 1 && !topStageBottleneck && (sliceArr[0]?.slice === "default")) return null;
+    return { sliceCount: sliceArr.length, worstSlice, sliceGap, topStageBottleneck };
+  } catch {
+    return null;
+  }
+}
+
+function bundledClimbScript(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (const cand of [
+    join(here, "..", "assets", "engine", "climb.py"),
+    join(here, "assets", "engine", "climb.py"),
+    join(here, "..", "..", "assets", "engine", "climb.py"),
+  ]) {
+    if (existsSync(cand)) return cand;
+  }
+  throw new HillClimbError("Bundled climb.py not found; reinstall the plugin.", { code: "missing_engine" });
+}
+
+export function discoverRepository(repoPath: string): RepoDiscoveryResult {
+  const dir = resolveRepoDirectory(repoPath);
+  const script = bundledClimbScript();
+  const out = execFileSync("python3", ["-B", script, "discover", "--dir", dir, "--json"], {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 15_000,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+  });
+  return JSON.parse(out) as RepoDiscoveryResult;
+}
+
+export function forgeRepositoryClimb(repoPath: string, opts: ForgeClimbOptions): ForgeClimbResult {
+  const dir = resolveRepoDirectory(repoPath);
+  const name = opts.name.trim();
+  if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) {
+    throw new HillClimbError(`Invalid climb name ${JSON.stringify(opts.name)}; use lowercase letters, digits, and dashes.`, {
+      code: "invalid_climb_name",
+    });
+  }
+  const script = bundledClimbScript();
+  const argv = ["-B", script, "forge", name, "--kind", opts.kind ?? "auto", "--dir", dir, "--json"];
+  if (opts.goal?.trim()) argv.push("--goal", opts.goal.trim());
+  if (opts.dataset?.trim()) argv.push("--dataset", opts.dataset.trim());
+  if (opts.groupKey?.trim()) argv.push("--group-key", opts.groupKey.trim());
+  if (opts.candidate?.trim()) argv.push("--candidate", opts.candidate.trim());
+  if (opts.vault?.trim()) argv.push("--vault", opts.vault.trim());
+  if (opts.apply) argv.push("--apply");
+  const out = execFileSync("python3", argv, {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 20_000,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+  });
+  clearScanCache(dir);
+  return JSON.parse(out) as ForgeClimbResult;
+}
+
+export function getClimbCompass(repoPath: string, name?: string): ClimbCompassResult {
+  const dir = resolveRepoDirectory(repoPath);
+  const script = bundledClimbScript();
+  const argv = ["-B", script, "next"];
+  if (name?.trim()) argv.push(name.trim());
+  argv.push("--json");
+  const out = execFileSync("python3", argv, {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 15_000,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+  });
+  return JSON.parse(out) as ClimbCompassResult;
+}
 const climbStatMemo = new Map<
   string,
   {
@@ -1533,13 +1852,14 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
   const cacheKey = `${normalizedMain}|${rowLimit}|${includeNotes ? 1 : 0}`;
   const nowMs = Date.now();
 
+  const currentFp = bypassCache ? "" : repoFastFingerprint(normalizedMain);
   if (!bypassCache) {
     const cached = scanCache.get(cacheKey);
     const cachedHasLiveRun = Boolean(
       cached?.value.climbs.some((c) => c.running || c.raceLanes?.some((l) => l.status === "running")),
     );
     const effectiveTtl = cachedHasLiveRun ? 1_000 : SCAN_CACHE_TTL_MS;
-    if (cached && nowMs - cached.at < effectiveTtl) {
+    if (cached && cached.fp === currentFp && nowMs - cached.at < effectiveTtl) {
       return cached.value;
     }
   }
@@ -1888,6 +2208,8 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
         paretoFront: readParetoFront(climbDir),
         archiveSummary: readArchiveSummary(climbDir, card.direction),
         telemetrySummary: readTelemetrySummary(climbDir),
+        cacheStats: readEvalCacheStats(climbDir),
+        sliceSummary: readSliceSummary(climbDir),
         vaultStatus: readVaultStatus(card as unknown as Record<string, unknown>, allRows as unknown as Array<Record<string, unknown>>, climbDir),
         attestation: readAttestationSummary(climbDir),
         statTest: typeof card.stat_test === "string" && card.stat_test.trim() ? card.stat_test.trim() : null,
@@ -1979,6 +2301,6 @@ export function scanProjectClimbs(repoPath: string | null, opts?: ScanProjectCli
     climbs,
     warnings,
   };
-  scanCache.set(cacheKey, { at: Date.now(), value: result });
+  scanCache.set(cacheKey, { at: Date.now(), fp: currentFp || repoFastFingerprint(normalizedMain), value: result });
   return result;
 }

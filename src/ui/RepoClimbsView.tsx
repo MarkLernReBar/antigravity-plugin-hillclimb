@@ -1,4 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  ClimbCompassResult,
+  ForgeClimbResult,
+  RepoDiscoveryResult,
+  ScannedCacheStats,
+  ScannedSliceSummary,
+} from "../repo-ops.js";
+import { TrajectoryChart } from "./TrajectoryChart.js";
+import { MissionForge } from "./MissionForge.js";
 
 export interface ScannedClimbRow {
   kind: string;
@@ -46,6 +55,8 @@ export interface ClimbSteerRequest {
     | "archive_checkout"
     | "race_graft"
     | "race_promote"
+    | "race_run"
+    | "ablate"
     | "attest"
     | "verify_invariants"
     | "preflight_adversarial"
@@ -220,6 +231,8 @@ export interface ScannedClimb {
   paretoFront?: ScannedParetoFront | null;
   archiveSummary?: ScannedArchiveSummary | null;
   telemetrySummary?: ScannedTelemetrySummary | null;
+  cacheStats?: ScannedCacheStats | null;
+  sliceSummary?: ScannedSliceSummary | null;
   vaultStatus?: ScannedVaultStatus | null;
   attestation?: ScannedAttestationSummary | null;
   statTest?: string | null;
@@ -2234,6 +2247,189 @@ function buildClimbContextMarkdown(climb: ScannedClimb): string {
   return lines.join("\n");
 }
 
+function MissionCompassHero({
+  climb,
+  onLoadCompass,
+  onSteerClimb,
+}: {
+  climb: ScannedClimb;
+  onLoadCompass?: (climbName: string, directory?: string) => Promise<ClimbCompassResult>;
+  onSteerClimb?: (req: ClimbSteerRequest) => Promise<{ ok: boolean; message: string }>;
+}) {
+  const [compass, setCompass] = useState<ClimbCompassResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+
+  useEffect(() => {
+    setCompass(null);
+    setActionMsg(null);
+  }, [climb.id]);
+
+  const refreshCompass = async () => {
+    if (!onLoadCompass) return;
+    setLoading(true);
+    setActionMsg(null);
+    try {
+      const res = await onLoadCompass(climb.name, climb.directory);
+      setCompass(res);
+    } catch (err) {
+      setActionMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const triggerSteer = async (action: "ablate" | "race_run") => {
+    if (!onSteerClimb) return;
+    setBusyAction(action);
+    setActionMsg(null);
+    try {
+      const res = await onSteerClimb({
+        climbName: climb.name,
+        directory: climb.directory,
+        action,
+      });
+      setActionMsg({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setActionMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const st = statusOf(climb.verdict, climb);
+  const cache = climb.cacheStats;
+  const sliceSum = climb.sliceSummary;
+  const worstSlice = compass?.worst_slice
+    ? {
+        slice: compass.worst_slice.slice,
+        passRate: compass.worst_slice.pass_rate,
+        cases: compass.worst_slice.cases,
+      }
+    : sliceSum?.worstSlice ?? null;
+  const topStage = compass?.stage_bottlenecks?.[0]
+    ? {
+        stage: compass.stage_bottlenecks[0].stage,
+        failedCases: compass.stage_bottlenecks[0].failed_cases,
+        share: compass.stage_bottlenecks[0].share,
+      }
+    : sliceSum?.topStageBottleneck ?? null;
+  const hasLanes = Boolean(climb.raceLanes && climb.raceLanes.length > 0);
+  const headline = compass?.headline ?? plainSummary(climb);
+  const phaseTag = compass ? `${compass.phase} · ${compass.action.replaceAll("_", " ")}` : st.label;
+
+  return (
+    <section className={`cl-compass cl-compass-${st.tone}`} aria-label="Mission Compass">
+      <div className="cl-compass-top">
+        <div className="cl-compass-badges">
+          <span className="cl-section-label">Mission Compass</span>
+          <span className={`cl-pill cl-pill-${st.tone}`}>{phaseTag}</span>
+          {cache && (cache.hits > 0 || cache.entries > 0) ? (
+            <span
+              className="cl-pill cl-pill-info"
+              title={`EvalCache: ${cache.entries} entries, ${cache.hits} hits / ${cache.misses} misses`}
+            >
+              Cache {cache.hits} hit{cache.hits === 1 ? "" : "s"}
+              {cache.secondsSaved > 0.05 ? ` · ${cache.secondsSaved.toFixed(1)}s saved` : ""}
+            </span>
+          ) : null}
+          {worstSlice ? (
+            <span
+              className={`cl-pill ${worstSlice.passRate < 0.7 ? "cl-pill-warn" : "cl-pill-muted"}`}
+              title={`Group-DRO worst slice (${worstSlice.cases} cases)`}
+            >
+              Worst slice: {worstSlice.slice} ({Math.round(worstSlice.passRate * 100)}%)
+            </span>
+          ) : null}
+          {topStage ? (
+            <span className="cl-pill cl-pill-warn" title="Stage where most failures originate">
+              Bottleneck: {topStage.stage} ({Math.round(topStage.share * 100)}%)
+            </span>
+          ) : null}
+        </div>
+        <div className="cl-compass-actions">
+          {onLoadCompass ? (
+            <button
+              type="button"
+              className="hill-action-btn"
+              disabled={loading || busyAction !== null}
+              onClick={() => void refreshCompass()}
+            >
+              {loading ? "Loading…" : compass ? "Refresh Compass" : "Load Next Action"}
+            </button>
+          ) : null}
+          {onSteerClimb ? (
+            <button
+              type="button"
+              className="hill-action-btn"
+              disabled={busyAction !== null}
+              title="Counterfactually revert each changed file in an isolated worktree to detect zero-gain bloat"
+              onClick={() => void triggerSteer("ablate")}
+            >
+              {busyAction === "ablate" ? "Ablating…" : "Ablate Bloat"}
+            </button>
+          ) : null}
+          {onSteerClimb && hasLanes ? (
+            <button
+              type="button"
+              className="hc-btn hc-btn-primary"
+              disabled={busyAction !== null}
+              title="Run all pending race lanes concurrently and auto-graft complementary winners"
+              onClick={() => void triggerSteer("race_run")}
+            >
+              {busyAction === "race_run" ? "Racing…" : "Run Parallel Race"}
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <p className="cl-compass-headline">{headline}</p>
+      {climb.goal ? (
+        <p className="cl-goal">
+          <strong>Goal:</strong> {climb.goal}
+        </p>
+      ) : null}
+
+      {compass?.next_command ? (
+        <div className="cl-compass-cmd">
+          <code>{compass.next_command}</code>
+          <button
+            type="button"
+            className="hill-action-btn"
+            onClick={() => {
+              if (typeof navigator !== "undefined" && navigator.clipboard) {
+                void navigator.clipboard.writeText(compass.next_command);
+                setCopiedCmd(true);
+                setTimeout(() => setCopiedCmd(false), 1500);
+              }
+            }}
+          >
+            {copiedCmd ? "Copied ✓" : "Copy"}
+          </button>
+        </div>
+      ) : null}
+
+      {compass && compass.dead_ends.length > 0 ? (
+        <p className="cl-small cl-muted" style={{ margin: 0 }}>
+          <strong>Dead ends to skip:</strong> {compass.dead_ends.slice(0, 3).join(" · ")}
+        </p>
+      ) : null}
+
+      {actionMsg ? (
+        <p
+          className={`cl-small ${actionMsg.ok ? "cl-split-delta-ok" : "cl-split-delta-warn"}`}
+          role="status"
+          style={{ margin: 0 }}
+        >
+          {actionMsg.text}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
 export function RepoClimbsView({
   payload,
   loading,
@@ -2246,6 +2442,11 @@ export function RepoClimbsView({
   onAttachContext,
   onOpenFile,
   onSteerClimb,
+  onDiscover,
+  onForge,
+  onLoadCompass,
+  initialSelectedClimbId,
+  openForgeNonce,
 }: {
   payload: RepoClimbsPayload | null;
   loading: boolean;
@@ -2258,13 +2459,35 @@ export function RepoClimbsView({
   onAttachContext?: (id: string, label: string, markdown: string) => Promise<void>;
   onOpenFile?: (filePath: string, baseDir?: string | null) => Promise<void>;
   onSteerClimb?: (req: ClimbSteerRequest) => Promise<{ ok: boolean; message: string }>;
+  onDiscover?: () => Promise<RepoDiscoveryResult>;
+  onForge?: (opts: {
+    name: string;
+    kind: "auto" | "code" | "perf" | "agent" | "prompt" | "rag" | "api" | "ui";
+    goal?: string;
+    dataset?: string;
+    candidate?: string;
+    apply?: boolean;
+  }) => Promise<ForgeClimbResult>;
+  onLoadCompass?: (climbName: string, directory?: string) => Promise<ClimbCompassResult>;
+  initialSelectedClimbId?: string | null;
+  openForgeNonce?: number;
 }) {
   const [scope, setScope] = useState<"current" | "all">("current");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialSelectedClimbId ?? null);
   const [logSourceByClimb, setLogSourceByClimb] = useState<Record<string, string>>({});
   const [trackingId, setTrackingId] = useState<string | null>(null);
   const [togglingAuto, setTogglingAuto] = useState(false);
   const [upgradingEngine, setUpgradingEngine] = useState(false);
+  const [forgeOpen, setForgeOpen] = useState(false);
+  const [chartMode, setChartMode] = useState<"trajectory" | "attempts">("trajectory");
+
+  useEffect(() => {
+    if (initialSelectedClimbId) setSelectedId(initialSelectedClimbId);
+  }, [initialSelectedClimbId]);
+
+  useEffect(() => {
+    if (openForgeNonce && openForgeNonce > 0) setForgeOpen(true);
+  }, [openForgeNonce]);
 
   if (loading && !payload) {
     return <p className="cl-loading" role="status">Checking repository for active climbs…</p>;
@@ -2351,11 +2574,33 @@ export function RepoClimbsView({
           ) : (
             <span className="cl-muted">Updates every 10s</span>
           )}
+          {onDiscover && onForge ? (
+            <button
+              type="button"
+              className="hc-btn hc-btn-primary"
+              aria-expanded={forgeOpen}
+              onClick={() => setForgeOpen((open) => !open)}
+            >
+              {forgeOpen ? "Hide Mission Forge" : "+ New climb"}
+            </button>
+          ) : null}
           <button type="button" className="hill-action-btn" onClick={onRefresh} disabled={loading}>
             {loading ? "Refreshing…" : "Refresh"}
           </button>
         </div>
       </div>
+
+      {forgeOpen && onDiscover && onForge ? (
+        <MissionForge
+          onDiscover={onDiscover}
+          onForge={async (opts) => {
+            const res = await onForge(opts);
+            if (opts.apply) onRefresh();
+            return res;
+          }}
+          onClose={() => setForgeOpen(false)}
+        />
+      ) : null}
 
       {payload.engineDrift === "diverged" || (payload.engineDrift === "missing" && payload.climbs.length > 0) ? (
         <div className="cl-engine-banner">
@@ -2391,13 +2636,24 @@ export function RepoClimbsView({
       ) : null}
 
       {visible.length === 0 ? (
-        <div className="cl-empty">
-          <h3>No climbs running yet</h3>
-          <p>
-            When an agent runs <code>climb.py</code> in this project or a swarm worktree, its live score trajectory and
-            every edit it tries will show up here.
-          </p>
-        </div>
+        onDiscover && onForge && !forgeOpen ? (
+          <MissionForge
+            onDiscover={onDiscover}
+            onForge={async (opts) => {
+              const res = await onForge(opts);
+              if (opts.apply) onRefresh();
+              return res;
+            }}
+          />
+        ) : (
+          <div className="cl-empty">
+            <h3>No climbs running yet</h3>
+            <p>
+              When an agent runs <code>climb.py</code> in this project or a swarm worktree, its live score trajectory and
+              every edit it tries will show up here.
+            </p>
+          </div>
+        )
       ) : (
         <>
           {visible.length > 1 ? (
@@ -2551,10 +2807,18 @@ export function RepoClimbsView({
                   <RunningBanner running={chosen.running} avgSeconds={chosen.avgCheckSeconds} />
                 ) : null}
 
-                <div className={`cl-summary cl-summary-${statusOf(chosen.verdict, chosen).tone}`}>
-                  <p>{plainSummary(chosen)}</p>
-                  {chosen.goal ? <p className="cl-goal"><strong>Goal:</strong> {chosen.goal}</p> : null}
-                </div>
+                {chosen.status === "active" ? (
+                  <MissionCompassHero
+                    climb={chosen}
+                    onLoadCompass={onLoadCompass}
+                    onSteerClimb={onSteerClimb}
+                  />
+                ) : (
+                  <div className={`cl-summary cl-summary-${statusOf(chosen.verdict, chosen).tone}`}>
+                    <p>{plainSummary(chosen)}</p>
+                    {chosen.goal ? <p className="cl-goal"><strong>Goal:</strong> {chosen.goal}</p> : null}
+                  </div>
+                )}
 
                 {chosen.status === "active" ? <SplitTelemetryStrip climb={chosen} /> : null}
 
@@ -2678,7 +2942,39 @@ export function RepoClimbsView({
                       })()}
                     </div>
 
-                    <ScoreChart climb={chosen} />
+                    <div className="cl-chart-switch-row">
+                      <div className="cl-seg cl-seg-sm" role="tablist" aria-label="Chart view">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={chartMode === "trajectory"}
+                          className={chartMode === "trajectory" ? "is-active" : ""}
+                          onClick={() => setChartMode("trajectory")}
+                        >
+                          3-Split Trajectory
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={chartMode === "attempts"}
+                          className={chartMode === "attempts" ? "is-active" : ""}
+                          onClick={() => setChartMode("attempts")}
+                        >
+                          All Attempts &amp; Relocks
+                        </button>
+                      </div>
+                    </div>
+                    {chartMode === "trajectory" ? (
+                      <TrajectoryChart
+                        rows={chosen.rows}
+                        baseline={chosen.baseline}
+                        target={chosen.target}
+                        holdoutTarget={chosen.holdoutTarget}
+                        direction={chosen.direction}
+                      />
+                    ) : (
+                      <ScoreChart climb={chosen} />
+                    )}
                     <BreakdownCard climb={chosen} onOpenFile={onOpenFile} />
                     <StepTimeline key={chosen.id} climb={chosen} />
 

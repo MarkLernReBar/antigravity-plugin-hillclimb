@@ -1386,13 +1386,18 @@ def _case_telemetry_rows(kit: str, result: dict) -> list[dict]:
         for item in result["cases"]:
             ok = bool(item.get("correct"))
             row: dict[str, object] = {"case_id": item["id"], "passed": ok, "score": 1 if ok else 0}
+            if item.get("tag"):
+                row["slice"] = str(item["tag"])
             if not ok and item.get("reason"):
                 row["error_class"] = str(item["reason"])
             out.append(row)
     elif kit == "latency-cost" and isinstance(result.get("cases"), list):
         for item in result["cases"]:
             ms = float(item.get("useful_ms", 0.0))
-            out.append({"case_id": item["id"], "passed": True, "score": ms, "latency_ms": ms})
+            row = {"case_id": item["id"], "passed": True, "score": ms, "latency_ms": ms}
+            if item.get("tag"):
+                row["slice"] = str(item["tag"])
+            out.append(row)
     elif kit == "retrieval" and isinstance(result.get("queries"), list):
         for item in result["queries"]:
             rr = float(item.get("rr", 0.0))

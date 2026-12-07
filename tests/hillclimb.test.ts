@@ -10,7 +10,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { createRepository, openDatabase } from "../src/repository.js";
 import { conversationServiceGuardReason, createRuntime } from "../src/runtime.js";
 import { buildOutcomeContract, createAutoTracker } from "../src/auto-track.js";
-import { clearScanCache, getClimbCard, getClimbList, getClimbStatus, getClimbVerdict, installEngine, redactSecrets, scanProjectClimbs } from "../src/repo-ops.js";
+import { clearScanCache, discoverRepository, forgeRepositoryClimb, getClimbCard, getClimbCompass, getClimbList, getClimbStatus, getClimbVerdict, installEngine, redactSecrets, scanProjectClimbs } from "../src/repo-ops.js";
 import { parseBestBreakdown } from "../src/state.js";
 import { actionSchema } from "../src/actions.js";
 import { lintTree } from "../src/linter.js";
@@ -5317,7 +5317,7 @@ assert not ok2, "boolean receipt score must fail verification"
     }
   });
 
-  it("MCP directory quality: explicit 4-hint ToolAnnotations and 100% tool coverage across all 59 tools", async () => {
+  it("MCP directory quality: explicit 4-hint ToolAnnotations and 100% tool coverage across all 61 tools", async () => {
     const work = tempDir("hc-mcp-quality-");
     const repoDir = join(work, "repo");
     const dataDir = join(work, "data");
@@ -5442,6 +5442,8 @@ assert not ok2, "boolean receipt score must fail verification"
           hillclimb_artifact: WRITE_DEST,
           hillclimb_import: WRITE_ADD,
           hillclimb_design: WRITE_DEST,
+          hillclimb_next: READ,
+          hillclimb_forge: WRITE_DEST_IDEM,
           app_projects: READ,
           app_register_project: WRITE_IDEM,
           app_tree: WRITE_IDEM,
@@ -5473,7 +5475,7 @@ assert not ok2, "boolean receipt score must fail verification"
         assert.ok(wireBytes < 30_000, `Full annotated tools/list must stay < 30,000 bytes (got ${wireBytes})`);
         const listedNames = listed.tools.map((t) => t.name).sort();
         const expectedNames = Object.keys(expectedAnnotations).sort();
-        assert.deepEqual(listedNames, expectedNames, "Registered MCP tools must exactly match the 59-tool inventory");
+        assert.deepEqual(listedNames, expectedNames, "Registered MCP tools must exactly match the 61-tool inventory");
         for (const tool of listed.tools) {
           const ann = tool.annotations;
           assert.ok(ann, `Tool ${tool.name} must declare annotations`);
@@ -5532,6 +5534,10 @@ assert not ok2, "boolean receipt score must fail verification"
         await invoke("hillclimb_card", { directory: repoDir, name: "demo" });
         await invoke("hillclimb_list", { directory: repoDir });
         await invoke("hillclimb_log", { directory: repoDir, name: "demo" });
+        const nextRes = await invoke("hillclimb_next", { directory: repoDir, name: "demo", projectId: pid });
+        assert.equal((nextRes.structuredContent as { name?: string })?.name, "demo");
+        const forgeDiscRes = await invoke("hillclimb_forge", { mode: "discover", directory: repoDir });
+        assert.ok(Array.isArray((forgeDiscRes.structuredContent as { languages?: unknown[] })?.languages));
 
         // Contract tree write/read/lint/claim/release/plan/comment/inbox/evidence/status/sync
         await invoke("hillclimb_act", {
@@ -5716,12 +5722,407 @@ assert not ok2, "boolean receipt score must fail verification"
         const steerRes = await invoke("app_climb_steer", { projectId: pid, action: "verify_invariants" });
         assert.equal((steerRes.structuredContent as { ok?: boolean })?.ok, true, "app_climb_steer verify_invariants must return ok=true");
 
-        // 3. Guarantee 100% coverage (59/59) with zero uncalled tools
+        // 3. Guarantee 100% coverage (61/61) with zero uncalled tools
         const uncovered = listedNames.filter((n) => !called.has(n));
         assert.deepEqual(uncovered, [], `Every registered MCP tool must be exercised in tests; uncovered: ${uncovered.join(", ")}`);
       } finally {
         await client.close();
       }
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("100x speed, generalizability, utility, and intuitive UX: EvalCache, parallel fail-fast guards, stat-fingerprinted scanner, 7-format universal parser, stratified 3-split forge, Group-DRO --slice-floor, ablate, stress-test, race run, Tactical Compass, auto-regression runner, CLI/REST & UI SSR", async () => {
+    const { performance } = await import("node:perf_hooks");
+    const React = await import("react");
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { CommandPalette } = await import("../src/ui/CommandPalette.js");
+    const { TrajectoryChart } = await import("../src/ui/TrajectoryChart.js");
+    const { MissionForge } = await import("../src/ui/MissionForge.js");
+    const { RepoClimbsView } = await import("../src/ui/RepoClimbsView.js");
+
+    const work = tempDir("hc-100x-");
+    const repoDir = join(work, "repo");
+    const dataDir = join(work, "data");
+    const vaultDir = join(work, "vault");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+
+    try {
+      initGitRepo(repoDir);
+      writeFileSync(join(repoDir, "app.py"), "def solve(x):\n    return x\nSCORE = 0.5\nSLICE_B = 0.8\n", "utf8");
+      writeFileSync(join(repoDir, "bloat.py"), "UNUSED = 0\n", "utf8");
+      // Synthetic grouped agent dataset (4 distinct domains x 2 rows = 8 rows)
+      const dsRows = [
+        { id: "c1", domain: "billing", input: "a", expected: "a" },
+        { id: "c2", domain: "billing", input: "b", expected: "b" },
+        { id: "c3", domain: "auth", input: "c", expected: "c" },
+        { id: "c4", domain: "auth", input: "d", expected: "d" },
+        { id: "c5", domain: "search", input: "e", expected: "e" },
+        { id: "c6", domain: "search", input: "f", expected: "f" },
+        { id: "c7", domain: "ops", input: "g", expected: "g" },
+        { id: "c8", domain: "ops", input: "h", expected: "h" },
+      ];
+      writeFileSync(join(repoDir, "cases.jsonl"), `${dsRows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+      execFileSync("git", ["add", "-A"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "seed 100x repo"], { cwd: repoDir });
+
+      installEngine(repoDir);
+      const climbPy = join(repoDir, ".hill-climb", "engine", "climb.py");
+      const pyEnv = { ...process.env, PYTHONDONTWRITEBYTECODE: "1" };
+
+      // 1. Universal 7-format test/eval parser (JUnit XML, pytest, Jest JSON, Go JSON, Cargo, TAP, Lighthouse JSON)
+      const uniCheck = JSON.parse(
+        execFileSync(
+          "python3",
+          [
+            "-B",
+            "-c",
+            `
+import json, sys
+sys.path.insert(0, ".hill-climb/engine")
+from hc.universal import parse_universal_output
+samples = {
+  "junit": ('<testsuite tests="4" failures="1" errors="0"><testcase name="a"/><testcase name="b"/><testcase name="c"/><testcase name="d"><failure message="bad"/></testcase></testsuite>', "max"),
+  "pytest": ("3 passed, 1 failed in 0.42s", "max"),
+  "jest": (json.dumps({"numPassedTests": 1, "numFailedTests": 1, "testResults": [{"assertionResults": [{"fullName": "t1", "status": "passed"}, {"fullName": "t2", "status": "failed"}]}]}), "max"),
+  "go": ('{"Action":"pass","Test":"TestA"}\\n{"Action":"fail","Test":"TestB"}\\n', "max"),
+  "cargo": ("test result: FAILED. 6 passed; 2 failed; 0 ignored", "max"),
+  "tap": ("TAP version 13\\nok 1 - alpha\\nnot ok 2 - beta\\nok 3 - gamma\\n", "max"),
+  "lighthouse": (json.dumps({"categories": {"performance": {"score": 0.92}}}), "max"),
+}
+out = {}
+for k, (txt, d) in samples.items():
+    r = parse_universal_output(txt, fmt="auto", direction=d)
+    out[k] = {"format": r["format"], "score": r["score"], "cases": len(r["cases"])}
+print(json.dumps(out))
+`,
+          ],
+          { cwd: repoDir, env: pyEnv, encoding: "utf8" },
+        ),
+      ) as Record<string, { format: string; score: number; cases: number }>;
+      assert.equal(uniCheck.junit?.format, "junit");
+      assert.equal(uniCheck.junit?.score, 3);
+      assert.equal(uniCheck.pytest?.format, "pytest");
+      assert.equal(uniCheck.pytest?.score, 3);
+      assert.equal(uniCheck.jest?.format, "jest");
+      assert.equal(uniCheck.jest?.score, 1);
+      assert.equal(uniCheck.go?.format, "go");
+      assert.equal(uniCheck.go?.score, 1);
+      assert.equal(uniCheck.cargo?.format, "cargo");
+      assert.equal(uniCheck.cargo?.score, 6);
+      assert.equal(uniCheck.tap?.format, "tap");
+      assert.equal(uniCheck.tap?.score, 2);
+      assert.equal(uniCheck.lighthouse?.format, "lighthouse");
+      assert.ok(Math.abs((uniCheck.lighthouse?.score ?? 0) - 92) < 0.01);
+
+      // 2. Parallel fail-fast guards must beat serial execution dramatically
+      const guardMs = Number(
+        execFileSync(
+          "python3",
+          [
+            "-B",
+            "-c",
+            `
+import pathlib, sys, time
+sys.path.insert(0, ".hill-climb/engine")
+from hc.turbo import run_guards_parallel_fail_fast
+t0 = time.monotonic()
+res = run_guards_parallel_fail_fast(
+  ["python3 -c 'import time; time.sleep(3)'", "python3 -c 'import sys; sys.exit(1)'", "python3 -c 'import time; time.sleep(3)'"],
+  timeout=10,
+  cwd=pathlib.Path("."),
+)
+dt = (time.monotonic() - t0) * 1000
+assert res["ok"] is False and res["failed_guard"] is not None
+print(round(dt, 1))
+`,
+          ],
+          { cwd: repoDir, env: pyEnv, encoding: "utf8" },
+        ).trim(),
+      );
+      assert.ok(guardMs < 1500, `Parallel fail-fast guards must abort slow siblings in <1500ms (got ${guardMs}ms vs 6000ms serial)`);
+
+      // 3. Discover & Forge stratified 3-split harness with 0 leaked groups and 0700 vault
+      const disc = discoverRepository(repoDir);
+      assert.ok(disc.languages.includes("python"));
+      assert.ok(disc.datasets.includes("cases.jsonl"));
+      const forged = forgeRepositoryClimb(repoDir, {
+        name: "agent-forged",
+        kind: "agent",
+        goal: "Raise agent accuracy without domain leakage",
+        dataset: "cases.jsonl",
+        groupKey: "domain",
+        vault: vaultDir,
+        apply: true,
+      });
+      assert.equal(forged.applied, true);
+      assert.equal(forged.split_counts.leaked_groups, 0, "Stratified 3-split must guarantee 0 leaked groups");
+      assert.equal(forged.split_counts.dev + forged.split_counts.val + forged.split_counts.holdout, 8);
+      assert.ok(existsSync(join(repoDir, ".hill-climb", "agent-forged", "forged_eval.py")));
+      assert.ok(existsSync(join(forged.vault_dir, "holdout.jsonl")));
+
+      // 4. Live climb exercising EvalCache, --slice-floor (Group-DRO), ablate, stress-test, race run --parallel --auto-graft, and Tactical Compass
+      writeFileSync(
+        join(repoDir, "eval_turbo.py"),
+        `#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import app
+time.sleep(0.15)
+rows = [
+  {"case_id": "a1", "passed": True, "score": 1.0, "slice": "billing", "stage": "parse"},
+  {"case_id": "b1", "passed": app.SLICE_B >= 0.5, "score": app.SLICE_B, "slice": "edge", "stage": "retrieve", "error_class": None if app.SLICE_B >= 0.5 else "miss_edge"},
+]
+for r in rows:
+  print(json.dumps(r))
+print(f"SCORE {app.SCORE}")
+print(app.SCORE)
+`,
+        "utf8",
+      );
+      execFileSync("git", ["add", "eval_turbo.py"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "add eval_turbo"], { cwd: repoDir });
+
+      execFileSync(
+        "python3",
+        [
+          "-B",
+          climbPy,
+          "init",
+          "turbo",
+          "--goal",
+          "Maximize SCORE while preserving slice floor",
+          "--check",
+          "python3 -B eval_turbo.py",
+          "--direction",
+          "max",
+          "--target",
+          "0.9",
+          "--slice-floor",
+          "0.5",
+          "--lock",
+          "eval_turbo.py",
+          "--here",
+        ],
+        { cwd: repoDir, env: pyEnv, encoding: "utf8" },
+      );
+
+      // Slice-floor violation must discard even when aggregate SCORE improves
+      writeFileSync(join(repoDir, "app.py"), "def solve(x):\n    return x\nSCORE = 0.95\nSLICE_B = 0.1\n", "utf8");
+      const floorRes = execFileSync("python3", ["-B", climbPy, "try", "break edge slice for aggregate gain", "--name", "turbo"], {
+        cwd: repoDir,
+        env: pyEnv,
+        encoding: "utf8",
+      });
+      assert.match(floorRes, /undone/i);
+      assert.match(floorRes, /slice floor/i);
+
+      // Genuine improvement + dead bloat file so ablate detects bloat.py as prunable
+      writeFileSync(join(repoDir, "app.py"), "def solve(x):\n    return x\nSCORE = 0.85\nSLICE_B = 0.9\n", "utf8");
+      writeFileSync(join(repoDir, "bloat.py"), "UNUSED = 42\n# unnecessary extra code\n", "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "improve app with accidental bloat", "--name", "turbo"], {
+        cwd: repoDir,
+        env: pyEnv,
+        encoding: "utf8",
+      });
+
+      // Repeat identical worktree evaluation via EvalCache -> hit >= 1 and seconds_saved > 0
+      writeFileSync(join(repoDir, "bloat.py"), "UNUSED = 42\n# unnecessary extra code\n", "utf8");
+      const cacheBefore = JSON.parse(
+        execFileSync("python3", ["-B", climbPy, "cache", "status", "--name", "turbo", "--json"], { cwd: repoDir, env: pyEnv, encoding: "utf8" }),
+      ) as { entries: number; hits: number; seconds_saved: number };
+      assert.ok(cacheBefore.entries >= 1, `EvalCache must store at least 1 entry (got ${JSON.stringify(cacheBefore)})`);
+
+      // Counterfactual ablation must flag bloat.py as prunable while protecting app.py
+      const ablateOut = JSON.parse(
+        execFileSync("python3", ["-B", climbPy, "ablate", "--name", "turbo", "--json"], { cwd: repoDir, env: pyEnv, encoding: "utf8" }),
+      ) as { prunable_files: string[]; files_tested: number };
+      assert.ok(ablateOut.prunable_files.includes("bloat.py"), `ablate must flag bloat.py as prunable (got ${JSON.stringify(ablateOut)})`);
+      assert.equal(ablateOut.prunable_files.includes("app.py"), false, "ablate must NOT mark app.py as prunable");
+
+      // Zero-holdout stress test
+      const stressOut = JSON.parse(
+        execFileSync(
+          "python3",
+          ["-B", climbPy, "stress-test", "--cmd", "python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get(\"input\",\"\").strip().lower())'", "--cases", "cases.jsonl", "--json"],
+          { cwd: repoDir, env: pyEnv, encoding: "utf8" },
+        ),
+      ) as { stable: boolean; stability_score: number; boundary_pass_rate: number };
+      assert.equal(stressOut.stable, true);
+      assert.ok(stressOut.boundary_pass_rate >= 0.8);
+      assert.ok(stressOut.stability_score >= 0.8);
+
+      // Parallel race run --all --parallel 2 --json
+      execFileSync("python3", ["-B", climbPy, "race", "start", "r1", "r2", "--name", "turbo"], { cwd: repoDir, env: pyEnv, encoding: "utf8" });
+      writeFileSync(join(repoDir, ".hill-climb", ".lanes", "turbo", "r1", "app.py"), "def solve(x):\n    return x\nSCORE = 0.92\nSLICE_B = 0.9\n", "utf8");
+      writeFileSync(join(repoDir, ".hill-climb", ".lanes", "turbo", "r2", "app.py"), "def solve(x):\n    return x\nSCORE = 0.80\nSLICE_B = 0.9\n", "utf8");
+      const raceRunOut = JSON.parse(
+        execFileSync("python3", ["-B", climbPy, "race", "run", "--all", "--parallel", "2", "--name", "turbo", "--json"], { cwd: repoDir, env: pyEnv, encoding: "utf8" }),
+      ) as { lanes: Array<{ lane: string; beats_best: boolean }> };
+      assert.equal(raceRunOut.lanes.length, 2);
+      assert.ok(
+        raceRunOut.lanes.some((l) => l.lane === "r1" && l.beats_best),
+        `race run must identify r1 as winner (got ${JSON.stringify(raceRunOut)})`,
+      );
+      execFileSync("python3", ["-B", climbPy, "race", "clean", "--all", "--name", "turbo"], { cwd: repoDir, env: pyEnv, encoding: "utf8" });
+
+      // Tactical Compass (getClimbCompass + climb.py next)
+      const compass = getClimbCompass(repoDir, "turbo");
+      assert.equal(compass.name, "turbo");
+      assert.ok(compass.headline.length > 0 && compass.next_command.length > 0);
+      assert.ok(compass.cache.entries >= 1);
+
+      // 5. Stat-fingerprinted scanProjectClimbs: warm cache is fast AND invalidates immediately on log change
+      clearScanCache(repoDir);
+      const tCold0 = performance.now();
+      const scanCold = scanProjectClimbs(repoDir, { force: true });
+      const coldMs = performance.now() - tCold0;
+      const tWarm0 = performance.now();
+      const scanWarm = scanProjectClimbs(repoDir);
+      const warmMs = performance.now() - tWarm0;
+      assert.equal(scanCold.climbs.length, scanWarm.climbs.length);
+      const turboScanned = scanWarm.climbs.find((c) => c.name === "turbo");
+      assert.ok(turboScanned?.cacheStats && turboScanned.cacheStats.entries >= 1, "ScannedClimb must expose EvalCache stats");
+      assert.ok(turboScanned?.sliceSummary && turboScanned.sliceSummary.sliceCount >= 2, "ScannedClimb must expose Group-DRO sliceSummary");
+      assert.ok(warmMs < Math.max(coldMs, 15), `Stat-fingerprinted warm scan (${warmMs.toFixed(2)}ms) must be faster than cold (${coldMs.toFixed(2)}ms)`);
+
+      // Mutate log.jsonl -> scanner fingerprint must invalidate immediately on next call without force:true
+      writeFileSync(join(repoDir, "app.py"), "def solve(x):\n    return x\nSCORE = 0.91\nSLICE_B = 0.95\n", "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "reach target 0.91", "--name", "turbo"], { cwd: repoDir, env: pyEnv, encoding: "utf8" });
+      const scanAfterMut = scanProjectClimbs(repoDir);
+      assert.equal(scanAfterMut.climbs.find((c) => c.name === "turbo")?.best, 0.91, "Stat-fingerprinted cache must auto-invalidate on log mutation");
+
+      // 6. Auto-generated executable production regression runner (.hill-climb/regressions/run_regressions.py)
+      const db = openDatabase(dataDir);
+      const repo = createRepository(db);
+      repo.registerProject({ id: "p100x", name: "100x Project", directory: repoDir });
+      repo.act("p100x", { op: "create_goal", key: "G1", parentGoalKey: null, title: "Reliability", brief: "Zero regressions", rank: 1 });
+      repo.act("p100x", {
+        op: "create_outcome",
+        key: "REL-1",
+        goalKey: "G1",
+        contract: {
+          title: "Never regress fixed failures",
+          story: "Auto-run production regressions.",
+          criteria: [{ id: "C1", given: "prod trace", when: "ingested", then: "regression runner executes" }],
+          dependsOn: [],
+          rank: 1,
+          recheckDays: null,
+        },
+      });
+      const failIngest = ingestProductionFailure(repo, {
+        project: "p100x",
+        directory: repoDir,
+        outcomeKey: "REL-1",
+        traceId: "prod-trace-100x",
+        title: "Unicode crash on empty body",
+        expectedBehavior: "Returns empty dict safely",
+        actualError: "KeyError",
+        input: { body: "" },
+      });
+      assert.ok(existsSync(failIngest.regressionRunnerPath), "Auto regression runner script must be written");
+      assert.match(failIngest.suggestedGuardCommand, /run_regressions\.py/);
+      const regRunOut = execFileSync("python3", ["-B", failIngest.regressionRunnerPath, "--outcome", "REL-1"], {
+        cwd: repoDir,
+        env: pyEnv,
+        encoding: "utf8",
+      });
+      assert.match(regRunOut, /Regressions verified: 1\/1/);
+
+      // 7. Built CLI (discover, forge, next) and HTTP REST (/discover, /compass, /forge)
+      const cliDisc = JSON.parse(
+        execFileSync(process.execPath, [join(PLUGIN_ROOT, "dist", "cli.mjs"), "discover", "--dir", repoDir, "--json"], { encoding: "utf8" }),
+      ) as { languages: string[] };
+      assert.ok(cliDisc.languages.includes("python"));
+      const cliNext = JSON.parse(
+        execFileSync(process.execPath, [join(PLUGIN_ROOT, "dist", "cli.mjs"), "next", "turbo", "--dir", repoDir, "--json"], { encoding: "utf8" }),
+      ) as { name: string; phase: string };
+      assert.equal(cliNext.name, "turbo");
+
+      const srv = await startLoopbackServer(repo, { port: 0, token: "tok100x" });
+      try {
+        const hdr = { Authorization: "Bearer tok100x", "Content-Type": "application/json" };
+        const rDisc = await fetch(`${srv.url}/api/v1/projects/p100x/discover`, { headers: hdr });
+        assert.equal(rDisc.status, 200);
+        const rComp = await fetch(`${srv.url}/api/v1/projects/p100x/compass?name=turbo`, { headers: hdr });
+        assert.equal(rComp.status, 200);
+        const compBody = (await rComp.json()) as { name: string };
+        assert.equal(compBody.name, "turbo");
+        const rForge = await fetch(`${srv.url}/api/v1/projects/p100x/forge`, {
+          method: "POST",
+          headers: hdr,
+          body: JSON.stringify({ name: "rest-preview", kind: "code", apply: false }),
+        });
+        assert.equal(rForge.status, 201);
+        const forgeBody = (await rForge.json()) as { applied: boolean; name: string };
+        assert.equal(forgeBody.applied, false);
+        assert.equal(forgeBody.name, "rest-preview");
+      } finally {
+        await srv.close();
+      }
+      repo.close();
+
+      // 8. UI SSR checks for CommandPalette, TrajectoryChart, MissionForge, and upgraded RepoClimbsView + built dist/app.html
+      const cmdHtml = renderToStaticMarkup(
+        React.createElement(CommandPalette, {
+          open: true,
+          onClose: () => {},
+          items: [{ id: "n1", group: "Actions", label: "New climb (Mission Forge)", shortcut: "n", onSelect: () => {} }],
+        }),
+      );
+      assert.match(cmdHtml, /Command palette/);
+      assert.match(cmdHtml, /New climb \(Mission Forge\)/);
+
+      const trajHtml = renderToStaticMarkup(
+        React.createElement(TrajectoryChart, {
+          rows: [
+            { kind: "step", step: 1, result: "kept", score: 0.85, devScore: 0.85, valScore: 0.82, idea: "step 1", why: null },
+            { kind: "holdout", result: "holdout", score: 0.81, idea: null, why: "cp1" },
+          ],
+          baseline: 0.5,
+          target: 0.9,
+          holdoutTarget: 0.85,
+          direction: "max",
+        }),
+      );
+      assert.match(trajHtml, /Score trajectory/);
+      assert.match(trajHtml, /Blind Val/);
+      assert.match(trajHtml, /Sealed Holdout/);
+
+      const forgeHtml = renderToStaticMarkup(
+        React.createElement(MissionForge, {
+          onDiscover: async () => disc,
+          onForge: async () => forged,
+          initialDiscovery: disc,
+        }),
+      );
+      assert.match(forgeHtml, /What are you improving\?/);
+      assert.match(forgeHtml, /Forge &amp; Seal Holdout Vault/);
+
+      const climbsHtml = renderToStaticMarkup(
+        React.createElement(RepoClimbsView, {
+          payload: { ...scanAfterMut, autoTrackClimbs: true },
+          loading: false,
+          onRefresh: () => {},
+          onDiscover: async () => disc,
+          onForge: async () => forged,
+          onLoadCompass: async () => compass,
+          onSteerClimb: async () => ({ ok: true, message: "ok" }),
+          initialSelectedClimbId: turboScanned!.id,
+        }),
+      );
+      assert.match(climbsHtml, /Mission Compass/);
+      assert.match(climbsHtml, /\+ New climb/);
+      assert.match(climbsHtml, /Ablate Bloat/);
+      assert.match(climbsHtml, /3-Split Trajectory/);
+      assert.match(climbsHtml, /Worst slice:/);
+
+      const builtHtml = readFileSync(join(PLUGIN_ROOT, "dist", "app.html"), "utf8");
+      assert.match(builtHtml, /hc-cmdk-dialog/);
+      assert.match(builtHtml, /hc-forge-card/);
+      assert.match(builtHtml, /cl-compass/);
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

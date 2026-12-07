@@ -57,14 +57,31 @@ def parse_case_records(output_text: str, direction: str = "max") -> list[dict[st
         )
         raw_err = obj.get("error_class")
         error_class = str(raw_err).strip() if raw_err is not None and str(raw_err).strip() else None
+        raw_slice = obj.get("slice") or obj.get("category") or obj.get("tag") or obj.get("domain")
+        slice_val = str(raw_slice).strip() if raw_slice is not None and str(raw_slice).strip() else None
+        raw_stage = obj.get("stage") or obj.get("failure_stage")
+        stage_val = str(raw_stage).strip() if raw_stage is not None and str(raw_stage).strip() else None
+        raw_cost = obj.get("cost_usd")
+        cost_usd = (
+            float(raw_cost)
+            if not isinstance(raw_cost, bool) and isinstance(raw_cost, (int, float)) and math.isfinite(float(raw_cost))
+            else None
+        )
         seen_json_ids.add(case_id)
-        records.append({
+        rec_out: dict[str, Any] = {
             "case_id": case_id,
             "passed": passed,
             "score": score,
             "latency_ms": latency_ms,
             "error_class": error_class,
-        })
+        }
+        if slice_val is not None:
+            rec_out["slice"] = slice_val
+        if stage_val is not None:
+            rec_out["stage"] = stage_val
+        if cost_usd is not None:
+            rec_out["cost_usd"] = cost_usd
+        records.append(rec_out)
 
     if not records:
         kv = hc_stats.parse_case_scores(output_text or "")
@@ -108,6 +125,12 @@ def record_run_outputs(
                 "error_class": rec["error_class"],
                 "ts": now,
             }
+            if rec.get("slice") is not None:
+                row["slice"] = rec["slice"]
+            if rec.get("stage") is not None:
+                row["stage"] = rec["stage"]
+            if rec.get("cost_usd") is not None:
+                row["cost_usd"] = rec["cost_usd"]
             rows_to_write.append(json.dumps(row))
     if not rows_to_write:
         return 0

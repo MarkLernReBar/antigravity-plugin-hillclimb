@@ -17,8 +17,11 @@ import { createAutoTracker } from "./auto-track.js";
 import {
   checkEngineDrift,
   clearScanCache,
+  discoverRepository,
+  forgeRepositoryClimb,
   formatSetupText,
   getClimbCard,
+  getClimbCompass,
   getClimbList,
   getClimbLog,
   getClimbNotes,
@@ -30,6 +33,7 @@ import {
   scanProjectClimbs,
   type ScanProjectClimbsOptions,
 } from "./repo-ops.js";
+import { createTelemetryStore } from "./telemetry-store.js";
 import { actionSchema, type Action } from "./actions.js";
 import { lintOutcome, lintTree } from "./linter.js";
 import { previewPromotion } from "./planning.js";
@@ -330,34 +334,46 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     readonly idempotentHint: boolean;
     readonly openWorldHint: boolean;
   };
-  const slimZod = (schema: z.ZodTypeAny): z.ZodTypeAny => {
+  const slimZod = (schema: z.ZodTypeAny, depth = 0): z.ZodTypeAny => {
     const def = (schema as unknown as { _zod?: { def?: Record<string, unknown> } })._zod?.def;
     if (!def) return schema;
     switch (def.type) {
       case "default":
       case "optional":
-        return slimZod(def.innerType as z.ZodTypeAny).optional();
+        return slimZod(def.innerType as z.ZodTypeAny, depth).optional();
       case "nullable":
-        return slimZod(def.innerType as z.ZodTypeAny).nullable();
+        return slimZod(def.innerType as z.ZodTypeAny, depth).nullable();
       case "string":
         return z.string();
       case "number":
         return z.number();
-      case "array":
-        return z.array(slimZod(def.element as z.ZodTypeAny));
-      case "object": {
-        const shape = def.shape as Record<string, z.ZodTypeAny>;
-        const out: Record<string, z.ZodTypeAny> = {};
-        for (const [k, v] of Object.entries(shape)) out[k] = slimZod(v);
-        return z.object(out);
+      case "boolean":
+        return z.boolean();
+      case "enum": {
+        const entries = def.entries as Record<string, string> | undefined;
+        const vals = entries ? Object.values(entries) : [];
+        return vals.length > 0 ? z.enum(vals as [string, ...string[]]) : schema;
       }
+      case "array":
+        return z.array(slimZod(def.element as z.ZodTypeAny, depth));
+      case "object": {
+        if (depth >= 1) return z.unknown();
+        const rawShape = typeof def.shape === "function" ? (def.shape as () => Record<string, z.ZodTypeAny>)() : (def.shape as Record<string, z.ZodTypeAny> | undefined);
+        if (!rawShape) return z.unknown();
+        const next: Record<string, z.ZodTypeAny> = {};
+        for (const [k, v] of Object.entries(rawShape)) next[k] = slimZod(v, depth + 1);
+        return z.object(next);
+      }
+      case "record":
+      case "union":
+        return z.unknown();
       default:
         return schema;
     }
   };
   const slimShape = (shape: z.ZodRawShape): Record<string, z.ZodTypeAny> => {
     const out: Record<string, z.ZodTypeAny> = {};
-    for (const [k, v] of Object.entries(shape)) out[k] = slimZod(v as z.ZodTypeAny);
+    for (const [k, v] of Object.entries(shape)) out[k] = slimZod(v as z.ZodTypeAny, 0);
     return out;
   };
   const APP_INPUT = z.looseObject({});
@@ -407,7 +423,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     registerAppTool(
       server,
       name,
-      { description: config.description, annotations: config.annotations, inputSchema: APP_INPUT, _meta: config._meta },
+      { description: "UI", annotations: config.annotations, inputSchema: APP_INPUT, _meta: config._meta },
       async (raw: unknown) => {
         try {
           return await handler(strict.parse(raw ?? {}));
@@ -452,7 +468,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     {
       annotations: ANNOT_WRITE_IDEM,
       title: "Hill Climb",
-      description: "Open Hill Climb UI.",
+      description: "Open UI.",
       inputSchema: {
         projectId: z.string().optional(),
         page: z.enum(["tree", "climbs", "inbox", "roadmap", "flows", "insights", "reports"]).optional(),
@@ -510,7 +526,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_setup",
     {
       annotations: ANNOT_WRITE_DEST_IDEM,
-      description: "Install climb engine and kits.",
+      description: "Install engine/kits.",
       inputSchema: {
         directory: z.string().min(1).max(1024).optional(),
       },
@@ -530,7 +546,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_status",
     {
       annotations: ANNOT_READ,
-      description: "Read climb score and verdict.",
+      description: "Climb score/verdict.",
       inputSchema: {
         name: z.string().min(1).max(64).optional(),
         directory: z.string().min(1).max(1024).optional(),
@@ -594,7 +610,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_card",
     {
       annotations: ANNOT_READ,
-      description: "Read climb card and notes.",
+      description: "Climb card/notes.",
       inputSchema: {
         name: z.string().min(1).max(64).optional(),
         directory: z.string().min(1).max(1024).optional(),
@@ -615,7 +631,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_list",
     {
       annotations: ANNOT_READ,
-      description: "List repo climbs.",
+      description: "List climbs.",
       inputSchema: {
         directory: z.string().min(1).max(1024).optional(),
         includeWorktrees: z.boolean().default(true),
@@ -662,7 +678,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_log",
     {
       annotations: ANNOT_READ,
-      description: "Read climb log rows.",
+      description: "Climb log rows.",
       inputSchema: {
         mode: z.enum(["log", "notes", "verdict"]).default("log"),
         name: z.string().min(1).max(64).optional(),
@@ -691,7 +707,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_projects",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "List or register projects.",
+      description: "List/add projects.",
       inputSchema: {
         registerDirectory: z.string().optional(),
         id: z.string().optional(),
@@ -715,7 +731,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_tree",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Read and sync contract tree.",
+      description: "Read/sync tree.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -809,7 +825,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_next_outcomes",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Rank next outcomes.",
+      description: "Rank outcomes.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -891,7 +907,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_outcome",
     {
       annotations: ANNOT_READ,
-      description: "Read one outcome.",
+      description: "Read outcome.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1081,7 +1097,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_act",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "Apply contract actions.",
+      description: "Apply actions.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1158,7 +1174,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_propose_change",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Propose contract edit inline.",
+      description: "Propose edit.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1252,7 +1268,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_lint_tree",
     {
       annotations: ANNOT_READ,
-      description: "Lint outcome contracts.",
+      description: "Lint tree.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1307,7 +1323,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_claim",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Claim outcome lease.",
+      description: "Claim outcome.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1335,7 +1351,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_release",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Release outcome lease.",
+      description: "Release claim.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1384,7 +1400,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_plan_write",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Write outcome plan.",
+      description: "Write plan.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1430,7 +1446,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_comment",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Post comment or question.",
+      description: "Post comment.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1521,7 +1537,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_inbox",
     {
       annotations: ANNOT_READ,
-      description: "Read pending decisions.",
+      description: "Pending inbox.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1598,7 +1614,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_add_evidence",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Add outcome evidence.",
+      description: "Add evidence.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1684,7 +1700,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_set_status",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Set verified or broken.",
+      description: "Set status.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1791,7 +1807,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_sync",
     {
       annotations: ANNOT_WRITE_DEST_IDEM,
-      description: "Sync markdown mirror.",
+      description: "Sync mirror.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1823,7 +1839,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_rig",
     {
       annotations: ANNOT_WRITE_DEST_IDEM,
-      description: "Read or save verifier rig.",
+      description: "Read/save rig.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1858,7 +1874,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_search_start",
     {
       annotations: ANNOT_WRITE_OPEN,
-      description: "Dispatch climb or search.",
+      description: "Start search.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1890,7 +1906,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_search_status",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Read live search status.",
+      description: "Search status.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -1936,7 +1952,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_search_summit",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Reconcile run receipt.",
+      description: "Reconcile run.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -2004,7 +2020,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_ingest_junit",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Ingest JUnit/JSON report.",
+      description: "Ingest JUnit.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -2044,7 +2060,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_post_test_evidence",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Apply CI evidence bundle.",
+      description: "Post CI bundle.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -2076,7 +2092,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_ingest_failure",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "Ingest failure fixture.",
+      description: "Ingest failure.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -2123,7 +2139,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_study_preview",
     {
       annotations: ANNOT_READ,
-      description: "Preview study matrix.",
+      description: "Preview study.",
       inputSchema: {
         spec: z.string().optional(),
         directory: z.string().optional(),
@@ -2156,7 +2172,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_study_report",
     {
       annotations: ANNOT_READ,
-      description: "Read study report.",
+      description: "Study report.",
       inputSchema: {
         directory: z.string().optional(),
         artifact: z.string().optional(),
@@ -2193,7 +2209,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_search",
     {
       annotations: ANNOT_READ,
-      description: "Search contracts and climbs.",
+      description: "Search data.",
       inputSchema: {
         query: z.string().trim().min(1),
         projectId: z.string().optional(),
@@ -2221,7 +2237,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_insights",
     {
       annotations: ANNOT_WRITE_IDEM,
-      description: "Sync telemetry and insights.",
+      description: "Read insights.",
       inputSchema: {
         projectId: z.string().optional(),
         directory: z.string().optional(),
@@ -2274,7 +2290,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_artifact",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "Manage or export artifacts.",
+      description: "Artifacts.",
       inputSchema: {
         mode: z.enum(["list", "get", "save", "generate", "export", "delete"]).default("list"),
         projectId: z.string().optional(),
@@ -2358,7 +2374,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_import",
     {
       annotations: ANNOT_WRITE_ADD,
-      description: "Import blueprint or markdown.",
+      description: "Import goals.",
       inputSchema: {
         mode: z.enum(["blueprints", "blueprint", "markdown"]).default("blueprints"),
         projectId: z.string().optional(),
@@ -2425,7 +2441,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     "hillclimb_design",
     {
       annotations: ANNOT_WRITE_DESTRUCTIVE,
-      description: "UI kit, propose, or filmstrip.",
+      description: "Design/filmstrip.",
       inputSchema: {
         mode: z.enum(["kit", "propose", "inspect", "resolve_pin", "sync_filmstrip"]).default("kit"),
         projectId: z.string().optional(),
@@ -3625,6 +3641,108 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
     },
   );
 
+  registerModelTool(
+    "hillclimb_next",
+    {
+      annotations: ANNOT_READ,
+      description: "Next compass.",
+      inputSchema: {
+        name: z.string().optional(),
+        directory: z.string().optional(),
+        projectId: z.string().optional(),
+      },
+    },
+    async ({ name, directory, projectId }) => {
+      try {
+        const pid = projectId || directory ? repo.resolveProjectId(projectId, directory, { readOnly: true }) : null;
+        const projDir = pid ? repo.getProject(pid)?.directory ?? null : null;
+        const dir = resolveRepoDirectory(directory ?? projDir ?? undefined);
+        const compass = getClimbCompass(dir, name);
+        let matchedMemory: Array<{ climbName: string; step: number; idea: string; transferRatio: number; transferredWell: boolean }> = [];
+        try {
+          if (pid && repo.getProject(pid)) {
+            const store = createTelemetryStore(repo.db);
+            const q = compass.top_failure_clusters[0]?.error_class ?? compass.worst_slice?.slice ?? undefined;
+            matchedMemory = store
+              .queryTransferMemory(pid, q)
+              .slice(0, 4)
+              .map((m) => ({
+                climbName: m.climbName,
+                step: m.step,
+                idea: m.idea,
+                transferRatio: m.transferRatio,
+                transferredWell: m.transferredWell,
+              }));
+          }
+        } catch {
+          // optional memory enrichment
+        }
+        const payload = { directory: dir, ...compass, matchedMemory };
+        const lines = [
+          `Compass [${compass.name}] ${compass.phase.toUpperCase()} -> ${compass.action}`,
+          compass.headline,
+          `Next: ${compass.next_command}`,
+        ];
+        if (matchedMemory.length > 0) {
+          lines.push(
+            `Memory: ${matchedMemory.map((m) => `${m.climbName}#${m.step}[${m.transferredWell ? "GOOD" : "OVERFIT"} ${Math.round(m.transferRatio * 100)}%] ${m.idea}`).join(" | ")}`,
+          );
+        }
+        return jsonResult(payload as unknown as Record<string, unknown>, lines.join("\n"));
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  registerModelTool(
+    "hillclimb_forge",
+    {
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Discover/forge.",
+      inputSchema: {
+        mode: z.enum(["discover", "forge"]).default("discover"),
+        projectId: z.string().optional(),
+        name: z.string().optional(),
+        kind: z.enum(["auto", "code", "perf", "agent", "prompt", "rag", "api", "ui"]).optional(),
+        goal: z.string().optional(),
+        dataset: z.string().optional(),
+        groupKey: z.string().optional(),
+        candidate: z.string().optional(),
+        vault: z.string().optional(),
+        apply: z.boolean().optional(),
+        directory: z.string().optional(),
+      },
+    },
+    async ({ mode, projectId, name, kind, goal, dataset, groupKey, candidate, vault, apply, directory }) => {
+      try {
+        const projDir = projectId ? repo.getProject(projectId)?.directory ?? null : null;
+        const dir = resolveRepoDirectory(directory ?? projDir ?? undefined);
+        if (mode === "discover") {
+          const info = discoverRepository(dir);
+          const summary = `Discovered ${info.languages.join(", ")} (${info.guards.length} guard(s), ${info.datasets.length} dataset(s), ${info.blueprints.length} blueprint(s); recommended: ${info.recommended_kind}).`;
+          return jsonResult(info as unknown as Record<string, unknown>, summary);
+        }
+        const climbName = (name ?? "climb-1").trim();
+        const forged = forgeRepositoryClimb(dir, {
+          name: climbName,
+          kind,
+          goal,
+          dataset,
+          groupKey,
+          candidate,
+          vault,
+          apply: Boolean(apply),
+        });
+        const sc = forged.split_counts;
+        const summary = `${forged.applied ? "Forged" : "Preview"} ${forged.name} (${forged.title}): dev=${sc.dev}/val=${sc.val}/holdout=${sc.holdout}, leaked_groups=${sc.leaked_groups}. Init: ${forged.init_command}`;
+        return jsonResult(forged as unknown as Record<string, unknown>, summary);
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
   registerUiAppTool(
     "app_climb_steer",
     {
@@ -3638,6 +3756,8 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
           "archive_checkout",
           "race_graft",
           "race_promote",
+          "race_run",
+          "ablate",
           "attest",
           "verify_invariants",
           "preflight_adversarial",
@@ -3693,6 +3813,10 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
           argv = ["-B", climbScript, "race", "graft", safeToken(target, "lane A"), safeToken(secondary, "lane B"), "--name", name, "--json"];
         } else if (action === "race_promote") {
           argv = ["-B", climbScript, "race", "promote", safeToken(target, "lane"), "--name", name];
+        } else if (action === "race_run") {
+          argv = ["-B", climbScript, "race", "run", "--all", "--auto-graft", "--name", name, "--json"];
+        } else if (action === "ablate") {
+          argv = ["-B", climbScript, "ablate", name, ...(target === "apply" ? ["--apply"] : []), "--json"];
         } else if (action === "attest") {
           argv = ["-B", climbScript, "attest", name, "--json"];
         } else if (action === "preflight_adversarial") {
@@ -3740,6 +3864,8 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
         let summaryLine = out.split(/\r?\n/).find((l: string) => l.trim().length > 0) ?? `${action} completed`;
         if (
           action === "race_graft" ||
+          action === "race_run" ||
+          action === "ablate" ||
           action === "attest" ||
           action === "verify_invariants" ||
           action === "preflight_adversarial" ||
@@ -3752,6 +3878,16 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
               const score = parsed.score !== undefined ? String(parsed.score) : "n/a";
               const beats = parsed.beats_best === true ? "beats best" : "checked";
               summaryLine = `Grafted ${lane}: score ${score} (${beats})`;
+            } else if (action === "race_run") {
+              const lanes = Array.isArray(parsed.lanes) ? parsed.lanes : [];
+              const winners = lanes.filter((l) => (l as Record<string, unknown>).beats_best === true).length;
+              summaryLine = `Scored ${lanes.length} lane(s) in ${String(parsed.wall_seconds ?? "?")}s (${winners} winner${winners === 1 ? "" : "s"})`;
+            } else if (action === "ablate") {
+              const prunable = Array.isArray(parsed.prunable_files) ? parsed.prunable_files : [];
+              summaryLine =
+                prunable.length > 0
+                  ? `Ablation found ${prunable.length} prunable bloat file(s) (${String(parsed.total_prunable_lines ?? 0)}L)${parsed.applied ? " — reverted in tree" : ""}`
+                  : `Ablation clean: 0 bloat files across ${String(parsed.files_tested ?? 0)} tested`;
             } else if (action === "attest") {
               const sha = typeof parsed.commit_sha === "string" ? parsed.commit_sha.slice(0, 7) : "?";
               const clean = parsed.strict_audit_clean === true ? "clean" : `findings=${String(parsed.audit_findings_count ?? "?")}`;

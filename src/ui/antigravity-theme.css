@@ -29,6 +29,8 @@
 
   --hc-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
   --hc-shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --hc-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --hc-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
   /* Legacy shell aliases */
   --background: var(--hc-bg);
@@ -1415,4 +1417,442 @@ body,
 @media (max-width: 600px) {
   .hc-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .pf-compare-frames { grid-template-columns: 1fr; }
+}
+
+/* ----------------------------------------------------- 100x Intuitive UX: Tactile Polish, Command Palette, Mission Compass, Trajectory & Forge */
+
+.hill-action-btn,
+.hc-btn,
+.hc-btn-primary,
+.hc-forge-preset {
+  transition: transform 140ms var(--hc-ease-out), border-color 140ms var(--hc-ease-out), background-color 140ms var(--hc-ease-out), opacity 140ms var(--hc-ease-out);
+}
+
+.hill-action-btn:active:not(:disabled),
+.hc-btn:active:not(:disabled),
+.hc-btn-primary:active:not(:disabled),
+.hc-forge-preset:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.hc-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--hc-accent);
+  background: var(--hc-accent);
+  color: var(--hc-accent-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.hc-btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.hc-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--hc-line-strong);
+  background: var(--hc-surface-subtle);
+  color: var(--hc-muted);
+  font-family: var(--hc-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* Instant 0ms Cmd+K Command Palette */
+.hc-cmdk-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 10vh 16px 16px;
+  background: rgba(15, 23, 42, 0.42);
+}
+
+.hc-cmdk-dialog {
+  width: min(560px, 100%);
+  max-height: 72vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid var(--hc-line-strong);
+  background: var(--hc-surface);
+  color: var(--hc-ink);
+  box-shadow: var(--hc-shadow-lg);
+  overflow: hidden;
+}
+
+.hc-cmdk-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hc-line);
+}
+
+.hc-cmdk-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--hc-ink);
+  font: inherit;
+  font-size: 14px;
+}
+
+.hc-cmdk-input::placeholder { color: var(--hc-muted); }
+
+.hc-cmdk-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hc-cmdk-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.hc-cmdk-item.is-active {
+  background: var(--hc-accent-soft);
+  color: var(--hc-ink);
+}
+
+.hc-cmdk-group {
+  flex: none;
+  min-width: 66px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--hc-muted);
+}
+
+.hc-cmdk-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.hc-cmdk-main strong {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hc-cmdk-main small {
+  font-size: 11.5px;
+  color: var(--hc-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hc-cmdk-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--hc-muted);
+}
+
+.hc-cmdk-foot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--hc-line);
+  background: var(--hc-surface-subtle);
+  font-size: 11px;
+  color: var(--hc-muted);
+}
+
+/* Mission Compass Hero Card */
+.cl-compass {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--cl-line);
+  background: var(--cl-sunken);
+}
+
+.cl-compass-ok { border-color: var(--cl-ok); background: var(--cl-ok-soft); }
+.cl-compass-live { border-color: var(--cl-live); background: var(--cl-live-soft); }
+.cl-compass-prep { border-color: var(--cl-prep); background: var(--cl-prep-soft); }
+.cl-compass-warn { border-color: var(--cl-warn); background: var(--cl-warn-soft); }
+.cl-compass-bad { border-color: var(--cl-bad); background: var(--cl-bad-soft); }
+
+.cl-compass-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cl-compass-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cl-compass-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cl-compass-headline {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--cl-ink);
+  line-height: 1.45;
+}
+
+.cl-compass-cmd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--cl-line);
+  background: var(--cl-surface);
+}
+
+.cl-compass-cmd code {
+  font-family: var(--cl-mono);
+  font-size: 11.5px;
+  color: var(--cl-ink);
+  overflow-wrap: anywhere;
+}
+
+/* 3-Split Trajectory Chart */
+.cl-chart-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-bottom: -6px;
+}
+
+.cl-traj-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--cl-line);
+  background: var(--cl-sunken);
+}
+
+.cl-traj-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cl-traj-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--cl-muted);
+}
+
+.cl-traj-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cl-traj-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 2px;
+  border-radius: 2px;
+}
+
+.cl-traj-swatch.is-dev { background: var(--cl-accent, #2563eb); }
+.cl-traj-swatch.is-val { border-top: 2px dashed var(--cl-info, #0ea5e9); height: 0; }
+.cl-traj-swatch.is-ho { width: 7px; height: 7px; transform: rotate(45deg); background: var(--cl-ok, #15803d); }
+.cl-traj-svg { width: 100%; height: auto; display: block; }
+
+/* Mission Forge Guided Launcher */
+.hc-forge-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 11px;
+  border: 1px solid var(--hc-line-strong);
+  background: var(--hc-surface);
+  box-shadow: var(--hc-shadow);
+}
+
+.hc-forge-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hc-forge-head h3 {
+  margin: 0 0 3px;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.hc-forge-detected {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hc-forge-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+}
+
+.hc-forge-preset {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--hc-line);
+  background: var(--hc-surface-subtle);
+  color: var(--hc-ink);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.hc-forge-preset strong { font-size: 12.5px; font-weight: 650; }
+.hc-forge-preset small { font-size: 11.5px; color: var(--hc-muted); line-height: 1.35; }
+.hc-forge-preset.is-active {
+  border-color: var(--hc-accent);
+  background: var(--hc-accent-soft);
+}
+
+.hc-forge-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.hc-forge-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--hc-muted);
+}
+
+.hc-forge-fields input {
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--hc-line-strong);
+  background: var(--hc-surface);
+  color: var(--hc-ink);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.hc-forge-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hc-forge-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hc-line);
+  background: var(--hc-surface-subtle);
+}
+
+.hc-forge-result-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hc-forge-cmd {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--hc-line);
+  background: var(--hc-surface);
+  font-family: var(--hc-mono);
+  font-size: 11px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hc-forge-preset:hover:not(.is-active) { border-color: var(--hc-line-strong); }
+  .hc-btn-primary:hover:not(:disabled) { filter: brightness(0.94); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hill-action-btn,
+  .hc-btn,
+  .hc-btn-primary,
+  .hc-forge-preset,
+  .cl-bar-fill,
+  .cl-lane-bar-fill,
+  .cl-item,
+  .cl-lane-card {
+    transition: none !important;
+  }
+  .hill-action-btn:active:not(:disabled),
+  .hc-btn:active:not(:disabled),
+  .hc-btn-primary:active:not(:disabled),
+  .hc-forge-preset:active:not(:disabled) {
+    transform: none !important;
+  }
 }

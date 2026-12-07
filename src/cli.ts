@@ -5,9 +5,12 @@ import { fileURLToPath } from "node:url";
 import { createRepository, defaultDataDir, openDatabase, type Repository, type SearchHit } from "./repository.js";
 import { createRuntime } from "./runtime.js";
 import {
+  discoverRepository,
   ENGINE_COMMANDS,
+  forgeRepositoryClimb,
   formatSetupText,
   getClimbCard,
+  getClimbCompass,
   getClimbList,
   getClimbLog,
   getClimbNotes,
@@ -103,6 +106,9 @@ Repo engine commands (reads disk without running checks):
   hillclimb notes [--name <climb>] [--dir <repo>]
   hillclimb verdict [--name <climb>] [--dir <repo>]
   hillclimb engine [--dir <repo>] [--json]
+  hillclimb discover [--dir <repo>] [--json]
+  hillclimb forge <name> [--kind auto|code|perf|agent|prompt|rag|api|ui] [--dataset <file>] [--group-key <field>] [--candidate <cmd>] [--goal <text>] [--vault <dir>] [--apply] [--dir <repo>] [--json]
+  hillclimb next [--name <climb>] [--dir <repo>] [--json]
 
 Contract tree commands:
   hillclimb projects [--register <dir>] [--name <label>] [--id <id>]
@@ -718,6 +724,57 @@ async function main(): Promise<number> {
         } finally {
           db.close();
         }
+      }
+      case "discover": {
+        const dir = resolveRepoDirectory(str(options.dir));
+        const info = discoverRepository(dir);
+        if (bool(options.json)) {
+          console.log(JSON.stringify(info, null, 2));
+        } else {
+          console.log(`Repo: ${info.directory}`);
+          console.log(`Stack: ${info.languages.join(", ")} | Recommended: ${info.recommended_kind}`);
+          if (info.guards.length > 0) console.log(`Guards: ${info.guards.join(", ")}`);
+          for (const bp of info.blueprints) {
+            console.log(`  [${bp.id}] ${bp.title}\n    ${bp.command}`);
+          }
+        }
+        return 0;
+      }
+      case "forge": {
+        const dir = resolveRepoDirectory(str(options.dir));
+        const name = positionals[0] ?? str(options.name) ?? "climb-1";
+        const kindRaw = str(options.kind) ?? "auto";
+        const forged = forgeRepositoryClimb(dir, {
+          name,
+          kind: kindRaw as "auto" | "code" | "perf" | "agent" | "prompt" | "rag" | "api" | "ui",
+          goal: str(options.goal),
+          dataset: str(options.dataset),
+          groupKey: str(options["group-key"]),
+          candidate: str(options.candidate),
+          vault: str(options.vault),
+          apply: bool(options.apply),
+        });
+        if (bool(options.json)) {
+          console.log(JSON.stringify(forged, null, 2));
+        } else {
+          const sc = forged.split_counts;
+          console.log(`${forged.applied ? "Forged" : "Preview"} ${forged.name} (${forged.title})`);
+          console.log(`3-Split: dev=${sc.dev}, val=${sc.val}, holdout=${sc.holdout} (leaked_groups=${sc.leaked_groups})`);
+          console.log(`Init:\n  ${forged.init_command}`);
+        }
+        return 0;
+      }
+      case "next": {
+        const dir = resolveRepoDirectory(str(options.dir));
+        const compass = getClimbCompass(dir, str(options.name) ?? positionals[0]);
+        if (bool(options.json)) {
+          console.log(JSON.stringify(compass, null, 2));
+        } else {
+          console.log(`Compass [${compass.name}] ${compass.phase.toUpperCase()} -> ${compass.action}`);
+          console.log(compass.headline);
+          console.log(`Next: ${compass.next_command}`);
+        }
+        return 0;
       }
       case "study-report": {
         const res = await runStudyReport({

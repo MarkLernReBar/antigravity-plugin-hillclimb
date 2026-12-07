@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Repository } from "./repository.js";
 import { actionSchema, type Action } from "./actions.js";
-import { scanProjectClimbs } from "./repo-ops.js";
+import { discoverRepository, forgeRepositoryClimb, getClimbCompass, scanProjectClimbs } from "./repo-ops.js";
 import { computeInsights } from "./insights.js";
 import { createAutoTracker } from "./auto-track.js";
 import { createTelemetryStore } from "./telemetry-store.js";
@@ -263,6 +263,48 @@ export function startLoopbackServer(
           source: String(body.source ?? "rest:prod"),
           track: typeof body.track === "string" ? body.track : "main",
           actor: "rest-failure",
+        });
+        sendJson(res, 201, result);
+        return;
+      }
+
+      if (method === "GET" && resource === "discover") {
+        const proj = repo.getProject(projectId);
+        if (!proj?.directory) {
+          sendJson(res, 400, { error: `Project ${projectId} has no registered directory` });
+          return;
+        }
+        sendJson(res, 200, discoverRepository(proj.directory));
+        return;
+      }
+
+      if (method === "GET" && resource === "compass") {
+        const proj = repo.getProject(projectId);
+        if (!proj?.directory) {
+          sendJson(res, 400, { error: `Project ${projectId} has no registered directory` });
+          return;
+        }
+        const name = url.searchParams.get("name") ?? undefined;
+        sendJson(res, 200, getClimbCompass(proj.directory, name));
+        return;
+      }
+
+      if (method === "POST" && resource === "forge") {
+        const proj = repo.getProject(projectId);
+        if (!proj?.directory) {
+          sendJson(res, 400, { error: `Project ${projectId} has no registered directory` });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = forgeRepositoryClimb(proj.directory, {
+          name: String(body.name ?? "climb-1"),
+          kind: typeof body.kind === "string" ? (body.kind as "auto" | "code" | "perf" | "agent" | "prompt" | "rag" | "api" | "ui") : "auto",
+          goal: typeof body.goal === "string" ? body.goal : undefined,
+          dataset: typeof body.dataset === "string" ? body.dataset : undefined,
+          groupKey: typeof body.groupKey === "string" ? body.groupKey : undefined,
+          candidate: typeof body.candidate === "string" ? body.candidate : undefined,
+          vault: typeof body.vault === "string" ? body.vault : undefined,
+          apply: Boolean(body.apply),
         });
         sendJson(res, 201, result);
         return;

@@ -24,7 +24,53 @@ export interface ProductionFailureResult {
   evidenceId: string;
   outcomeSignal: string;
   suggestedGuardCommand: string;
+  regressionRunnerPath: string;
 }
+
+const REGRESSION_RUNNER_SCRIPT = `#!/usr/bin/env python3
+"""Auto-generated zero-dep Hill Climb production regression guard runner."""
+from __future__ import annotations
+import argparse, json, subprocess, sys
+from pathlib import Path
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Verify all recorded Hill Climb production regression fixtures.")
+    p.add_argument("--outcome", help="Optional outcome key filter")
+    p.add_argument("--cmd", help="Optional command receiving fixture JSON on stdin; must exit 0 to pass")
+    args = p.parse_args()
+    base = Path(__file__).resolve().parent
+    fixtures = sorted(base.rglob("*.json"))
+    if args.outcome:
+        fixtures = [f for f in fixtures if f.parent.name == args.outcome]
+    if not fixtures:
+        print("No regression fixtures found.")
+        return 0
+    failed = 0
+    for fp in fixtures:
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"FAIL {fp.name}: invalid JSON ({exc})", file=sys.stderr)
+            failed += 1
+            continue
+        if doc.get("schema") != "hc-regression-fixture/1" or not doc.get("traceId"):
+            print(f"FAIL {fp.name}: malformed regression fixture schema", file=sys.stderr)
+            failed += 1
+            continue
+        if args.cmd:
+            proc = subprocess.run(args.cmd, shell=True, input=json.dumps(doc), text=True, capture_output=True, timeout=60)
+            if proc.returncode != 0:
+                print(f"FAIL {fp.relative_to(base)}: command exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}", file=sys.stderr)
+                failed += 1
+    if failed:
+        print(f"Regressions failed: {failed}/{len(fixtures)}", file=sys.stderr)
+        return 1
+    print(f"Regressions verified: {len(fixtures)}/{len(fixtures)}")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
 
 const SENSITIVE_KEY_RE =
   /(?:^|[-_])(?:token|jwt|secret|password|passwd|passphrase|credential|cookie|bearer|auth|authorization|session|signature|sig|private)(?:[-_]|$)|(?:api|access|refresh|client|signing|encryption|private|secret)[-_]?key|(?:session|auth)[-_]?(?:id|header)/i;
@@ -184,12 +230,19 @@ export function ingestProductionFailure(
   const outcomeEvidence = snapAfter.evidence.filter((e) => e.key === failure.outcomeKey);
   const latestEvidence = outcomeEvidence[outcomeEvidence.length - 1];
   const evidenceId = latestEvidence?.id ?? `ev-${safeTrace}`;
-  const suggestedGuardCommand = `python3 -c 'import json; d = json.load(open(${JSON.stringify(relFixture)})); assert d.get("schema") == "hc-regression-fixture/1" and d.get("traceId") == ${JSON.stringify(safeTrace)}, "invalid regression fixture"'`;
+  const runnerPath = join(projectDir, ".hill-climb", "regressions", "run_regressions.py");
+  try {
+    writeFileSync(runnerPath, REGRESSION_RUNNER_SCRIPT, { encoding: "utf8", mode: 0o755 });
+  } catch {
+    // non-fatal if filesystem is read-only
+  }
+  const suggestedGuardCommand = `python3 -B .hill-climb/regressions/run_regressions.py --outcome ${safeOutcome}`;
 
   return {
     fixturePath,
     evidenceId,
     outcomeSignal,
     suggestedGuardCommand,
+    regressionRunnerPath: runnerPath,
   };
 }

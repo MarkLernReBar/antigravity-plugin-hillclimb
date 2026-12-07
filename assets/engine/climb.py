@@ -35,10 +35,15 @@ if _ENGINE_DIR not in sys.path:
 from hc import adversarial as hc_adversarial  # noqa: E402
 from hc import archive as hc_archive  # noqa: E402
 from hc import attest as hc_attest  # noqa: E402
+from hc import compass as hc_compass  # noqa: E402
+from hc import forge as hc_forge  # noqa: E402
+from hc import generalize as hc_generalize  # noqa: E402
 from hc import pareto as hc_pareto  # noqa: E402
 from hc import sandbox as hc_sandbox  # noqa: E402
 from hc import stats as hc_stats  # noqa: E402
 from hc import telemetry as hc_telemetry  # noqa: E402
+from hc import turbo as hc_turbo  # noqa: E402
+from hc import universal as hc_universal  # noqa: E402
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 NUMBER = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
@@ -58,7 +63,7 @@ FILE_LIMIT = 512_000
 KIT_LIMIT = 2_000_000
 COMMIT_LIMIT = 10_000_000
 STATE_WARN = 200_000_000
-KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "objectives", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "holdout_vault", "holdout_budget", "stat_test", "alpha", "race_early_stop", "auto_min_gain", "thresholdout", "thresholdout_tol", "thresholdout_noise", "prefer_simpler", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
+KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "objectives", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "holdout_vault", "holdout_budget", "stat_test", "alpha", "race_early_stop", "auto_min_gain", "thresholdout", "thresholdout_tol", "thresholdout_noise", "prefer_simpler", "score_format", "slice_floor", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
 LEGACY_SCORE_MODE = "failure-count"
 SCORE_MODES = ("numeric", LEGACY_SCORE_MODE)
 SELECT_MODES = ("dev", "val", "min")
@@ -464,15 +469,48 @@ def read_score(result, pattern, mode=LEGACY_SCORE_MODE):
     return score
 
 
-def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE_MODE, env=None, cwd=None, log_path=None, log_prefix="", early_stop=None, meta_out=None, objectives=None):
+def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE_MODE, env=None, cwd=None, log_path=None, log_prefix="", early_stop=None, meta_out=None, objectives=None, score_format=None, direction="max", eval_cache=None, tree_fp=None, lock_fp=""):
     patterns = patterns or [None]
     if len(patterns) not in (1, len(checks)):
         raise Fail(f"Give one --score for all checks, or one per check: {len(patterns)} for {len(checks)} checks.")
     patterns = patterns * len(checks) if len(patterns) == 1 else patterns
+    use_cache = (
+        eval_cache is not None
+        and getattr(eval_cache, "enabled", False)
+        and bool(tree_fp)
+        and runs == 1
+        and early_stop is None
+    )
+    ckey = None
+    if use_cache:
+        ckey = hc_turbo.EvalCache.make_key(
+            kind="check",
+            command=checks,
+            tree_fp=tree_fp,
+            lock_fp=lock_fp,
+            extra=f"{mode}|{score_format or ''}|{patterns}|{bool(objectives)}|{direction}",
+        )
+        hit = eval_cache.get(ckey)
+        if hit is not None:
+            cached_text = str(hit.get("text") or "")
+            if output:
+                output.write_text(cached_text)
+            if isinstance(meta_out, dict):
+                meta_out["samples"] = [float(hit["score"])]
+                meta_out["run_outputs"] = [cached_text]
+                meta_out["early_stopped"] = False
+                meta_out["runs_completed"] = 1
+                meta_out["runs_saved"] = 0
+                meta_out["from_cache"] = True
+                if objectives and isinstance(hit.get("objective_values"), dict):
+                    meta_out["objective_samples"] = [hit["objective_values"]]
+                    meta_out["objective_values"] = dict(hit["objective_values"])
+            return float(hit["score"]), 0.0, 0.0
     scores, seconds, obj_samples, run_outputs = [], [], [], []
     use_early_stop = early_stop is not None and runs >= 3
     total_attempts = runs if use_early_stop else (runs + (runs > 1))
     early_stopped = False
+    use_universal = bool(score_format and score_format != "numeric")
     for attempt in range(total_attempts):
         start = time.monotonic()
         outcomes = _together(checks, timeout, env=env, cwd=cwd, log_path=log_path, log_prefix=log_prefix)
@@ -505,7 +543,22 @@ def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE
             obj_samples.append(vec)
             scores.append(0.0)
             continue
-        values = [read_score(result, pattern, mode) for result, pattern in zip(results, patterns)]
+        values = []
+        extra_jsonl_lines = []
+        for result, pattern in zip(results, patterns):
+            if use_universal and not pattern:
+                uni_text = ANSI.sub("", (result.stdout or "") + ("\n" + result.stderr if result.stderr else ""))
+                uni = hc_universal.parse_universal_output(uni_text, fmt=score_format, direction=direction)
+                if uni is not None:
+                    values.append(float(uni["score"]))
+                    if uni.get("cases"):
+                        extra_jsonl_lines.append(hc_universal.format_jsonl_cases(uni["cases"]))
+                    continue
+            values.append(read_score(result, pattern, mode))
+        if extra_jsonl_lines:
+            attempt_text = attempt_text + "\n" + "\n".join(extra_jsonl_lines) + "\n"
+            if output:
+                output.write_text(attempt_text)
         if any(value is None for value in values):
             raise Fail("the check score is not a finite number")
         score = sum(values)
@@ -517,27 +570,38 @@ def measure(checks, runs, timeout, output=None, patterns=None, mode=LEGACY_SCORE
         run_outputs.append(attempt_text)
         scores.append(score)
         if use_early_stop and len(scores) >= 2 and len(scores) < runs:
-            incumbent, direction, min_gain_val = early_stop
-            if hc_stats.should_early_stop(scores, incumbent, direction, min_gain_val):
+            incumbent, d_dir, min_gain_val = early_stop
+            if hc_stats.should_early_stop(scores, incumbent, d_dir, min_gain_val):
                 early_stopped = True
                 break
     med_score = statistics.median(scores)
+    final_text = run_outputs[-1] if run_outputs else ""
     if output and run_outputs and not objectives and len(scores) == len(run_outputs) and len(scores) > 1:
         best_idx = min(range(len(scores)), key=lambda i: abs(scores[i] - med_score))
-        output.write_text(run_outputs[best_idx])
+        final_text = run_outputs[best_idx]
+        output.write_text(final_text)
+    avg_sec = sum(seconds) / len(seconds)
+    obj_med = (
+        {o["name"]: statistics.median([s[o["name"]] for s in obj_samples]) for o in objectives}
+        if (objectives and obj_samples)
+        else None
+    )
+    if use_cache and ckey:
+        payload = {"score": float(med_score), "text": final_text}
+        if obj_med is not None:
+            payload["objective_values"] = obj_med
+        eval_cache.put(cache_key=ckey, kind="check", command=checks, tree_fp=tree_fp, payload=payload, duration_seconds=avg_sec)
     if isinstance(meta_out, dict):
         meta_out["samples"] = list(scores)
         meta_out["run_outputs"] = list(run_outputs)
         meta_out["early_stopped"] = early_stopped
         meta_out["runs_completed"] = len(scores)
         meta_out["runs_saved"] = max(0, runs - len(scores)) if early_stopped else 0
+        meta_out["from_cache"] = False
         if objectives and obj_samples:
             meta_out["objective_samples"] = list(obj_samples)
-            meta_out["objective_values"] = {
-                o["name"]: statistics.median([s[o["name"]] for s in obj_samples])
-                for o in objectives
-            }
-    return med_score, max(scores) - min(scores), sum(seconds) / len(seconds)
+            meta_out["objective_values"] = obj_med
+    return med_score, max(scores) - min(scores), avg_sec
 
 
 def switch_trees(trees):
@@ -626,7 +690,28 @@ def paired(folder, card, cache_env=None, roots=None, last_out=None, log_path=Non
     return scaled, [base, new], sum(seconds) / len(seconds)
 
 
-def failing_guards(guards, timeout, env=None, cwd=None, log_path=None):
+def failing_guards(guards, timeout, env=None, cwd=None, log_path=None, cache=None, tree_fp=None, lock_fp=""):
+    if not guards:
+        return None
+    if len(guards) > 1 or (cache is not None and getattr(cache, "enabled", False) and tree_fp):
+        res = hc_turbo.run_guards_parallel_fail_fast(
+            list(guards),
+            timeout=timeout,
+            cwd=cwd or os.getcwd(),
+            env=env,
+            cache=cache,
+            tree_fp=tree_fp,
+            lock_fp=lock_fp,
+        )
+        if log_path is not None:
+            if res["ok"]:
+                extra = f" ({res['cached']} cached)" if res.get("cached") else ""
+                _append_run_log(log_path, f"✓ {len(guards)} guard(s) passed in {res['seconds']:.2f}s{extra}", prefix="guard  ")
+            else:
+                _append_run_log(log_path, f"✗ guard failed: {res['failed_guard']}", prefix="guard  ")
+        if not res["ok"]:
+            return res["failed_guard"], tail(res.get("output") or "")
+        return None
     for command in guards:
         result, out, err = _run(command, timeout, env=env, cwd=cwd, log_path=log_path, log_prefix="guard  ")
         if result is None:
@@ -1041,6 +1126,7 @@ def save_kit(folder, card):
         "running.json", "running.log", "attestation.json", "archive.json",
         "pareto.json", "cases.jsonl", "candidate-cache.json",
         "noise-last.txt", "last-base.txt", ".val-scores.txt", "thresholdout-state.json",
+        "eval-cache.sqlite", "eval-cache.sqlite-wal", "eval-cache.sqlite-shm",
     }
     _runtime_dirs = {"data", "lanes", "frontier_outputs", "__pycache__"}
     names += [str(path.relative_to(root)) for path in sorted(folder.rglob("*"))
@@ -1121,6 +1207,10 @@ def init_command(meta):
     for pattern in meta.get("score") or []:
         words += ["--score", pattern]
     words += ["--score-mode", meta.get("score_mode") or LEGACY_SCORE_MODE]
+    if meta.get("score_format"):
+        words += ["--score-format", str(meta["score_format"])]
+    if meta.get("slice_floor") is not None:
+        words += ["--slice-floor", str(meta["slice_floor"])]
     for flag, key in (
         ("--target", "target"),
         ("--holdout-target", "holdout_target"),
@@ -1199,10 +1289,25 @@ def _hashed_val_case_lines(raw_text):
     return "\n".join(lines) + "\n"
 
 
-def measure_val(card, cwd=None, pstate=None, raw_out=None):
+def measure_val(card, cwd=None, pstate=None, raw_out=None, eval_cache=None, tree_fp=None, lock_fp=""):
     """Run the blind aggregate-only steering validation command (never written to last.txt)."""
     if not card.get("val"):
         return None, 0.0
+    use_cache = eval_cache is not None and getattr(eval_cache, "enabled", False) and bool(tree_fp)
+    ckey = None
+    if use_cache:
+        ckey = hc_turbo.EvalCache.make_key(
+            kind="val",
+            command=card["val"],
+            tree_fp=tree_fp,
+            lock_fp=lock_fp,
+            extra=f"{score_mode(card)}|{card.get('score_format') or ''}|{bool(card.get('objectives'))}",
+        )
+        hit = eval_cache.get(ckey)
+        if hit is not None:
+            if isinstance(raw_out, dict) and hit.get("hashed_text"):
+                raw_out["text"] = str(hit["hashed_text"])
+            return float(hit["score"]), 0.0
     no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
     objectives = card.get("objectives")
     val_meta = {}
@@ -1222,18 +1327,31 @@ def measure_val(card, cwd=None, pstate=None, raw_out=None):
         if ps is not None:
             try:
                 vec = hc_pareto.parse_objective_values(combined, objectives)
-                return float(hc_pareto.compute_hypervolume([vec], ps["reference"], ps.get("scales") or {}, objectives)), took
+                val_hv = float(hc_pareto.compute_hypervolume([vec], ps["reference"], ps.get("scales") or {}, objectives))
+                if use_cache and ckey:
+                    eval_cache.put(cache_key=ckey, kind="val", command=card["val"], tree_fp=tree_fp, payload={"score": val_hv}, duration_seconds=took)
+                return val_hv, took
             except ValueError:
                 pass
         val_score = read_score(result, None, score_mode(card))
         if val_score is None or not math.isfinite(val_score):
             raise Fail("the val check score is not a finite number")
+        if use_cache and ckey:
+            eval_cache.put(cache_key=ckey, kind="val", command=card["val"], tree_fp=tree_fp, payload={"score": float(val_score)}, duration_seconds=took)
         return val_score, took
     val_score, _, seconds = measure(
         [card["val"]], 1, card["timeout"], None, None, score_mode(card), env=no_cache, cwd=cwd, meta_out=val_meta,
+        score_format=card.get("score_format"), direction=card.get("direction") or "max",
     )
-    if isinstance(raw_out, dict) and val_meta.get("run_outputs"):
-        raw_out["text"] = val_meta["run_outputs"][-1]
+    val_txt = val_meta["run_outputs"][-1] if val_meta.get("run_outputs") else ""
+    if isinstance(raw_out, dict) and val_txt:
+        raw_out["text"] = val_txt
+    if use_cache and ckey:
+        eval_cache.put(
+            cache_key=ckey, kind="val", command=card["val"], tree_fp=tree_fp,
+            payload={"score": float(val_score), "hashed_text": _hashed_val_case_lines(val_txt)},
+            duration_seconds=seconds,
+        )
     return val_score, seconds
 
 
@@ -1523,6 +1641,10 @@ def cmd_init(args):
             holdout_target = bar(holdout_target_text, 1.0, args.direction)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", args.name):
         raise Fail("Use a short lowercase name with dashes, like build-speed.")
+    if getattr(args, "slice_floor", None) is not None:
+        sf = float(args.slice_floor)
+        if not math.isfinite(sf) or sf < 0.0 or sf > 1.0:
+            raise Fail(f"--slice-floor must be between 0.0 and 1.0, got {args.slice_floor!r}.")
     folder = climbs_dir() / args.name
     if (folder / "card.json").exists():
         raise Fail(f"Climb {args.name!r} already exists. Resume it with: climb.py status {args.name}")
@@ -1568,6 +1690,7 @@ def cmd_init(args):
         dev_score, spread, dev_seconds = measure(
             args.check, args.runs, args.timeout, folder / "best.txt", args.score, mode,
             env=cache_env, log_path=run_log, meta_out=init_meta, objectives=objectives,
+            score_format=getattr(args, "score_format", None), direction=args.direction,
         )
         init_pareto_state = None
         if objectives:
@@ -1635,6 +1758,8 @@ def cmd_init(args):
         "select_on": sel_mode,
         "score": args.score or [],
         "score_mode": mode,
+        "score_format": getattr(args, "score_format", None),
+        "slice_floor": getattr(args, "slice_floor", None),
         "direction": args.direction,
         "objectives": objectives,
         "guards": args.guard or [],
@@ -1836,7 +1961,21 @@ def cmd_try(args):
     if diff_lines > 0:
         row["diff_lines"] = diff_lines
     cache_path = folder / "candidate-cache.json"
-    cache_env = _cache_env(folder, uuid.uuid4().hex)
+    cache_env = {
+        **_cache_env(folder, uuid.uuid4().hex),
+        **hc_turbo.extract_priority_case_env(folder, card["direction"]),
+    }
+    eval_cache = hc_turbo.EvalCache(
+        folder,
+        enabled=not (
+            getattr(args, "no_cache", False)
+            or os.environ.get("HILLCLIMB_NO_CACHE") == "1"
+            or card.get("paired")
+            or card["runs"] > 1
+        ),
+    )
+    tree_fp = hc_turbo.compute_working_tree_fingerprint(roots) if eval_cache.enabled else None
+    lock_fp_str = str(card.get("fingerprint") or "")
     timed_prior = [r["seconds"] for r in log_before if isinstance(r.get("seconds"), (int, float))]
     avg_check_sec = (sum(timed_prior) / len(timed_prior)) if timed_prior else 0.0
     run_guards_first = bool(card["guards"]) and not getattr(args, "no_guards_first", False) and (
@@ -1850,7 +1989,10 @@ def cmd_try(args):
     try:
         if run_guards_first:
             _append_run_log(run_log, "● running pre-check guards...")
-            failed = failing_guards(card["guards"], card["timeout"], env=cache_env, log_path=run_log)
+            failed = failing_guards(
+                card["guards"], card["timeout"], env=cache_env, log_path=run_log,
+                cache=eval_cache, tree_fp=tree_fp, lock_fp=lock_fp_str,
+            )
             if failed:
                 _append_run_log(run_log, f"✗ pre-check guard failed: {failed[0]}")
                 undo(card)
@@ -1905,7 +2047,11 @@ def cmd_try(args):
                     card["check"], card["runs"], card["timeout"], folder / "last.txt",
                     card["score"], score_mode(card), env=cache_env, log_path=run_log, log_prefix="dev    ",
                     early_stop=es_cfg, meta_out=measure_meta, objectives=objectives,
+                    score_format=card.get("score_format"), direction=card["direction"],
+                    eval_cache=eval_cache, tree_fp=tree_fp, lock_fp=lock_fp_str,
                 )
+            if measure_meta.get("from_cache"):
+                row["from_cache"] = True
             if objectives:
                 cand_vals = measure_meta.get("objective_values") or {}
                 pstate = hc_pareto.load_pareto(folder)
@@ -1934,7 +2080,10 @@ def cmd_try(args):
                 _set_running(folder, "try", phase="val", step=step, idea=args.idea, started_at=started_at)
                 _append_run_log(run_log, "● blind val split running (aggregate-only — per-case output suppressed)")
                 pstate_for_val = hc_pareto.load_pareto(folder) if objectives else None
-                val_score, val_seconds = measure_val(card, pstate=pstate_for_val, raw_out=val_raw)
+                val_score, val_seconds = measure_val(
+                    card, pstate=pstate_for_val, raw_out=val_raw,
+                    eval_cache=eval_cache, tree_fp=tree_fp, lock_fp=lock_fp_str,
+                )
                 _append_run_log(run_log, f"✓ blind val split finished ({val_seconds:.1f}s)")
             score = select_score(card, dev_score, val_score)
             seconds = dev_seconds + val_seconds
@@ -2016,6 +2165,20 @@ def cmd_try(args):
         if stat_rejected and simpler_keep:
             # Strictly simpler edit that holds-or-improves score still qualifies under --prefer-simpler
             stat_rejected = None
+        slice_rejected = None
+        if card.get("slice_floor") is not None and not (args.fix and accept_drop):
+            cand_rows = []
+            for out_txt in measure_meta.get("run_outputs") or []:
+                cand_rows.extend(hc_telemetry.parse_case_records(out_txt, direction=card["direction"]))
+            if cand_rows:
+                sl_rep = hc_generalize.compute_slice_report(folder, rows=[{"step": step, **r} for r in cand_rows])
+                worst = sl_rep.get("worst_slice")
+                floor_v = float(card["slice_floor"])
+                if worst is not None and float(worst["pass_rate"]) < floor_v - 1e-9:
+                    slice_rejected = (
+                        f"slice floor violated: worst slice {worst['slice']!r} "
+                        f"pass_rate={worst['pass_rate']:.2f} < floor={floor_v:.2f}"
+                    )
         if objectives:
             if select_mode(card) != "dev":
                 should_keep = better(card, score, best) or simpler_keep or (args.fix and (held or accept_drop))
@@ -2023,7 +2186,7 @@ def cmd_try(args):
                 should_keep = pareto_ok or simpler_keep or (args.fix and (pareto_held or accept_drop))
         else:
             should_keep = better(card, score, best) or simpler_keep or (args.fix and (held or accept_drop))
-        if stat_rejected or not should_keep:
+        if stat_rejected or slice_rejected or not should_keep:
             try:
                 hc_telemetry.record_run_outputs(
                     folder, measure_meta.get("run_outputs") or [], step=step, commit=git("rev-parse", "HEAD"),
@@ -2055,6 +2218,8 @@ def cmd_try(args):
             undo(card)
             if stat_rejected:
                 reason = stat_rejected
+            elif slice_rejected:
+                reason = slice_rejected
             elif pareto_below_min_gain:
                 delta = abs(float(pareto_eval["new_hv"]) - best)
                 need = threshold(card["min_gain"], best)
@@ -2070,7 +2235,7 @@ def cmd_try(args):
             else:
                 reason = "no gain"
             logged = append(folder, {**row, "result": "undone", "why": reason})
-            extra = f"  [{reason}]" if (stat_rejected or objectives or (strictly_better and not args.fix)) else ""
+            extra = f"  [{reason}]" if (stat_rejected or slice_rejected or objectives or (strictly_better and not args.fix)) else ""
             split_info = _split_tag(card, dev_score, val_score)
             print(f"step {step} undone  {number(score)} (best {number(best)}){split_info}  {args.idea}{extra}{arch_note}\nOutput: {folder / 'last.txt'}")
             if delta_block:
@@ -2094,7 +2259,10 @@ def cmd_try(args):
         if not guards_passed_pre:
             _set_running(folder, "try", phase="guards", step=step, idea=args.idea, started_at=started_at)
             _append_run_log(run_log, "● running post-check guards...")
-            failed = failing_guards(card["guards"], card["timeout"], env=cache_env, log_path=run_log)
+            failed = failing_guards(
+                card["guards"], card["timeout"], env=cache_env, log_path=run_log,
+                cache=eval_cache, tree_fp=tree_fp, lock_fp=lock_fp_str,
+            )
             if failed:
                 _append_run_log(run_log, f"✗ guard failed: {failed[0]}")
                 try:
@@ -5618,10 +5786,308 @@ def cmd_pareto(args):
         return
 
 
+def cmd_discover(args):
+    target_dir = Path(args.dir).resolve() if getattr(args, "dir", None) else (_ORIG_CWD if not (Path.cwd() / ".git").exists() else repo())
+    info = hc_forge.discover_repo(target_dir)
+    if getattr(args, "json", False):
+        print(json.dumps(info, indent=2))
+        return
+    print(f"Repo: {info['directory']}")
+    print(f"Stack: {', '.join(info['languages'])}  |  Recommended kind: {info['recommended_kind']}")
+    if info["guards"]:
+        print(f"Guards: {', '.join(info['guards'])}")
+    if info["datasets"]:
+        print(f"Datasets ({len(info['datasets'])}): {', '.join(info['datasets'][:6])}")
+    print("\nReady-to-run Climb Blueprints:")
+    for bp in info["blueprints"]:
+        print(f"  [{bp['id']}] {bp['title']}")
+        print(f"    {bp['why']}")
+        print(f"    $ {bp['command']}")
+
+
+def cmd_forge(args):
+    target_dir = Path(args.dir).resolve() if getattr(args, "dir", None) else repo()
+    res = hc_forge.forge_climb(
+        target_dir,
+        name=args.name,
+        kind=args.kind,
+        goal=getattr(args, "goal", None),
+        dataset=getattr(args, "dataset", None),
+        group_key=getattr(args, "group_key", None),
+        candidate_cmd=getattr(args, "candidate", None),
+        vault_dir=getattr(args, "vault", None),
+        apply=bool(getattr(args, "apply", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+        return
+    sc = res["split_counts"]
+    status = "Forged & written" if res["applied"] else "Dry-run preview (pass --apply to write files)"
+    print(f"{status}: {res['name']} ({res['title']})")
+    print(f"3-Split: dev={sc['dev']}, val={sc['val']}, holdout={sc['holdout']} (group_key={sc['group_key'] or 'row'}, leaked_groups={sc['leaked_groups']})")
+    print(f"Vault:   {res['vault_dir']}")
+    if res["files_written"]:
+        print(f"Files:   {', '.join(res['files_written'])}")
+    print(f"\nStart climbing:\n  {res['init_command']}")
+
+
+def cmd_next(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    log = rows(folder)
+    holdouts = [r for r in log if r["kind"] == "holdout"]
+    steps = [r for r in log if r["kind"] == "step"]
+    since_h = kept_since_holdout(log)
+    bar_hit = bar_fully_reached(card, card["best"]["score"], holdouts, log)
+    hc_warn = holdout_checkpoint_warning(card, log)
+    th = detect_thrash(steps, card["best"]["step"])
+    since_gain = len(steps) - card["best"]["step"]
+    ov_warn = holdout_transfer_warning(card, holdouts)
+    low_tr_warn = low_transfer_warning(card, holdouts)
+    traj = holdout_trajectory_introspection(card, holdouts)
+    plat_warn = traj.get("plateau_warning")
+    gap_warn = traj.get("gap_widening_warning")
+    h_gain = (
+        ((holdouts[-1]["score"] - holdouts[0]["score"]) if card["direction"] == "max" else (holdouts[0]["score"] - holdouts[-1]["score"]))
+        if len(holdouts) >= 2
+        else None
+    )
+    win_dev_gain = (card["best"]["score"] - card["baseline"]) if card["direction"] == "max" else (card["baseline"] - card["best"]["score"])
+    if len(holdouts) >= 2:
+        v0, v1 = holdouts[0].get("visible"), holdouts[-1].get("visible")
+        if isinstance(v0, (int, float)) and isinstance(v1, (int, float)) and abs(v1 - v0) > 1e-9:
+            win_dev_gain = (v1 - v0) if card["direction"] == "max" else (v0 - v1)
+    tr_ratio = _normalized_transfer_ratio(card, holdouts, win_dev_gain, h_gain) if h_gain is not None else None
+    ht_met = holdout_reached(card, holdouts, log) if _has_holdout_target(card) else None
+    comp = hc_compass.build_compass(
+        folder,
+        card,
+        log,
+        bar_reached=bar_hit,
+        kept_since_holdout=since_h,
+        holdout_checkpoint_due=bool(hc_warn),
+        stall=since_gain >= STALL and not bar_hit,
+        thrash_msg=th["message"] if th else None,
+        overfit_warning=ov_warn,
+        low_transfer_warning=low_tr_warn,
+        plateau_warning=plat_warn,
+        gap_warning=gap_warn,
+        holdout_target_met=ht_met,
+        transfer_ratio=tr_ratio,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(comp, indent=2))
+        return
+    print(hc_compass.format_compass_text(comp))
+
+
+def cmd_ablate(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    roots = checkouts(card)
+    main_root = roots[0]
+    base_ref = card.get("start_commit") or card.get("base")
+    if not base_ref:
+        raise Fail("Climb has no recorded start_commit/base to ablate against.")
+    eval_cache = hc_turbo.EvalCache(folder, enabled=True)
+    lock_fp_str = str(card.get("fingerprint") or "")
+    objectives = card.get("objectives")
+    pstate = hc_pareto.load_pareto(folder) if objectives else None
+    base_dev = float(card["best"].get("dev_score", card["best"]["score"]))
+    base_val = card["best"].get("val_score")
+    base_val_f = float(base_val) if isinstance(base_val, (int, float)) else None
+
+    def _eval_wt(wt: Path):
+        wt_fp = hc_turbo.compute_working_tree_fingerprint([wt])
+        if card["guards"]:
+            g_fail = failing_guards(card["guards"], card["timeout"], cwd=wt, cache=eval_cache, tree_fp=wt_fp, lock_fp=lock_fp_str)
+            if g_fail:
+                return base_dev, base_val_f, False
+        meta = {}
+        dev_s, _, _ = measure(
+            card["check"], 1, card["timeout"], None, card["score"], score_mode(card),
+            cwd=wt, meta_out=meta, objectives=objectives, score_format=card.get("score_format"),
+            direction=card["direction"], eval_cache=eval_cache, tree_fp=wt_fp, lock_fp=lock_fp_str,
+        )
+        if objectives and pstate is not None:
+            cand_vals = meta.get("objective_values") or {}
+            dev_s = float(hc_pareto.compute_hypervolume([cand_vals], pstate["reference"], pstate.get("scales") or {}, objectives))
+        val_s = None
+        if card.get("val"):
+            val_s, _ = measure_val(card, cwd=wt, pstate=pstate, eval_cache=eval_cache, tree_fp=wt_fp, lock_fp=lock_fp_str)
+        return float(dev_s), (float(val_s) if val_s is not None else None), True
+
+    report = hc_generalize.ablate_diff_files(
+        repo_root=main_root,
+        base_ref=base_ref,
+        locked_paths=card.get("lock") or [],
+        eval_fn=_eval_wt,
+        direction=card["direction"],
+        select_on=select_mode(card),
+        baseline_dev=base_dev,
+        baseline_val=base_val_f,
+    )
+    if getattr(args, "apply", False) and report["prunable_files"]:
+        for rel in report["prunable_files"]:
+            in_base = subprocess.run(["git", "cat-file", "-e", f"{base_ref}:{rel}"], cwd=main_root, capture_output=True).returncode == 0
+            if in_base:
+                git("checkout", base_ref, "--", rel, cwd=main_root)
+            else:
+                target_f = main_root / rel
+                if target_f.exists():
+                    target_f.unlink()
+        report["applied"] = True
+    else:
+        report["applied"] = False
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return
+    print(f"Counterfactual Ablation ({card['name']}, {report['files_tested']} file(s) tested):")
+    for r in report["results"]:
+        tag = "PRUNABLE" if r.get("prunable") else ("ERROR" if r.get("error") else "KEEP")
+        ov = " [DEV-ONLY OVERFIT]" if r.get("dev_only_overfit") else ""
+        print(f"  [{tag:8s}] {r['file']} ({r.get('diff_lines', 0)}L) dev={r.get('dev_without')} val={r.get('val_without')}{ov}")
+    if report["prunable_files"]:
+        print(f"Prunable bloat: {len(report['prunable_files'])} file(s), {report['total_prunable_lines']} line(s).{' Reverted in working tree — run climb.py try --fix.' if report['applied'] else ' Re-run with --apply to prune.'}")
+    else:
+        print("No zero-gain bloat files detected.")
+
+
+def cmd_stress_test(args):
+    cases_path = Path(args.cases)
+    if not cases_path.is_absolute():
+        cases_path = (_ORIG_CWD / cases_path).resolve()
+    if not cases_path.is_file():
+        raise Fail(f"Cases file does not exist: {cases_path}")
+    report = hc_generalize.run_zero_holdout_stress_test(
+        cases_path, args.cmd, max_drop=float(args.max_drop), timeout=int(args.timeout), cwd=_ORIG_CWD,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        verdict = "STABLE" if report["stable"] else "FRAGILE"
+        print(f"Zero-Holdout Stress Test: {verdict} (stability={report['stability_score']:.3f}, boundary={report['boundary_pass_rate']:.2f}, invariance_drop={report['invariance'].get('drop', 0.0):.3f})")
+    if not report["stable"]:
+        sys.exit(1)
+
+
+def cmd_cache(args):
+    folder = resolve(args.name)
+    cache = hc_turbo.EvalCache(folder, enabled=True)
+    action = getattr(args, "cache_action", "status") or "status"
+    if action == "clear":
+        removed = cache.clear()
+        payload = {"climb": folder.name, "cleared": removed}
+    else:
+        payload = {"climb": folder.name, **cache.stats()}
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+        return
+    if action == "clear":
+        print(f"Cleared {payload['cleared']} cached evaluation(s) for {folder.name}.")
+    else:
+        print(
+            f"EvalCache ({folder.name}): {payload['entries']} entries | "
+            f"{payload['hits']} hits / {payload['misses']} misses ({round(payload['hit_rate'] * 100)}% hit rate) | "
+            f"{payload['seconds_saved']}s saved"
+        )
+
+
+def cmd_race_run(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    lanes_dir = folder / "lanes"
+    if not lanes_dir.is_dir():
+        raise Fail(f"No active race lanes for {card['name']}. Start lanes first with: climb.py race start <lane...>")
+    requested = list(getattr(args, "lanes", None) or [])
+    if not requested or getattr(args, "all", False):
+        requested = sorted(
+            child.name for child in lanes_dir.iterdir()
+            if child.is_dir() and not child.name.startswith("_") and not child.name.startswith("graft-")
+        )
+    if not requested:
+        raise Fail(f"No active race lanes found for {card['name']}.")
+    default_idea = getattr(args, "idea", None)
+    max_workers = max(1, min(int(getattr(args, "parallel", MAX_RACE_LANES) or MAX_RACE_LANES), MAX_RACE_LANES))
+    use_asha = bool(getattr(args, "asha", False))
+
+    def _run_lane(lane_name):
+        lane_dir = lanes_dir / lane_name
+        existing_meta = _read_lane_meta(lane_dir) or {}
+        lane_idea = default_idea or existing_meta.get("idea")
+        lane_idea = lane_idea or f"parallel lane {lane_name}"
+        cmd = [
+            sys.executable, "-B", os.path.abspath(__file__),
+            "race", "check", lane_name, lane_idea, "--name", card["name"],
+        ]
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        if use_asha:
+            env["HILLCLIMB_ASHA"] = "1"
+        t0 = time.monotonic()
+        proc = subprocess.run(cmd, cwd=str(repo()), env=env, capture_output=True, text=True)
+        took = round(time.monotonic() - t0, 3)
+        meta = _read_lane_meta(lane_dir) or {}
+        return {
+            "lane": lane_name,
+            "ok": proc.returncode == 0,
+            "score": meta.get("score"),
+            "beats_best": bool(meta.get("beats_best")),
+            "status": meta.get("status") or ("checked" if proc.returncode == 0 else "failed"),
+            "seconds": took,
+            "stdout": proc.stdout.strip(),
+            "stderr": proc.stderr.strip(),
+        }
+
+    t_all = time.monotonic()
+    lane_results = hc_turbo.run_parallel_tasks(requested, _run_lane, max_workers=max_workers)
+    wall_sec = round(time.monotonic() - t_all, 3)
+    reverse = card["direction"] == "max"
+    lane_results.sort(
+        key=lambda r: (
+            not r["beats_best"],
+            r["score"] is None,
+            -(r["score"] or 0.0) if reverse else (r["score"] or 0.0),
+            r["lane"],
+        )
+    )
+    graft_result = None
+    if getattr(args, "auto_graft", False):
+        tel = hc_telemetry.analyze_telemetry(folder)
+        comp = tel.get("complementary_lanes") or []
+        if comp:
+            la, lb = comp[0]["lanes"][0], comp[0]["lanes"][1]
+            g_proc = subprocess.run(
+                [sys.executable, "-B", os.path.abspath(__file__), "race", "graft", la, lb, "--name", card["name"], "--json"],
+                cwd=str(repo()), capture_output=True, text=True,
+            )
+            if g_proc.returncode == 0 and g_proc.stdout.strip().startswith("{"):
+                try:
+                    graft_result = json.loads(g_proc.stdout)
+                except ValueError:
+                    graft_result = None
+    payload = {
+        "climb": card["name"],
+        "parallel": max_workers,
+        "wall_seconds": wall_sec,
+        "lanes": lane_results,
+        "auto_graft": graft_result,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+        return
+    print(f"Parallel race run ({card['name']}, {len(lane_results)} lanes in {wall_sec}s wall time):")
+    for r in lane_results:
+        badge = "WINNER" if r["beats_best"] else r["status"].upper()
+        print(f"  {r['lane']:18s} [{badge:8s}] score={r['score']} ({r['seconds']}s)")
+    if graft_result:
+        print(f"Auto-grafted complementary pair -> {graft_result.get('lane')} score={graft_result.get('score')} (beats_best={graft_result.get('beats_best')})")
+
+
 def cmd_race(args):
     dispatch = {
         "start": cmd_race_start,
         "check": cmd_race_check,
+        "run": cmd_race_run,
         "status": cmd_race_status,
         "promote": cmd_race_promote,
         "clean": cmd_race_clean,
@@ -5649,6 +6115,10 @@ def parse(argv):
                       help="numeric (the default for a new climb): a missing match, a nonzero exit, or a non-finite "
                            "number is a failed run and cannot win; failure-count: a successful run with no match counts 0 "
                            "failures, which suits a pytest-style count")
+    init.add_argument("--score-format", choices=list(hc_universal.SUPPORTED_FORMATS), default=None,
+                      help="universal verifier output parser (auto, junit, pytest, jest, tap, go, cargo, lighthouse, jsonl, numeric) — zero custom eval script required")
+    init.add_argument("--slice-floor", type=float, default=None,
+                      help="Group-DRO minimum pass rate (0..1) that EVERY category/slice must maintain to keep an edit")
     init.add_argument("--repo", action="append", help="another git checkout the climb edits (repeatable)")
     init.add_argument("--direction", choices=["max", "min"], default=None,
                       help="score direction: max or min (optional when --objectives is provided)")
@@ -5703,6 +6173,7 @@ def parse(argv):
     attempt.add_argument("--no-guards-first", action="store_true", help="always run check before guards even on slow checks")
     attempt.add_argument("--probe", help="fast (<15s) pre-check command proving the edit triggers on missed case(s) before running full check")
     attempt.add_argument("--no-probe", action="store_true", help="skip the card-level --probe command for this try")
+    attempt.add_argument("--no-cache", action="store_true", help="bypass the content-addressed SQLite eval cache for this try")
 
     status = sub.add_parser("status", help="where the climb stands")
     status.add_argument("name", nargs="?")
@@ -5822,6 +6293,16 @@ def parse(argv):
     r_graft.add_argument("--name", help="climb name")
     r_graft.add_argument("--json", action="store_true", help="print structured JSON graft summary")
 
+    r_run = race_sub.add_parser("run", help="score all (or named) race lanes concurrently in parallel with optional ASHA & auto-graft")
+    r_run.add_argument("lanes", nargs="*", help="optional lane names (defaults to all active lanes)")
+    r_run.add_argument("--all", action="store_true", help="run all active lanes")
+    r_run.add_argument("--name", help="climb name")
+    r_run.add_argument("--idea", help="default hypothesis label for lanes without an annotated idea")
+    r_run.add_argument("--parallel", type=int, default=MAX_RACE_LANES, help=f"max concurrent lanes (default {MAX_RACE_LANES})")
+    r_run.add_argument("--asha", action="store_true", help="enable cross-lane successive halving early pruning")
+    r_run.add_argument("--auto-graft", action="store_true", help="automatically graft top complementary pair if found")
+    r_run.add_argument("--json", action="store_true", help="print structured JSON summary")
+
     arch = sub.add_parser("archive", help="inspect or checkout stepping stones from the MAP-Elites behavioral archive")
     arch_sub = arch.add_subparsers(dest="archive_action", required=True)
     arch_list = arch_sub.add_parser("list", help="list archived niche elites")
@@ -5865,6 +6346,45 @@ def parse(argv):
     att.add_argument("--key-env", default="HILLCLIMB_ATTEST_KEY", help="environment variable holding HMAC signing key")
     att.add_argument("--allow-low-transfer", action="store_true", help="human-approved override matching audit --allow-low-transfer")
     att.add_argument("--json", action="store_true", help="print signed attestation JSON to stdout")
+
+    disc = sub.add_parser("discover", help="auto-detect repo languages, tests, guards, datasets, and ready-to-run climb blueprints")
+    disc.add_argument("--dir", help="repository directory (default: current repo)")
+    disc.add_argument("--json", action="store_true", help="print structured JSON discovery report")
+
+    frg = sub.add_parser("forge", help="scaffold a hardened, group-stratified 3-split (dev/val/0700 vault holdout) verifier harness")
+    frg.add_argument("name", help="climb name (lowercase letters, digits, dashes)")
+    frg.add_argument("--kind", default="auto", choices=["auto", "code", "perf", "agent", "prompt", "rag", "api", "ui"])
+    frg.add_argument("--goal", help="plain-English optimization goal")
+    frg.add_argument("--dataset", help="optional JSON, JSONL, or CSV dataset to split without group leakage")
+    frg.add_argument("--group-key", help="field to group-stratify splits by (auto-detected if omitted)")
+    frg.add_argument("--candidate", help="optional candidate runner command")
+    frg.add_argument("--vault", help="optional external 0700 vault directory for sealed holdout")
+    frg.add_argument("--dir", help="repository directory (default: current repo)")
+    frg.add_argument("--apply", action="store_true", help="write forged scorer, dev/val splits, and vaulted holdout to disk")
+    frg.add_argument("--json", action="store_true", help="print structured JSON forge plan")
+
+    nxt = sub.add_parser("next", help="compact <1.2KB tactical compass: phase, top failure clusters, worst slice, dead ends, and exact next command")
+    nxt.add_argument("name", nargs="?", default=argparse.SUPPRESS)
+    nxt.add_argument("--name", help="climb name")
+    nxt.add_argument("--json", action="store_true", help="print structured JSON compass")
+
+    abl = sub.add_parser("ablate", help="counterfactually revert each changed file in an isolated worktree to prune zero-gain / dev-only bloat")
+    abl.add_argument("name", nargs="?", default=argparse.SUPPRESS)
+    abl.add_argument("--name", help="climb name")
+    abl.add_argument("--apply", action="store_true", help="revert detected prunable bloat files in the working tree")
+    abl.add_argument("--json", action="store_true", help="print structured JSON ablation report")
+
+    st = sub.add_parser("stress-test", help="run zero-holdout metamorphic + boundary generalization stress suite on a candidate")
+    st.add_argument("--cases", required=True, help="JSON/JSONL file of benchmark cases")
+    st.add_argument("--cmd", required=True, help="candidate command receiving one case JSON on stdin")
+    st.add_argument("--max-drop", type=float, default=0.1, help="maximum allowed accuracy drop under perturbation (default: 0.1)")
+    st.add_argument("--timeout", type=int, default=30)
+    st.add_argument("--json", action="store_true", help="print structured JSON report")
+
+    cac = sub.add_parser("cache", help="inspect or clear the content-addressed SQLite eval cache")
+    cac.add_argument("cache_action", nargs="?", default="status", choices=["status", "clear"])
+    cac.add_argument("--name", help="climb name")
+    cac.add_argument("--json", action="store_true", help="print structured JSON cache stats")
     return parser.parse_args(argv)
 
 
@@ -5888,14 +6408,18 @@ def main(argv=None):
                 prev_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _on_signal)
         try:
-            standalone = args.command in ("preflight-adversarial", "check-invariance")
+            standalone = args.command in ("preflight-adversarial", "check-invariance", "stress-test", "discover")
             if not standalone:
                 os.chdir(repo())
                 home = Path(".hill-climb/home")
                 if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
                     os.chdir(home.read_text().strip())
-            needs_global_lock = args.command not in ("status", "list", "kits", "audit", "telemetry", "attest", "preflight-adversarial", "check-invariance") and not (
-                args.command == "race" and getattr(args, "race_action", None) in ("check", "status", "graft")
+            needs_global_lock = args.command not in ("status", "list", "kits", "audit", "telemetry", "attest", "preflight-adversarial", "check-invariance", "stress-test", "discover", "next", "cache") and not (
+                args.command == "race" and getattr(args, "race_action", None) in ("check", "run", "status", "graft")
+            ) and not (
+                args.command == "ablate" and not getattr(args, "apply", False)
+            ) and not (
+                args.command == "forge" and not getattr(args, "apply", False)
             ) and not (
                 args.command == "archive" and getattr(args, "archive_action", None) == "list"
             ) and not (
@@ -5911,6 +6435,8 @@ def main(argv=None):
             "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse, "check-noise": cmd_check_noise, "audit": cmd_audit, "race": cmd_race,
             "archive": cmd_archive, "pareto": cmd_pareto, "telemetry": cmd_telemetry, "attest": cmd_attest,
             "preflight-adversarial": cmd_preflight_adversarial, "check-invariance": cmd_check_invariance,
+            "discover": cmd_discover, "forge": cmd_forge, "next": cmd_next, "ablate": cmd_ablate,
+            "stress-test": cmd_stress_test, "cache": cmd_cache,
         }
         try:
             handlers[args.command](args)

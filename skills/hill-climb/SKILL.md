@@ -249,8 +249,14 @@ Blockers: <exact blocker, or "none">
 
 | Command | Does |
 | --- | --- |
-| `init <name> --goal --check --direction min\|max` | Create card, baseline, `climb/<name>` branch, saved kit, structured `notes.md`. Flags: `--check` (repeat), `--probe` (fast <15s pre-check), `--val` (blind steering validation cmd), `--select-on dev\|val\|min`, `--objectives "a:max,b:min"`, `--prefer-simpler`, `--stat-test bootstrap\|permutation\|mcnemar\|wilcoxon`, `--alpha`, `--race-early-stop`, `--auto-min-gain`, `--thresholdout`, `--thresholdout-tol`, `--thresholdout-noise`, `--holdout-vault <dir>`, `--holdout-budget N`, `--score`, `--score-mode failure-count`, `--repo` (repeat), `--guard` (repeat), `--target`, `--holdout-target`, `--after stop\|raise`, `--runs`, `--paired`, `--min-gain`, `--timeout`, `--holdout`, `--holdout-every N`, `--holdout-once`, `--lock` (repeat), `--max-hours`, `--max-steps`, `--hard`, `--here` |
-| `try "<idea>" [--fix] [--accept-drop] [--probe "<cmd>"] [--guards-first]` | Run pre-check guards/probe + full check (+ blind `--val` when set), commit win or undo with per-case delta/cancel-out/thrash diagnostics & auto holdout checkpoints |
+| `init <name> --goal --check --direction min\|max` | Create card, baseline, `climb/<name>` branch, saved kit, structured `notes.md`. Flags: `--check` (repeat), `--score-format auto\|junit\|pytest\|jest\|tap\|go\|cargo\|lighthouse\|jsonl\|numeric`, `--slice-floor <0..1>` (Group-DRO worst-slice gate), `--probe` (fast <15s pre-check), `--val` (blind steering validation cmd), `--select-on dev\|val\|min`, `--objectives "a:max,b:min"`, `--prefer-simpler`, `--stat-test bootstrap\|permutation\|mcnemar\|wilcoxon`, `--alpha`, `--race-early-stop`, `--auto-min-gain`, `--thresholdout`, `--thresholdout-tol`, `--thresholdout-noise`, `--holdout-vault <dir>`, `--holdout-budget N`, `--score`, `--score-mode failure-count`, `--repo` (repeat), `--guard` (repeat), `--target`, `--holdout-target`, `--after stop\|raise`, `--runs`, `--paired`, `--min-gain`, `--timeout`, `--holdout`, `--holdout-every N`, `--holdout-once`, `--lock` (repeat), `--max-hours`, `--max-steps`, `--hard`, `--here` |
+| `try "<idea>" [--fix] [--accept-drop] [--probe "<cmd>"] [--guards-first] [--no-cache]` | Run parallel fail-fast guards + SQLite EvalCache + fail-first priority check (+ blind `--val` when set), enforce `--slice-floor`, commit win or undo with per-case delta/cancel-out/thrash diagnostics & auto holdout checkpoints |
+| `discover [--dir] [--json]` | Auto-detect repo languages, test runners, guards, datasets, and ready-to-run Climb Blueprints in <150ms |
+| `forge <name> [--kind auto\|code\|perf\|agent\|prompt\|rag\|api\|ui] [--dataset] [--group-key] [--apply]` | Scaffold locked 3-split harness (Dev 50%, Blind Val 25%, isolated 0700 Vault Holdout 25%, 0 leaked groups) and print exact `init` command |
+| `next [name] [--json]` | Emit compact <1.2KB Tactical Compass: phase, action enum, top failure clusters, worst slice, stage bottlenecks, dead ends, winning/complementary lanes, EvalCache stats, and exact next command |
+| `ablate [name] [--apply] [--json]` | Counterfactually revert each changed file in an isolated worktree to flag (or revert) zero-gain and Dev-only bloat |
+| `stress-test --cases <file> --cmd <cmd> [--max-drop 0.1] [--json]` | Run zero-holdout metamorphic invariance + empty/unicode/long boundary stress checks without spending holdout budget |
+| `cache [status\|clear] [--name] [--json]` | Inspect hits/hit-rate/seconds-saved or clear the content-addressed SQLite EvalCache |
 | `status [name]` | Score, split breakdown (`dev`/`val`), trail, last steps, `STALL` / `THRASH DETECTED` / `HOLDOUT CHECKPOINT DUE` / `Notes warning` / `PLATEAU` / `STUCK` / `STORAGE` |
 | `holdout --why "..." [--reuse-verified]` | Run unseen blind holdout check (or reuse a verified vault receipt for HEAD), compute transfer ratio, and verify `--holdout-target` |
 | `check-noise [name] [--runs 3]` | Measure empirical spread & sub-metric jitter on clean HEAD to calibrate `--min-gain` / `--runs` / caching |
@@ -259,7 +265,7 @@ Blockers: <exact blocker, or "none">
 | `relock [name] --why "..."` | Accept edited locked check, record diff ledger, print Anti-Goodhart checklist, re-measure baseline |
 | `review "<found>" [--skeptic "..."]` | Log a blocker review after `PLATEAU` (requires `--skeptic` fresh-context audit for any ceiling/impossibility/vendor claim) |
 | `budget [name] [--hours N] [--steps N] [--holdout-budget N] [--off]` | Extend or clear soft/strict budget limits, fast `--probe`, `--holdout-every`, `--holdout-target`, `--holdout-budget`, or `--race-clone`/`--race-link`/`--race-exclude` defaults |
-| `race start\|check\|status\|promote\|graft\|clean` | Parallel 2–4 lane candidate fan-out in isolated worktrees, complementary crossover grafting (`race graft`), and serial canonical `try` promotion |
+| `race start\|check\|run\|status\|promote\|graft\|clean` | Parallel 2–4 lane candidate fan-out in isolated worktrees, single-command parallel scoring (`race run --all --parallel N --asha --auto-graft`), complementary crossover grafting (`race graft`), and serial canonical `try` promotion |
 | `archive list\|checkout <cell>` | Inspect and restore stepping stones from the MAP-Elites behavioral archive |
 | `pareto list\|select <step>` | Inspect multi-objective Pareto frontier (exact HSO hypervolume) and switch operating points |
 | `preflight-adversarial` / `check-invariance` | Red-team a check against deterministic exploit payloads and verify metamorphic invariance before locking |
@@ -271,11 +277,13 @@ Blockers: <exact blocker, or "none">
 | `kits [words]` | Search saved kits across repos |
 | `reuse <name or repo/name>` | Restore kit and print its `init` command |
 
-### Plugin MCP tools (35) & CLI (`hillclimb <cmd>`)
+### Plugin MCP tools (37 model-facing, 61 total) & CLI (`hillclimb <cmd>`)
 
 | MCP Tool | CLI Equivalent | Purpose |
 | --- | --- | --- |
-| `hillclimb_open` | — | Open interactive UI (`tree` / `climbs` / `inbox` / `roadmap` / `flows` / `insights` / `reports`) |
+| `hillclimb_forge` | `discover [--dir]` / `forge <name> [--apply]` | Zero-config repo discovery and leakage-free 3-split verifier forge (Dev/Val/0700 Vault Holdout) |
+| `hillclimb_next` | `next [name] [--dir] [--json]` | Compact <1.2KB Tactical Compass fusing phase, failure clusters, worst slice, stage bottlenecks, dead ends, EvalCache stats, and SQLite transfer memory |
+| `hillclimb_open` | — | Open interactive UI (`tree` / `climbs` / `inbox` / `roadmap` / `flows` / `insights` / `reports`) with `Cmd+K` palette, Mission Forge, Mission Compass, and 3-split SVG trajectory chart |
 | `hillclimb_design` | — | Chat-first Design with Agents: scan repo UI components/tokens (`kit`), propose inline visual flow mockups/screenshots (`propose`), inspect approved flows (`inspect`), resolve visual pins (`resolve_pin`), sync filmstrip captures & friction pins (`sync_filmstrip`) |
 | `hillclimb_setup` | `setup [--dir]` | Install `climb.py`, `judge.py`, CI verifier, and 6 kits into `.hill-climb/` |
 | `hillclimb_status` | `status [--name] [--dir] [--last N] [--json]` | Read `card.json` + `log.jsonl` (score, bar, trail, verdict) |
