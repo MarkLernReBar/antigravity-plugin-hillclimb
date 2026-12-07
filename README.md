@@ -177,7 +177,7 @@ The vendored Python engine uses only the Python standard library and runs inside
 | Move-37 generalization audit (`climb.py audit --strict`) | `--holdout-every`, `--probe`, `--fix --accept-drop` | Detects holdout transfer under 30%, incremental plateau under 15%, widening dev-to-holdout gaps, monolith regex accretion, and hardcoded case-ID leaks before shipping. |
 | Verifier hardening and judge (`hc/adversarial.py`, `judge.py`) | `preflight-adversarial`, `check-invariance`, `judge.py --mode pairwise` | Red-teams scorers for shortcut exploits, verifies metamorphic invariance, and runs order-swapped pairwise grading with position-bias detection and human escalation. |
 | Per-case telemetry and memory (`hc/telemetry.py`, `src/telemetry-store.ts`) | `climb.py telemetry --json`, `hillclimb memory` | Captures `cases.jsonl` case outcomes, quarantines flaky cases, clusters failures, identifies complementary race lanes, and syncs cross-climb transfer memory in SQLite. |
-| PR attestation and formal invariants (`hc/attest.py`, `hc/invariants.py`) | `climb.py attest`, `verify-attestation.mjs --verify-tree`, `invariants.py --verify --live-conformance` | Verifies HMAC-SHA256 content-tree signatures in CI without breaking on merge commits and model-checks 6,950 states across 8 safety invariants plus 7 live git conformance tests. |
+| PR attestation and formal invariants (`hc/attest.py`, `hc/invariants.py`) | `climb.py attest`, `verify-attestation.mjs --verify-tree`, `invariants.py --verify` | Verifies HMAC-SHA256 content-tree signatures in CI without breaking on merge commits and model-checks 2,200 states across 8 safety invariants. |
 
 ### Visual UX loop in `flow-ux` and `hillclimb_design`
 
@@ -191,7 +191,7 @@ For chat-first UI edits, `hillclimb_design(mode="kit")` scans your repository's 
 
 ### Outer loop in ranked outcomes and the MCP App
 
-The TypeScript MCP server in `src/mcp-server.ts` registers 59 tools across 35 agent-facing `hillclimb_*` tools and 24 UI RPC `app_*` tools. Every tool declares explicit 4-hint `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint`).
+The TypeScript MCP server in `src/mcp-server.ts` registers 57 tools across 34 agent-facing `hillclimb_*` tools and 23 UI RPC `app_*` tools.
 
 - **Interactive MCP App (`hillclimb_open`).** Opens in the Antigravity sidebar, side pane, and inline chat threads. Tabs include **Goals** (List and pan-and-zoom Map), **Outcome Drawer**, **Flows**, **Decisions**, **Roadmap**, **Insights**, and `Cmd+K` SQLite FTS5 search. The **Climbs** Live Cockpit shows in-flight `running.json` banners, a Health and Trust Strip, a Pareto Frontier Explorer, a MAP-Elites Archive, a Parallel Race Track, and one-click Sign Attestation and Verify Invariants actions.
 - **Inline human governance.** `hillclimb_propose_change`, `hillclimb_comment` with `options`, and `hillclimb_design(mode="propose")` render interactive cards right in chat and sync with **Decisions**. Agents never self-approve contract edits or track promotions.
