@@ -764,7 +764,7 @@ export function buildRig(draft: Draft, outcome: Outcome, existing: Rig | null, k
   const inputs = inputsOf(draft)
   const commands = kit === null ? null : kitCommands(kit, inputs)
   const features = draft.features
-    .split(',')
+    .split(/[,\n]/)
     .map((part) => part.trim())
     .filter(Boolean)
 
@@ -895,12 +895,12 @@ export function budgetPreview(draft: Draft, kit: KitMeta | null): BudgetLine[] {
       known: true,
     })
     if (draft.paired) out.push({ label: 'Paired measurement', detail: 'candidate and incumbent are measured alternately in the same step', known: true })
-    if (draft.holdoutVault.trim() !== '' || draft.holdoutBudget.trim() !== '') {
+    if (draft.holdoutVault.trim() !== '' || draft.holdoutBudget.trim() !== '' || draft.thresholdout) {
       const budget = integer(draft.holdoutBudget)
       out.push({
-        label: 'Holdout vault',
-        detail: `${draft.holdoutVault.trim() || 'sandboxed'}${budget === null ? '' : ` · ${budget} blind query budget`}${draft.thresholdout ? ' · Thresholdout DP' : ''}`,
-        known: budget !== null,
+        label: draft.holdoutVault.trim() !== '' || draft.holdoutBudget.trim() !== '' ? 'Holdout vault' : 'Holdout privacy',
+        detail: `${draft.holdoutVault.trim() || (draft.holdoutBudget.trim() !== '' ? 'sandboxed' : 'local')}${budget === null ? '' : ` · ${budget} blind query budget`}${draft.thresholdout ? ' · Thresholdout DP' : ''}`,
+        known: budget !== null || (draft.thresholdout && draft.holdoutVault.trim() === '' && draft.holdoutBudget.trim() === ''),
       })
     }
     if (draft.statTest !== '' || draft.objectives.trim() !== '' || draft.preferSimpler || draft.raceEarlyStop || draft.autoMinGain) {
@@ -1214,7 +1214,9 @@ export function RigFields(props: RigFieldsProps): React.ReactElement {
       ? []
       : [
           ['Score', commands.score],
-          ...guards.map((name) => [`Guard · ${name}`, commands.guards[name]] as [string, string]),
+          ...(guards.length === kit.guards.length && guards.length > 1
+            ? ([['Guards (all)', commands.allGuards]] as Array<[string, string]>)
+            : guards.map((name) => [`Guard · ${name}`, commands.guards[name]] as [string, string])),
           ...(commands.holdout === null ? [] : ([['Holdout', commands.holdout]] as Array<[string, string]>)),
           ['Preflight', commands.preflight],
         ]

@@ -922,6 +922,7 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
             source: row.source,
             created: row.created,
             text: bound(row.text, MAX_EVIDENCE_TEXT),
+            ...(row.attachments && row.attachments.length > 0 ? { attachments: row.attachments } : {}),
           }));
         const comments = tree.comments
           .filter((row) => row.key === input.key)
@@ -2246,9 +2247,23 @@ export function createHillClimbServer(repo: Repository, runtime: Runtime): McpSe
           scannedClimbs: scanned,
           memoryQuery,
         });
-        const memNote = insights.transferMemory.length > 0 ? `, ${insights.transferMemory.length} transfer memory entr${insights.transferMemory.length === 1 ? "y" : "ies"}` : "";
-        const summary = `Insights (${pid}, ${days}d): ${insights.totals.verifiedRatePct}% verified (${insights.totals.bySignal.verified}/${insights.totals.outcomes}), streak ${insights.streakDays}d, climbs ${insights.climbs.keptSteps}/${insights.climbs.totalSteps} kept (${insights.climbs.holdoutChecksRun} holdouts${memNote}).`;
-        return jsonResult(insights as unknown as Record<string, unknown>, summary);
+        const memEntries = insights.transferMemory ?? [];
+        const memNote = memEntries.length > 0 ? `, ${memEntries.length} transfer memory entr${memEntries.length === 1 ? "y" : "ies"}` : "";
+        const summaryLines = [
+          `Insights (${pid}, ${days}d): ${insights.totals.verifiedRatePct}% verified (${insights.totals.bySignal.verified}/${insights.totals.outcomes}), streak ${insights.streakDays}d, climbs ${insights.climbs.keptSteps}/${insights.climbs.totalSteps} kept (${insights.climbs.holdoutChecksRun} holdouts${memNote}).`,
+        ];
+        if (memEntries.length > 0) {
+          summaryLines.push("Transfer memory:");
+          for (const entry of memEntries.slice(0, 10)) {
+            const verdict = entry.transferredWell ? "GOOD" : "OVERFIT";
+            const dStr = entry.devDelta >= 0 ? `+${entry.devDelta}` : String(entry.devDelta);
+            const hStr = entry.holdoutDelta >= 0 ? `+${entry.holdoutDelta}` : String(entry.holdoutDelta);
+            summaryLines.push(
+              `  - ${entry.climbName} #${entry.step} [${verdict} ${Math.round(entry.transferRatio * 100)}%] dev ${dStr}, holdout ${hStr}: ${entry.idea}`,
+            );
+          }
+        }
+        return jsonResult(insights as unknown as Record<string, unknown>, summaryLines.join("\n"));
       } catch (error) {
         return errorResult(error);
       }

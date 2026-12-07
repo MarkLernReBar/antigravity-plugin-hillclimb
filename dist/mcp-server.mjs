@@ -44170,14 +44170,14 @@ function validate2(outcome2, rig) {
     if (rig.statTest !== void 0 && !["bootstrap", "permutation", "mcnemar", "wilcoxon"].includes(rig.statTest)) {
       throw new BridgeError("bad_stat_test", `rig.statTest must be bootstrap, permutation, mcnemar, or wilcoxon, got ${JSON.stringify(rig.statTest)}`);
     }
-    if (rig.alpha !== void 0 && (!Number.isFinite(rig.alpha) || rig.alpha <= 0 || rig.alpha >= 1)) {
-      throw new BridgeError("bad_alpha", `rig.alpha must be strictly between 0 and 1, got ${JSON.stringify(rig.alpha)}`);
+    if (rig.alpha !== void 0 && (!Number.isFinite(rig.alpha) || rig.alpha <= 0 || rig.alpha >= 0.5)) {
+      throw new BridgeError("bad_alpha", `rig.alpha must be strictly between 0 and 0.5, got ${JSON.stringify(rig.alpha)}`);
     }
-    if (rig.thresholdoutTol !== void 0 && (!Number.isFinite(rig.thresholdoutTol) || rig.thresholdoutTol < 0)) {
-      throw new BridgeError("bad_thresholdout_tol", `rig.thresholdoutTol must be a finite number >= 0, got ${JSON.stringify(rig.thresholdoutTol)}`);
+    if (rig.thresholdoutTol !== void 0 && (!Number.isFinite(rig.thresholdoutTol) || rig.thresholdoutTol <= 0 || rig.thresholdoutTol > 1e3)) {
+      throw new BridgeError("bad_thresholdout_tol", `rig.thresholdoutTol must be a finite number > 0 and <= 1000, got ${JSON.stringify(rig.thresholdoutTol)}`);
     }
-    if (rig.thresholdoutNoise !== void 0 && (!Number.isFinite(rig.thresholdoutNoise) || rig.thresholdoutNoise < 0)) {
-      throw new BridgeError("bad_thresholdout_noise", `rig.thresholdoutNoise must be a finite number >= 0, got ${JSON.stringify(rig.thresholdoutNoise)}`);
+    if (rig.thresholdoutNoise !== void 0 && (!Number.isFinite(rig.thresholdoutNoise) || rig.thresholdoutNoise < 0 || rig.thresholdoutNoise > 1e3)) {
+      throw new BridgeError("bad_thresholdout_noise", `rig.thresholdoutNoise must be a finite number between 0 and 1000, got ${JSON.stringify(rig.thresholdoutNoise)}`);
     }
     if (rig.name !== void 0 && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(rig.name)) {
       throw new BridgeError("bad_name", "climb name must be lowercase letters, digits and dashes, at most 41 characters");
@@ -48546,9 +48546,11 @@ function createAutoTracker(repo) {
     for (const climb of climbs) {
       if (climb.status !== "active") continue;
       let clusters = [];
+      let caseRows = [];
       try {
         const synced = telemetryStore.syncClimbTelemetry(projectId, climb.directory, climb.name);
         clusters = synced.failureClusters.map((c) => c.errorClass);
+        caseRows = telemetryStore.queryCaseTelemetry(projectId, climb.name).cases;
       } catch {
       }
       let fullRows = climb.rows;
@@ -48670,13 +48672,30 @@ function createAutoTracker(repo) {
           } else {
             ratio = hoDelta > 0 ? 1 : 0;
           }
+          const prevKeptStep = (() => {
+            for (let k2 = prevIdx; k2 >= 0; k2 -= 1) {
+              const r2 = fullRows[k2];
+              if (r2 && r2.kind === "step" && r2.result === "kept" && typeof r2.step === "number") return r2.step;
+            }
+            return 0;
+          })();
+          const windowClusters = (() => {
+            const set2 = /* @__PURE__ */ new Set();
+            for (const cr of caseRows) {
+              if (cr.step >= prevKeptStep && cr.step <= stepNum && (!cr.passed || cr.errorClass)) {
+                set2.add(cr.errorClass ?? "failed");
+              }
+            }
+            if (set2.size > 0) return [...set2].sort();
+            return clusters;
+          })();
           try {
             telemetryStore.recordTransferEntry(projectId, {
               climbName: climb.name,
               step: stepNum,
               idea,
               files,
-              failureClusters: clusters,
+              failureClusters: windowClusters,
               devDelta,
               holdoutDelta: hoDelta,
               transferRatio: ratio
@@ -53589,7 +53608,8 @@ ${drift.hint}` : "";
           criterionIds: row.criterionIds,
           source: row.source,
           created: row.created,
-          text: bound2(row.text, MAX_EVIDENCE_TEXT2)
+          text: bound2(row.text, MAX_EVIDENCE_TEXT2),
+          ...row.attachments && row.attachments.length > 0 ? { attachments: row.attachments } : {}
         }));
         const comments = tree.comments.filter((row) => row.key === input2.key).map((row) => ({
           id: row.id,
@@ -54814,9 +54834,23 @@ ${drift.hint}` : "";
           scannedClimbs: scanned,
           memoryQuery
         });
-        const memNote = insights.transferMemory.length > 0 ? `, ${insights.transferMemory.length} transfer memory entr${insights.transferMemory.length === 1 ? "y" : "ies"}` : "";
-        const summary = `Insights (${pid}, ${days}d): ${insights.totals.verifiedRatePct}% verified (${insights.totals.bySignal.verified}/${insights.totals.outcomes}), streak ${insights.streakDays}d, climbs ${insights.climbs.keptSteps}/${insights.climbs.totalSteps} kept (${insights.climbs.holdoutChecksRun} holdouts${memNote}).`;
-        return jsonResult(insights, summary);
+        const memEntries = insights.transferMemory ?? [];
+        const memNote = memEntries.length > 0 ? `, ${memEntries.length} transfer memory entr${memEntries.length === 1 ? "y" : "ies"}` : "";
+        const summaryLines = [
+          `Insights (${pid}, ${days}d): ${insights.totals.verifiedRatePct}% verified (${insights.totals.bySignal.verified}/${insights.totals.outcomes}), streak ${insights.streakDays}d, climbs ${insights.climbs.keptSteps}/${insights.climbs.totalSteps} kept (${insights.climbs.holdoutChecksRun} holdouts${memNote}).`
+        ];
+        if (memEntries.length > 0) {
+          summaryLines.push("Transfer memory:");
+          for (const entry of memEntries.slice(0, 10)) {
+            const verdict = entry.transferredWell ? "GOOD" : "OVERFIT";
+            const dStr = entry.devDelta >= 0 ? `+${entry.devDelta}` : String(entry.devDelta);
+            const hStr = entry.holdoutDelta >= 0 ? `+${entry.holdoutDelta}` : String(entry.holdoutDelta);
+            summaryLines.push(
+              `  - ${entry.climbName} #${entry.step} [${verdict} ${Math.round(entry.transferRatio * 100)}%] dev ${dStr}, holdout ${hStr}: ${entry.idea}`
+            );
+          }
+        }
+        return jsonResult(insights, summaryLines.join("\n"));
       } catch (error62) {
         return errorResult(error62);
       }

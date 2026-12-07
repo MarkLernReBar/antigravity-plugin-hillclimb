@@ -26422,14 +26422,14 @@ function validate2(outcome2, rig) {
     if (rig.statTest !== void 0 && !["bootstrap", "permutation", "mcnemar", "wilcoxon"].includes(rig.statTest)) {
       throw new BridgeError("bad_stat_test", `rig.statTest must be bootstrap, permutation, mcnemar, or wilcoxon, got ${JSON.stringify(rig.statTest)}`);
     }
-    if (rig.alpha !== void 0 && (!Number.isFinite(rig.alpha) || rig.alpha <= 0 || rig.alpha >= 1)) {
-      throw new BridgeError("bad_alpha", `rig.alpha must be strictly between 0 and 1, got ${JSON.stringify(rig.alpha)}`);
+    if (rig.alpha !== void 0 && (!Number.isFinite(rig.alpha) || rig.alpha <= 0 || rig.alpha >= 0.5)) {
+      throw new BridgeError("bad_alpha", `rig.alpha must be strictly between 0 and 0.5, got ${JSON.stringify(rig.alpha)}`);
     }
-    if (rig.thresholdoutTol !== void 0 && (!Number.isFinite(rig.thresholdoutTol) || rig.thresholdoutTol < 0)) {
-      throw new BridgeError("bad_thresholdout_tol", `rig.thresholdoutTol must be a finite number >= 0, got ${JSON.stringify(rig.thresholdoutTol)}`);
+    if (rig.thresholdoutTol !== void 0 && (!Number.isFinite(rig.thresholdoutTol) || rig.thresholdoutTol <= 0 || rig.thresholdoutTol > 1e3)) {
+      throw new BridgeError("bad_thresholdout_tol", `rig.thresholdoutTol must be a finite number > 0 and <= 1000, got ${JSON.stringify(rig.thresholdoutTol)}`);
     }
-    if (rig.thresholdoutNoise !== void 0 && (!Number.isFinite(rig.thresholdoutNoise) || rig.thresholdoutNoise < 0)) {
-      throw new BridgeError("bad_thresholdout_noise", `rig.thresholdoutNoise must be a finite number >= 0, got ${JSON.stringify(rig.thresholdoutNoise)}`);
+    if (rig.thresholdoutNoise !== void 0 && (!Number.isFinite(rig.thresholdoutNoise) || rig.thresholdoutNoise < 0 || rig.thresholdoutNoise > 1e3)) {
+      throw new BridgeError("bad_thresholdout_noise", `rig.thresholdoutNoise must be a finite number between 0 and 1000, got ${JSON.stringify(rig.thresholdoutNoise)}`);
     }
     if (rig.name !== void 0 && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(rig.name)) {
       throw new BridgeError("bad_name", "climb name must be lowercase letters, digits and dashes, at most 41 characters");
@@ -34372,9 +34372,11 @@ function createAutoTracker(repo) {
     for (const climb of climbs) {
       if (climb.status !== "active") continue;
       let clusters = [];
+      let caseRows = [];
       try {
         const synced = telemetryStore.syncClimbTelemetry(projectId, climb.directory, climb.name);
         clusters = synced.failureClusters.map((c) => c.errorClass);
+        caseRows = telemetryStore.queryCaseTelemetry(projectId, climb.name).cases;
       } catch {
       }
       let fullRows = climb.rows;
@@ -34496,13 +34498,30 @@ function createAutoTracker(repo) {
           } else {
             ratio = hoDelta > 0 ? 1 : 0;
           }
+          const prevKeptStep = (() => {
+            for (let k = prevIdx; k >= 0; k -= 1) {
+              const r = fullRows[k];
+              if (r && r.kind === "step" && r.result === "kept" && typeof r.step === "number") return r.step;
+            }
+            return 0;
+          })();
+          const windowClusters = (() => {
+            const set2 = /* @__PURE__ */ new Set();
+            for (const cr of caseRows) {
+              if (cr.step >= prevKeptStep && cr.step <= stepNum && (!cr.passed || cr.errorClass)) {
+                set2.add(cr.errorClass ?? "failed");
+              }
+            }
+            if (set2.size > 0) return [...set2].sort();
+            return clusters;
+          })();
           try {
             telemetryStore.recordTransferEntry(projectId, {
               climbName: climb.name,
               step: stepNum,
               idea,
               files,
-              failureClusters: clusters,
+              failureClusters: windowClusters,
               devDelta,
               holdoutDelta: hoDelta,
               transferRatio: ratio
@@ -35174,13 +35193,13 @@ Contract tree commands:
   hillclimb lint [--project <id>]
   hillclimb sync [--project <id>] [--dir <repo>] [--watch]
   hillclimb search <query> [--project <id>] [--type <kind>] [--limit N] [--json]
-  hillclimb insights [--project <id>] [--dir <repo>] [--days 30] [--track main] [--json]
+  hillclimb insights [--project <id>] [--dir <repo>] [--days 30] [--track main] [--query <text>] [--json]
   hillclimb artifact [list|get|generate|save|delete] [--id <id>] [--template <id>] [--title <t>] [--body <b>] [--folder <f>] [--project <id>] [--apply] [--json]
   hillclimb export [--project <id>] [--format html|markdown] [--release <name>] [--out <file>]
   hillclimb import [--blueprint <id> | --file <md>] [--project <id>] [--propose] [--apply]
   hillclimb ingest-alert --key <K> --message <msg> --source <src> [--severity error|warning|info] [--project <id>]
-  hillclimb ingest-failure --outcome <K> --trace <id> --title <t> --expected <e> --actual <a> [--criteria C1,C2] [--dir <repo>] [--input '<json>'] [--source <src>] [--project <id>]
-  hillclimb memory [query] [--project <id>] [--dir <repo>] [--json]
+  hillclimb ingest-failure --outcome <K> --trace <id> --title <t> --expected <e> --actual <a> [--criteria C1,C2] [--severity error|warning|info] [--dir <repo>] [--input '<json>'] [--source <src>] [--project <id>]
+  hillclimb memory [query] [--query <text>] [--project <id>] [--dir <repo>] [--json]
   hillclimb serve [--port 4318] [--token <secret>] [--data-dir <dir>]
 
 CI evidence & equal-budget studies:

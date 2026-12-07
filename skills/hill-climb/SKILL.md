@@ -68,7 +68,7 @@ When an outcome changes UI or the user asks to design/mock up a screen, use **`h
 
 ### UI dispatch, verifier rigs & `relock`
 
-In the Outcome Drawer **Climb** tab (`hillclimb_open`), a person clicks **Set up verifier** (or **Verifier**) and **Start climb** / **Dispatch to search** (authorizing the outcome, check, and bar). Agents can also inspect/save rigs with `hillclimb_rig`, dispatch with `hillclimb_search_start`, monitor via `hillclimb_search_status`, and reconcile/verify receipts via `hillclimb_search_summit` (which checks the binding marker and `receipt.py` proof against the contract `version` and `criterionIds`).
+In the Outcome Drawer **Climb** tab (`hillclimb_open`), a person clicks **Set up verifier** (or **Verifier**) and **Start climb** (choosing `repo` or `search` engine, authorizing the outcome, check, and bar). Agents can also inspect/save rigs with `hillclimb_rig`, dispatch with `hillclimb_search_start`, monitor via `hillclimb_search_status`, and reconcile/verify receipts via `hillclimb_search_summit` (which checks the binding marker and `receipt.py` proof against the contract `version` and `criterionIds`).
 
 - Criteria are the definition of done; the climb's bar is a measurable proxy. Record `confirms` only for criteria the check actually covers.
 - If check and criteria disagree, criteria win. Fix local check files with `climb.py relock --why "..."`. **Important:** `relock` updates local `.hill-climb/<name>/card.json` only—it does **not** update the DB verifier rig (`hc_rigs`). For UI/DB-dispatched climbs, keep `hillclimb_rig` / **Verifier** in sync whenever check or holdout semantics change so `receipt.py` verification stays valid.
@@ -249,16 +249,16 @@ Blockers: <exact blocker, or "none">
 
 | Command | Does |
 | --- | --- |
-| `init <name> --goal --check --direction min\|max` | Create card, baseline, `climb/<name>` branch, saved kit, structured `notes.md`. Flags: `--check` (repeat), `--probe` (fast <15s pre-check), `--val` (blind steering validation cmd), `--select-on dev\|val\|min`, `--objectives "a:max,b:min"`, `--prefer-simpler`, `--stat-test bootstrap\|permutation\|mcnemar\|wilcoxon`, `--alpha`, `--race-early-stop`, `--auto-min-gain`, `--thresholdout`, `--holdout-vault <dir>`, `--holdout-budget N`, `--score`, `--score-mode failure-count`, `--repo` (repeat), `--guard` (repeat), `--target`, `--holdout-target`, `--after stop\|raise`, `--runs`, `--paired`, `--min-gain`, `--timeout`, `--holdout`, `--holdout-every N`, `--holdout-once`, `--lock` (repeat), `--max-hours`, `--max-steps`, `--hard`, `--here` |
+| `init <name> --goal --check --direction min\|max` | Create card, baseline, `climb/<name>` branch, saved kit, structured `notes.md`. Flags: `--check` (repeat), `--probe` (fast <15s pre-check), `--val` (blind steering validation cmd), `--select-on dev\|val\|min`, `--objectives "a:max,b:min"`, `--prefer-simpler`, `--stat-test bootstrap\|permutation\|mcnemar\|wilcoxon`, `--alpha`, `--race-early-stop`, `--auto-min-gain`, `--thresholdout`, `--thresholdout-tol`, `--thresholdout-noise`, `--holdout-vault <dir>`, `--holdout-budget N`, `--score`, `--score-mode failure-count`, `--repo` (repeat), `--guard` (repeat), `--target`, `--holdout-target`, `--after stop\|raise`, `--runs`, `--paired`, `--min-gain`, `--timeout`, `--holdout`, `--holdout-every N`, `--holdout-once`, `--lock` (repeat), `--max-hours`, `--max-steps`, `--hard`, `--here` |
 | `try "<idea>" [--fix] [--accept-drop] [--probe "<cmd>"] [--guards-first]` | Run pre-check guards/probe + full check (+ blind `--val` when set), commit win or undo with per-case delta/cancel-out/thrash diagnostics & auto holdout checkpoints |
 | `status [name]` | Score, split breakdown (`dev`/`val`), trail, last steps, `STALL` / `THRASH DETECTED` / `HOLDOUT CHECKPOINT DUE` / `Notes warning` / `PLATEAU` / `STUCK` / `STORAGE` |
-| `holdout --why "..."` | Run unseen blind holdout check, compute transfer ratio, and verify `--holdout-target` |
+| `holdout --why "..." [--reuse-verified]` | Run unseen blind holdout check (or reuse a verified vault receipt for HEAD), compute transfer ratio, and verify `--holdout-target` |
 | `check-noise [name] [--runs 3]` | Measure empirical spread & sub-metric jitter on clean HEAD to calibrate `--min-gain` / `--runs` / caching |
-| `audit [name] [--strict] [--json]` | Pre-ship integrity audit: auto-extracted case-ID leak scan, `--holdout-target` gate, relock ledger, holdout transfer trajectory, pre-existing LOC/regex accretion, Move-37 diagnostics |
+| `audit [name] [--strict] [--min-transfer 0.3] [--allow-low-transfer] [--json]` | Pre-ship integrity audit: auto-extracted case-ID leak scan, `--holdout-target` gate, relock ledger, holdout transfer trajectory, pre-existing LOC/regex accretion, Move-37 diagnostics |
 | `raise <bar> --why "..."` | Raise bar after reaching current target (and `--holdout-target`) |
 | `relock [name] --why "..."` | Accept edited locked check, record diff ledger, print Anti-Goodhart checklist, re-measure baseline |
 | `review "<found>" [--skeptic "..."]` | Log a blocker review after `PLATEAU` (requires `--skeptic` fresh-context audit for any ceiling/impossibility/vendor claim) |
-| `budget [name] [--hours N] [--steps N] [--off]` | Extend or clear soft/strict budget limits, fast `--probe`, `--holdout-every`, `--holdout-target`, or `--race-clone`/`--race-exclude` defaults |
+| `budget [name] [--hours N] [--steps N] [--holdout-budget N] [--off]` | Extend or clear soft/strict budget limits, fast `--probe`, `--holdout-every`, `--holdout-target`, `--holdout-budget`, or `--race-clone`/`--race-link`/`--race-exclude` defaults |
 | `race start\|check\|status\|promote\|graft\|clean` | Parallel 2–4 lane candidate fan-out in isolated worktrees, complementary crossover grafting (`race graft`), and serial canonical `try` promotion |
 | `archive list\|checkout <cell>` | Inspect and restore stepping stones from the MAP-Elites behavioral archive |
 | `pareto list\|select <step>` | Inspect multi-objective Pareto frontier (exact HSO hypervolume) and switch operating points |
@@ -276,7 +276,7 @@ Blockers: <exact blocker, or "none">
 | MCP Tool | CLI Equivalent | Purpose |
 | --- | --- | --- |
 | `hillclimb_open` | — | Open interactive UI (`tree` / `climbs` / `inbox` / `roadmap` / `flows` / `insights` / `reports`) |
-| `hillclimb_design` | — | Chat-first Design with Agents: scan repo UI components/tokens (`kit`), propose inline visual flow mockups/screenshots (`propose`), inspect approved flows (`inspect`), resolve visual pins (`resolve_pin`) |
+| `hillclimb_design` | — | Chat-first Design with Agents: scan repo UI components/tokens (`kit`), propose inline visual flow mockups/screenshots (`propose`), inspect approved flows (`inspect`), resolve visual pins (`resolve_pin`), sync filmstrip captures & friction pins (`sync_filmstrip`) |
 | `hillclimb_setup` | `setup [--dir]` | Install `climb.py`, `judge.py`, CI verifier, and 6 kits into `.hill-climb/` |
 | `hillclimb_status` | `status [--name] [--dir] [--last N] [--json]` | Read `card.json` + `log.jsonl` (score, bar, trail, verdict) |
 | `hillclimb_card` | `card [--name] [--dir] [--json]` | Read rig, guards, holdout, lock hash, fingerprint |
@@ -285,7 +285,7 @@ Blockers: <exact blocker, or "none">
 | — | `engine [--dir] [--json]` | Check installed engine path & version |
 | `hillclimb_projects` | `projects [--register <dir>] [--name] [--id]` | List or register Antigravity / Hill Climb projects |
 | `hillclimb_tree` / `hillclimb_next_outcomes` / `hillclimb_outcome` | `tree [--project] [--track] [--outcome] [--json]` | Ranked contract tree (`tag` / `scope` filters, section numbers, availability), `next` queue, single outcome + briefs/plans/evidence/linked flows |
-| `hillclimb_act` | `act '<json>' [--project]` | Apply action ops (`create_goal`, `update_goal`, `create_outcome`, `propose_outcome`, `propose_change`, `set_outcome_availability`, `set_tags`, `claim_outcome`, `release_outcome`, `add_evidence`, `write_plan`, `revise_plan`, `comment`, `answer`, `create_track`, `create_release`, `revise_release`, `create_flow`, `pin`, `resolve_pin`, `propose_flow_change`, `restore_frame_version`, `set_frame_drift`; UI-only: `approve_change`, `reject_change`, `accept_flow_change`, `reject_flow_change`, `promote_track`) |
+| `hillclimb_act` | `act '<json>' [--project]` | Apply action ops (`create_goal`, `update_goal`, `create_outcome`, `propose_outcome`, `propose_change`, `set_outcome_availability`, `set_tags`, `claim_outcome`, `release_outcome`, `add_evidence`, `write_plan`, `revise_plan`, `comment`, `answer`, `create_track`, `create_release`, `revise_release`, `create_flow`, `pin`, `resolve_pin`, `propose_flow_change`, `sync_flow_filmstrip`, `restore_frame_version`, `set_frame_drift`; UI-only: `approve_change`, `reject_change`, `accept_flow_change`, `reject_flow_change`, `promote_track`) |
 | `hillclimb_propose_change` | `act '{"op":"propose_change",...}'` | Propose contract edit for Inbox human approval |
 | `hillclimb_lint_tree` | `lint [--project]` | Read-only 22-rule contract linter |
 | `hillclimb_claim` / `hillclimb_release` | `act` (`claim_outcome` / `release_outcome`) | Take or release time-boxed outcome lease |

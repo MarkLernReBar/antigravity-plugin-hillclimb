@@ -111,13 +111,13 @@ Contract tree commands:
   hillclimb lint [--project <id>]
   hillclimb sync [--project <id>] [--dir <repo>] [--watch]
   hillclimb search <query> [--project <id>] [--type <kind>] [--limit N] [--json]
-  hillclimb insights [--project <id>] [--dir <repo>] [--days 30] [--track main] [--json]
+  hillclimb insights [--project <id>] [--dir <repo>] [--days 30] [--track main] [--query <text>] [--json]
   hillclimb artifact [list|get|generate|save|delete] [--id <id>] [--template <id>] [--title <t>] [--body <b>] [--folder <f>] [--project <id>] [--apply] [--json]
   hillclimb export [--project <id>] [--format html|markdown] [--release <name>] [--out <file>]
   hillclimb import [--blueprint <id> | --file <md>] [--project <id>] [--propose] [--apply]
   hillclimb ingest-alert --key <K> --message <msg> --source <src> [--severity error|warning|info] [--project <id>]
-  hillclimb ingest-failure --outcome <K> --trace <id> --title <t> --expected <e> --actual <a> [--criteria C1,C2] [--dir <repo>] [--input '<json>'] [--source <src>] [--project <id>]
-  hillclimb memory [query] [--project <id>] [--dir <repo>] [--json]
+  hillclimb ingest-failure --outcome <K> --trace <id> --title <t> --expected <e> --actual <a> [--criteria C1,C2] [--severity error|warning|info] [--dir <repo>] [--input '<json>'] [--source <src>] [--project <id>]
+  hillclimb memory [query] [--query <text>] [--project <id>] [--dir <repo>] [--json]
   hillclimb serve [--port 4318] [--token <secret>] [--data-dir <dir>]
 
 CI evidence & equal-budget studies:

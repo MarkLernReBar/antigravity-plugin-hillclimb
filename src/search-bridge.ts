@@ -817,14 +817,14 @@ function validate(outcome: Outcome, rig: Rig): void {
     if (rig.statTest !== undefined && !["bootstrap", "permutation", "mcnemar", "wilcoxon"].includes(rig.statTest)) {
       throw new BridgeError("bad_stat_test", `rig.statTest must be bootstrap, permutation, mcnemar, or wilcoxon, got ${JSON.stringify(rig.statTest)}`);
     }
-    if (rig.alpha !== undefined && (!Number.isFinite(rig.alpha) || rig.alpha <= 0 || rig.alpha >= 1)) {
-      throw new BridgeError("bad_alpha", `rig.alpha must be strictly between 0 and 1, got ${JSON.stringify(rig.alpha)}`);
+    if (rig.alpha !== undefined && (!Number.isFinite(rig.alpha) || rig.alpha <= 0 || rig.alpha >= 0.5)) {
+      throw new BridgeError("bad_alpha", `rig.alpha must be strictly between 0 and 0.5, got ${JSON.stringify(rig.alpha)}`);
     }
-    if (rig.thresholdoutTol !== undefined && (!Number.isFinite(rig.thresholdoutTol) || rig.thresholdoutTol < 0)) {
-      throw new BridgeError("bad_thresholdout_tol", `rig.thresholdoutTol must be a finite number >= 0, got ${JSON.stringify(rig.thresholdoutTol)}`);
+    if (rig.thresholdoutTol !== undefined && (!Number.isFinite(rig.thresholdoutTol) || rig.thresholdoutTol <= 0 || rig.thresholdoutTol > 1000)) {
+      throw new BridgeError("bad_thresholdout_tol", `rig.thresholdoutTol must be a finite number > 0 and <= 1000, got ${JSON.stringify(rig.thresholdoutTol)}`);
     }
-    if (rig.thresholdoutNoise !== undefined && (!Number.isFinite(rig.thresholdoutNoise) || rig.thresholdoutNoise < 0)) {
-      throw new BridgeError("bad_thresholdout_noise", `rig.thresholdoutNoise must be a finite number >= 0, got ${JSON.stringify(rig.thresholdoutNoise)}`);
+    if (rig.thresholdoutNoise !== undefined && (!Number.isFinite(rig.thresholdoutNoise) || rig.thresholdoutNoise < 0 || rig.thresholdoutNoise > 1000)) {
+      throw new BridgeError("bad_thresholdout_noise", `rig.thresholdoutNoise must be a finite number between 0 and 1000, got ${JSON.stringify(rig.thresholdoutNoise)}`);
     }
     if (rig.name !== undefined && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(rig.name)) {
       throw new BridgeError("bad_name", "climb name must be lowercase letters, digits and dashes, at most 41 characters");

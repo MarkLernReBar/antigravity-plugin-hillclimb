@@ -45,7 +45,7 @@ Use **`hillclimb_set_status`** to explicitly log a status decision:
 
 ## Dispatched climbs and verified receipts
 
-When a climb or search worker is dispatched via the UI (**Dispatch to repo** / **Dispatch to search**) or `hillclimb_search_start`:
+When a climb or search worker is dispatched via the UI (**Start climb** in the Outcome Drawer **Climb** tab) or `hillclimb_search_start`:
 1. The plugin writes a binding marker and `.hill-climb/bridge/receipt.py` tied to the outcome `key`, `version`, `criterionIds`, and verifier `rig`.
 2. When the run finishes, `receipt.py` executes the holdout/proof check and writes a signed receipt.
 3. Call **`hillclimb_search_summit`** (or click **Reconcile** in the UI) to verify the receipt against the binding and confirm the persisted `confirms` evidence row in the ledger.

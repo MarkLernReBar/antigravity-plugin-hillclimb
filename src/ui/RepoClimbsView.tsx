@@ -704,19 +704,21 @@ function ParallelRaceTrack({
           return (
             <div
               key={lane.lane}
-              role="button"
-              tabIndex={0}
               className={`cl-lane-card${isWinner ? " is-winner" : ""}${isRunning ? " is-running" : ""}${isSelected ? " is-selected" : ""}`}
               onClick={() => onSelectSource(lane.lane)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onSelectSource(lane.lane);
-                }
-              }}
             >
               <div className="cl-lane-top">
-                <span className="cl-lane-name">{lane.lane}</span>
+                <button
+                  type="button"
+                  className="cl-lane-select"
+                  aria-pressed={isSelected}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectSource(lane.lane);
+                  }}
+                >
+                  <span className="cl-lane-name">{lane.lane}</span>
+                </button>
                 <span className={`cl-pill cl-pill-${pill.tone}`}>
                   {isRunning ? <i className="cl-pulse" /> : null}
                   {pill.label}
@@ -2327,7 +2329,7 @@ export function RepoClimbsView({
               type="button"
               className={`cl-auto-toggle${payload.autoTrackClimbs !== false ? " is-on" : ""}`}
               disabled={togglingAuto}
-              title="Automatically track current climbs as Outcomes in the Outcomes tab"
+              title="Automatically track current climbs as Outcomes in the Goals tab"
               onClick={async () => {
                 setTogglingAuto(true);
                 try {

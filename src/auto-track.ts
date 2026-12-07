@@ -980,9 +980,11 @@ export function createAutoTracker(repo: Repository) {
     for (const climb of climbs) {
       if (climb.status !== "active") continue;
       let clusters: string[] = [];
+      let caseRows: Array<{ step: number; passed: boolean; errorClass: string | null }> = [];
       try {
         const synced = telemetryStore.syncClimbTelemetry(projectId, climb.directory, climb.name);
         clusters = synced.failureClusters.map((c) => c.errorClass);
+        caseRows = telemetryStore.queryCaseTelemetry(projectId, climb.name).cases;
       } catch {
         // telemetry file absent or unreadable
       }
@@ -1135,13 +1137,30 @@ export function createAutoTracker(repo: Repository) {
           } else {
             ratio = hoDelta > 0 ? 1 : 0;
           }
+          const prevKeptStep = (() => {
+            for (let k = prevIdx; k >= 0; k -= 1) {
+              const r = fullRows[k];
+              if (r && r.kind === "step" && r.result === "kept" && typeof r.step === "number") return r.step;
+            }
+            return 0;
+          })();
+          const windowClusters = (() => {
+            const set = new Set<string>();
+            for (const cr of caseRows) {
+              if (cr.step >= prevKeptStep && cr.step <= stepNum && (!cr.passed || cr.errorClass)) {
+                set.add(cr.errorClass ?? "failed");
+              }
+            }
+            if (set.size > 0) return [...set].sort();
+            return clusters;
+          })();
           try {
             telemetryStore.recordTransferEntry(projectId, {
               climbName: climb.name,
               step: stepNum,
               idea,
               files,
-              failureClusters: clusters,
+              failureClusters: windowClusters,
               devDelta,
               holdoutDelta: hoDelta,
               transferRatio: ratio,
