@@ -12,8 +12,8 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 
 class SandboxError(RuntimeError):
@@ -79,7 +79,7 @@ def load_vault_state(vault_dir: Path) -> dict:
     _, state_path = ensure_vault(vault_dir)
     try:
         return json.loads(state_path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError):
         return {"queries_used": 0, "receipts": []}
 
 
@@ -89,6 +89,7 @@ def export_commit_snapshot(repo_root: Path, commit_sha: str, target_dir: Path) -
         ["git", "archive", "--format=tar", commit_sha],
         cwd=str(repo_root),
         capture_output=True,
+        check=False,
     )
     if proc.returncode != 0:
         raise SandboxError(f"git archive failed for {commit_sha}: {proc.stderr.decode('utf-8', 'replace').strip()}")
@@ -152,6 +153,7 @@ def run_sandboxed_holdout(
                 capture_output=True,
                 text=True,
                 timeout=timeout,
+                check=False,
             )
         except subprocess.TimeoutExpired:
             raise SandboxError(f"Sandboxed holdout timed out after {timeout}s") from None

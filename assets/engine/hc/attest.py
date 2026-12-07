@@ -15,7 +15,7 @@ from hc import sandbox as hc_sandbox
 ATTEST_SCHEMA = "hc-attest/1"
 
 
-def _format_js_number(val: int | float) -> str:
+def _format_js_number(val: float) -> str:
     """Serialize an int/float identically to ECMA-262 / Node JSON.stringify (RFC 8785)."""
     if isinstance(val, bool):
         return "true" if val else "false"

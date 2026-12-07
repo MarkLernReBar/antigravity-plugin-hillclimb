@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import logging
 import os
 import sys
 import time
@@ -20,6 +21,14 @@ from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
+logger = logging.getLogger(__name__)
+
+try:
+    from playwright.sync_api import Error as PlaywrightError
+except ImportError:
+    PlaywrightError = RuntimeError
+
+_PW_ERRORS = (PlaywrightError, RuntimeError, OSError, ValueError, TimeoutError)
 
 _ANNOTATE_JS = r"""
 () => {
@@ -206,7 +215,7 @@ def annotate_interactive(target: Any) -> list[dict[str, Any]]:
     try:
         refs = target.evaluate(_ANNOTATE_JS)
         return refs if isinstance(refs, list) else []
-    except Exception:
+    except _PW_ERRORS:
         return []
 
 
@@ -214,8 +223,8 @@ def clear_annotations(target: Any) -> None:
     """Remove the temporary @1..@N interactive overlay."""
     try:
         target.evaluate(_CLEAR_ANNOTATE_JS)
-    except Exception:
-        pass
+    except _PW_ERRORS:
+        logger.debug("Skipping annotation cleanup on closed page")
 
 
 def audit_dom(target: Any) -> dict[str, int]:
@@ -228,8 +237,8 @@ def audit_dom(target: Any) -> dict[str, int]:
                 "overlap_count": int(res.get("overlap_count", 0) or 0),
                 "a11y_critical": int(res.get("a11y_critical", 0) or 0),
             }
-    except Exception:
-        pass
+    except _PW_ERRORS:
+        logger.debug("DOM audit unavailable for current target")
     return {"overflow_px": 0, "overlap_count": 0, "a11y_critical": 0}
 
 
@@ -389,7 +398,7 @@ class FlowSession:
                     "x": (box["x"] + box["width"] / 2.0) / max(1, self.viewport["width"]),
                     "y": (box["y"] + box["height"] / 2.0) / max(1, self.viewport["height"]),
                 }
-        except Exception:
+        except _PW_ERRORS:
             click_pt = None
 
         t0 = time.time()
@@ -399,7 +408,7 @@ class FlowSession:
             settle_ms = int((time.time() - t0) * 1000)
             self.snap(page, audit_target, title, action, click=click_pt, settle_ms=settle_ms, annotate=annotate)
             return True
-        except Exception as exc:
+        except _PW_ERRORS as exc:
             self.dead_ends += 1
             msg = str(exc).splitlines()[0][:180]
             self.friction_notes.append(f"Blocked click on {title!r}: {msg}")
@@ -422,12 +431,12 @@ class FlowSession:
         if video is not None:
             try:
                 raw_path = Path(video.path())
-            except Exception:
+            except _PW_ERRORS:
                 raw_path = None
         try:
             context.close()
-        except Exception:
-            pass
+        except _PW_ERRORS:
+            logger.debug("Context already closed during video finalization")
 
         if raw_path is None or not raw_path.exists():
             return None

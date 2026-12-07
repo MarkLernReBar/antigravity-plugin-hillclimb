@@ -11,6 +11,7 @@ import fnmatch
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -32,13 +33,13 @@ sys.dont_write_bytecode = True
 _ENGINE_DIR = str(Path(__file__).resolve().parent)
 if _ENGINE_DIR not in sys.path:
     sys.path.insert(0, _ENGINE_DIR)
-from hc import adversarial as hc_adversarial  # noqa: E402
-from hc import archive as hc_archive  # noqa: E402
-from hc import attest as hc_attest  # noqa: E402
-from hc import pareto as hc_pareto  # noqa: E402
-from hc import sandbox as hc_sandbox  # noqa: E402
-from hc import stats as hc_stats  # noqa: E402
-from hc import telemetry as hc_telemetry  # noqa: E402
+from hc import adversarial as hc_adversarial
+from hc import archive as hc_archive
+from hc import attest as hc_attest
+from hc import pareto as hc_pareto
+from hc import sandbox as hc_sandbox
+from hc import stats as hc_stats
+from hc import telemetry as hc_telemetry
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 NUMBER = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
@@ -66,7 +67,11 @@ SLOW_STEP = 120
 MORE = "Stop and report. If the user gives more, run: climb.py budget --hours N, --steps N, or --off"
 
 _ACTIVE_LOCK = threading.Lock()
-_ACTIVE_PGS = set()
+_ACTIVE_PGS: set[int] = set()
+_IDEA_WORD_RE = re.compile(r"[a-z][a-z0-9]{3,}")
+_STEP_WORD_RE = re.compile(r"step\d*")
+_LOG = logging.getLogger(__name__)
+_AUX_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError)
 _RUN_LOG_LOCK = threading.Lock()
 _RUN_LOG_MAX_BYTES = 128_000
 
@@ -137,7 +142,7 @@ def kill_active_pgs():
 
 
 def git(*args, check=True, cwd=None):
-    result = subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd)
+    result = subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd, check=False)
     if check and result.returncode:
         raise Fail(f"git {' '.join(args)} failed: {result.stderr.strip()}")
     return result.stdout.strip()
@@ -589,8 +594,8 @@ def paired(folder, card, cache_env=None, roots=None, last_out=None, log_path=Non
                 for path in trees:
                     git("reset", "-q", cwd=path)
                 pending.unlink(missing_ok=True)
-            except BaseException:
-                pass
+            except (OSError, Fail):
+                _LOG.debug("Rollback cleanup after failed commit skipped", exc_info=True)
         raise
     finally:
         base_log.unlink(missing_ok=True)
@@ -615,7 +620,7 @@ def ignored(files, folder):
     if not files:
         return set()
     found = subprocess.run(["git", "check-ignore", "--stdin"], input="\n".join(map(str, files)), cwd=folder,
-                           capture_output=True, text=True).stdout
+                           capture_output=True, text=True, check=False).stdout
     return set(found.splitlines())
 
 
@@ -710,9 +715,7 @@ def bar_fully_reached(card, score, holdouts, log=None):
         return False
     if has_sel and not reached(card, score):
         return False
-    if has_ht and not holdout_reached(card, holdouts, log):
-        return False
-    return True
+    return not (has_ht and not holdout_reached(card, holdouts, log))
 
 
 def bar(text, baseline, direction):
@@ -836,7 +839,7 @@ def exclude_state(path=None):
 
 
 def hold_lock():
-    handle = open(git("rev-parse", "--git-path", "hill-climb.lock"), "a")
+    handle = open(git("rev-parse", "--git-path", "hill-climb.lock"), "a")  # noqa: SIM115
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -916,7 +919,7 @@ def find_kit(spec):
         found = [here] if here.is_file() else sorted(kits_dir().glob(f"*/{spec}.tar.gz"))
     found = [path for path in found if path.is_file()]
     if len(found) != 1:
-        raise Fail(f"Name one kit as repo/name. Run: climb.py kits" if found else f"No kit named {spec!r}. Run: climb.py kits")
+        raise Fail("Name one kit as repo/name. Run: climb.py kits" if found else f"No kit named {spec!r}. Run: climb.py kits")
     return found[0]
 
 
@@ -1127,6 +1130,7 @@ def cmd_init(args):
             probe = subprocess.run(
                 ["git", "show-ref", "--verify", "--quiet", f"refs/heads/climb/{args.name}"],
                 cwd=path,
+                check=False,
             )
             if probe.returncode == 0:
                 raise Fail(f"Branch 'climb/{args.name}' already exists in {path}. Pick another name or delete the old branch.")
@@ -1293,15 +1297,15 @@ def cmd_init(args):
         hc_telemetry.record_run_outputs(
             folder, init_meta.get("run_outputs") or [], step=0, commit=card["start_commit"],
         )
-    except Exception:
-        pass
+    except (*_AUX_ERRORS, Fail):
+        _LOG.debug("Skipping optional init telemetry recording", exc_info=True)
     try:
         base_out = (folder / "best.txt").read_text(encoding="utf-8", errors="replace") if (folder / "best.txt").is_file() else ""
         hc_archive.record_archive_candidate(
             folder, roots[0], card, score=score, step=0, idea=f"baseline: {args.goal[:80]}", output_text=base_out, from_head=True,
         )
-    except Exception:
-        pass
+    except (*_AUX_ERRORS, Fail):
+        _LOG.debug("Skipping optional init archive recording", exc_info=True)
     holdout = None
     holdout_error = None
     if card["holdout"] and not card["holdout_once"]:
@@ -1477,8 +1481,8 @@ def cmd_try(args):
                 hc_telemetry.record_run_outputs(
                     folder, measure_meta.get("run_outputs") or [], step=step, commit=git("rev-parse", "HEAD"),
                 )
-            except Exception:
-                pass
+            except (*_AUX_ERRORS, Fail):
+                _LOG.debug("Skipping optional step telemetry recording", exc_info=True)
             _append_run_log(run_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
             val_seconds = 0.0
             if card.get("val"):
@@ -1565,8 +1569,8 @@ def cmd_try(args):
                     if arch_res.get("stored"):
                         row["archive_cell"] = arch_res["cell"]
                         arch_note = f"  [archived niche: {arch_res['cell']}]"
-            except Exception:
-                pass
+            except (*_AUX_ERRORS, Fail):
+                _LOG.debug("Skipping optional discarded archive recording", exc_info=True)
             delta_block, delta_summary = diff_check_outputs(folder / "best.txt", folder / "last.txt", card["direction"])
             if delta_summary:
                 row["delta_summary"] = delta_summary
@@ -1669,8 +1673,8 @@ def cmd_try(args):
             )
             if arch_res.get("stored"):
                 kept_entry["archive_cell"] = arch_res["cell"]
-    except Exception:
-        pass
+    except (*_AUX_ERRORS, Fail):
+        _LOG.debug("Skipping optional kept archive recording", exc_info=True)
     append(folder, kept_entry)
     drop_note = " [human-approved anti-exploit drop]" if (accept_drop and not held) else ""
     simpler_note = (
@@ -1828,15 +1832,15 @@ _GENERIC_METRIC_WORDS = frozenset({
     "summary", "baseline", "target", "ratio", "delta", "spread", "integrity", "deliverable",
     "legacy", "ship", "gate", "pillar", "pillars", "cassette", "saved", "missing",
 })
-_TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|specs?|fixtures?|__tests__)/|(?:_test|\.test|\.spec)\.", re.I)
+_TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|specs?|fixtures?|__tests__)/|(?:_test|\.test|\.spec)\.", re.IGNORECASE)
 _COMPILED_ARTIFACT_RE = re.compile(
     r"(?:^|/)(?:dist|build|out|\.next|vendor|node_modules)/|\.(?:min|bundle)\.(?:js|mjs|cjs|css)$|\.map$",
-    re.I,
+    re.IGNORECASE,
 )
 _QUOTED_LITERAL_RE = re.compile(r"""(['"])([^'"\\\n]{5,80})\1""")
 
 
-_SUMMARY_BAR_LINE_RE = re.compile(r"\[(?:PASS|FAIL|OK|WARN|SKIP)\]|\(bar\s*[<>]=?|===", re.I)
+_SUMMARY_BAR_LINE_RE = re.compile(r"\[(?:PASS|FAIL|OK|WARN|SKIP)\]|\(bar\s*[<>]=?|===", re.IGNORECASE)
 
 
 def _extract_case_identifiers(best_text):
@@ -1863,7 +1867,7 @@ def _preexisting_in_prod(ident, start_commit, locked):
         return False
     prefix = f"{start_commit}:"
     for raw in out.splitlines():
-        path = raw[len(prefix):] if raw.startswith(prefix) else raw
+        path = raw.removeprefix(prefix)
         if not path or path.startswith(".hill-climb/") or _TEST_FILE_RE.search(path) or _COMPILED_ARTIFACT_RE.search(path):
             continue
         if locked and not outside([path], locked):
@@ -1967,7 +1971,7 @@ def audit_diff_generalization(card):
             skip_file = is_locked or bool(_TEST_FILE_RE.search(cur_file)) or bool(_COMPILED_ARTIFACT_RE.search(cur_file)) or cur_file.startswith(".hill-climb/")
         elif not skip_file and line.startswith("+") and not line.startswith("+++"):
             body = line[1:].strip()
-            if not body or body.startswith("#") or body.startswith("//"):
+            if not body or body.startswith(("#", "//")):
                 continue
             added_lines += 1
             prod_files.add(cur_file)
@@ -2085,17 +2089,16 @@ def holdout_trajectory_introspection(card, holdouts):
             after_h = norm(last_pt["holdout"], pts[i]["holdout"])
             if early_h > 1e-9 and after_dev >= sat_floor:
                 inc_tr = after_h / after_dev
-                if inc_tr < 0.15:
-                    if best_cand is None or after_dev > best_cand["after_dev"]:
-                        best_cand = {
-                            "i": i,
-                            "pt": pts[i],
-                            "early_dev": early_dev,
-                            "early_h": early_h,
-                            "after_dev": after_dev,
-                            "after_h": after_h,
-                            "inc_tr": inc_tr,
-                        }
+                if inc_tr < 0.15 and (best_cand is None or after_dev > best_cand["after_dev"]):
+                    best_cand = {
+                        "i": i,
+                        "pt": pts[i],
+                        "early_dev": early_dev,
+                        "early_h": early_h,
+                        "after_dev": after_dev,
+                        "after_h": after_h,
+                        "inc_tr": inc_tr,
+                    }
     if best_cand is not None:
         post_plateau_transfer = round(best_cand["inc_tr"], 3)
         pct = round(best_cand["inc_tr"] * 100)
@@ -2299,8 +2302,8 @@ def diff_stats(roots, base_root=None):
 
 def _idea_tokens(text):
     tokens = set()
-    for word in re.findall(r"[a-z][a-z0-9]{3,}", (text or "").lower()):
-        if word in _THRASH_STOP_WORDS or re.fullmatch(r"step\d*", word):
+    for word in _IDEA_WORD_RE.findall((text or "").lower()):
+        if word in _THRASH_STOP_WORDS or _STEP_WORD_RE.fullmatch(word):
             continue
         tokens.add(word)
     return tokens
@@ -2384,8 +2387,10 @@ def diff_check_outputs(best_path, last_path, direction):
         return f"Case deltas: {', '.join(parts)}{more}", summary
     if len(shared) >= 2 or (best_lines and best_lines == last_lines):
         return (
-            "ZERO-CASE-CHANGE: check output metrics were identical to best — your edit likely did not execute on any missed case. "
-            "Prove it flips >=1 missed case in a fast targeted probe (--probe) before retrying.",
+            (
+                "ZERO-CASE-CHANGE: check output metrics were identical to best — your edit likely did not execute on any missed case. "
+                "Prove it flips >=1 missed case in a fast targeted probe (--probe) before retrying."
+            ),
             "zero-case-change",
         )
     return None, None
@@ -2738,7 +2743,7 @@ def cmd_check_noise(args):
     jitter_keys = []
     if metric_maps:
         base_m = metric_maps[0]
-        for k, v0 in base_m.items():
+        for k in base_m:
             vals = [m[k] for m in metric_maps if k in m]
             if len(vals) >= 2 and (max(vals) - min(vals)) > 1e-9:
                 jitter_keys.append((k, max(vals) - min(vals)))
@@ -3243,7 +3248,7 @@ def _lanes_worktrees_root(card):
 
 def _lane_lock(lane_dir):
     lane_dir.mkdir(parents=True, exist_ok=True)
-    handle = open(lane_dir / "lane.lock", "a")
+    handle = open(lane_dir / "lane.lock", "a")  # noqa: SIM115
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -3312,7 +3317,7 @@ def _normalize_rel_path(raw, flag_name):
 
 
 def _is_gitignored(rel_path, root):
-    res = subprocess.run(["git", "check-ignore", "-q", rel_path], cwd=root, capture_output=True)
+    res = subprocess.run(["git", "check-ignore", "-q", rel_path], cwd=root, capture_output=True, check=False)
     return res.returncode == 0
 
 
@@ -3325,11 +3330,11 @@ def _clone_tree(src, dst):
         else:
             dst.unlink()
     if sys.platform == "darwin":
-        res = subprocess.run(["cp", "-cR", str(src), str(dst)], capture_output=True, text=True)
+        res = subprocess.run(["cp", "-cR", str(src), str(dst)], capture_output=True, text=True, check=False)
         if res.returncode == 0:
             return "apfs-cow"
     else:
-        res = subprocess.run(["cp", "-a", "--reflink=auto", str(src), str(dst)], capture_output=True, text=True)
+        res = subprocess.run(["cp", "-a", "--reflink=auto", str(src), str(dst)], capture_output=True, text=True, check=False)
         if res.returncode == 0:
             return "reflink"
     if src.is_dir():
@@ -3501,12 +3506,11 @@ def _hydrate_lane_worktree(main_root, card, worktree, clone_paths, link_paths, e
             linked_info.append(rel)
 
     # 6. Verify locked files match main fingerprint inside the worktree
-    if card.get("lock"):
-        if fingerprint(card["lock"], root=worktree) != card["fingerprint"]:
-            raise Fail(
-                f"Hydrated lane worktree {worktree} does not match locked file fingerprint. "
-                "Ensure all locked files under .hill-climb/ are present and unmodified."
-            )
+    if card.get("lock") and fingerprint(card["lock"], root=worktree) != card["fingerprint"]:
+        raise Fail(
+            f"Hydrated lane worktree {worktree} does not match locked file fingerprint. "
+            "Ensure all locked files under .hill-climb/ are present and unmodified."
+        )
 
     if dirty([worktree]):
         raise Fail(
@@ -3526,7 +3530,7 @@ def _export_worktree_patch(worktree, patch_path):
     env["GIT_INDEX_FILE"] = tmp_idx
     try:
         for cmd in (["git", "read-tree", "HEAD"], ["git", "add", "-A"]):
-            res = subprocess.run(cmd, cwd=worktree, env=env, capture_output=True, text=True)
+            res = subprocess.run(cmd, cwd=worktree, env=env, capture_output=True, text=True, check=False)
             if res.returncode:
                 raise Fail(f"{' '.join(cmd)} failed in lane worktree: {res.stderr.strip()}")
         diff_res = subprocess.run(
@@ -3536,7 +3540,7 @@ def _export_worktree_patch(worktree, patch_path):
                 ":(exclude)*.pyc", ":(exclude)*.pyo",
                 ":(exclude).pytest_cache", ":(exclude)**/.pytest_cache/**",
             ],
-            cwd=worktree, env=env, capture_output=True,
+            cwd=worktree, env=env, capture_output=True, check=False,
         )
         if diff_res.returncode:
             raise Fail(f"git diff failed in lane worktree: {_decode_pipe(diff_res.stderr).strip()}")
@@ -3549,10 +3553,10 @@ def _export_worktree_patch(worktree, patch_path):
 def _remove_lane_worktree(main_root, worktree):
     wt = Path(worktree)
     if wt.exists():
-        res = subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=main_root, capture_output=True, text=True)
+        res = subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=main_root, capture_output=True, text=True, check=False)
         if res.returncode and wt.exists():
             shutil.rmtree(wt, ignore_errors=True)
-    subprocess.run(["git", "worktree", "prune"], cwd=main_root, capture_output=True, text=True)
+    subprocess.run(["git", "worktree", "prune"], cwd=main_root, capture_output=True, text=True, check=False)
 
 
 def cmd_race_start(args):
@@ -3613,9 +3617,9 @@ def cmd_race_start(args):
         try:
             cloned_info, linked_info = _hydrate_lane_worktree(main_root, card, worktree, clone_paths, link_paths, exclude_globs)
             if seed_patch is not None:
-                res = subprocess.run(["git", "apply", "--3way", "--whitespace=nowarn", str(seed_patch)], cwd=worktree, capture_output=True, text=True)
+                res = subprocess.run(["git", "apply", "--3way", "--whitespace=nowarn", str(seed_patch)], cwd=worktree, capture_output=True, text=True, check=False)
                 if res.returncode:
-                    res2 = subprocess.run(["git", "apply", "--whitespace=nowarn", str(seed_patch)], cwd=worktree, capture_output=True, text=True)
+                    res2 = subprocess.run(["git", "apply", "--whitespace=nowarn", str(seed_patch)], cwd=worktree, capture_output=True, text=True, check=False)
                     if res2.returncode:
                         raise Fail(f"Failed to apply --seed-patch in lane {lane!r}: {(res.stderr or res2.stderr).strip()}")
                 git("reset", "-q", cwd=worktree)
@@ -3790,8 +3794,8 @@ def cmd_race_check(args):
                     lane_dir, lane_measure_meta.get("run_outputs") or [],
                     step=0, commit=meta.get("base_commit"), lane=lane,
                 )
-            except Exception:
-                pass
+            except (*_AUX_ERRORS, Fail):
+                _LOG.debug("Skipping optional lane telemetry recording", exc_info=True)
             _append_run_log(lane_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
             val_seconds = 0.0
             if card.get("val"):
@@ -4001,14 +4005,14 @@ def cmd_race_promote(args):
 
     applied = subprocess.run(
         ["git", "apply", "--3way", "--whitespace=nowarn", str(patch_path)],
-        cwd=main_root, capture_output=True, text=True,
+        cwd=main_root, capture_output=True, text=True, check=False,
     )
     if applied.returncode:
         git("reset", "--hard", "-q", "HEAD", cwd=main_root)
         git("clean", "-fdq", cwd=main_root)
         applied2 = subprocess.run(
             ["git", "apply", "--whitespace=nowarn", str(patch_path)],
-            cwd=main_root, capture_output=True, text=True,
+            cwd=main_root, capture_output=True, text=True, check=False,
         )
         if applied2.returncode:
             git("reset", "--hard", "-q", "HEAD", cwd=main_root)
@@ -4134,9 +4138,9 @@ def cmd_race_graft(args):
         for lane_name, patch_file in ((lane_a, dir_a / "patch.diff"), (lane_b, dir_b / "patch.diff")):
             ap = subprocess.run(
                 ["git", "apply", "--3way", "--whitespace=nowarn", str(patch_file)],
-                cwd=graft_wt, capture_output=True, text=True,
+                cwd=graft_wt, capture_output=True, text=True, check=False,
             )
-            unmerged = subprocess.run(["git", "ls-files", "-u"], cwd=graft_wt, capture_output=True, text=True).stdout.strip()
+            unmerged = subprocess.run(["git", "ls-files", "-u"], cwd=graft_wt, capture_output=True, text=True, check=False).stdout.strip()
             if ap.returncode != 0 or unmerged:
                 raise Fail(
                     f"Graft conflict applying {lane_name!r} onto {lane_a}+{lane_b}: "
@@ -4606,7 +4610,7 @@ def parse(argv):
     drop = sub.add_parser("drop", help="abandon a climb, go back to the base branch, keep the old branch")
     drop.add_argument("name", nargs="?")
 
-    listing = sub.add_parser("list", help="show every climb in this repo")
+    sub.add_parser("list", help="show every climb in this repo")
 
     keep = sub.add_parser("save", help="save the check, guards, and notes as a reusable kit")
     keep.add_argument("name", nargs="?")

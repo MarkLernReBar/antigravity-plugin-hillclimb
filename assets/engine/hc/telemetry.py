@@ -155,8 +155,7 @@ def analyze_telemetry(folder: Path) -> dict[str, Any]:
         step = int(r.get("step", 0))
         cid = str(r["case_id"])
         all_case_ids.add(cid)
-        if step > latest_step:
-            latest_step = step
+        latest_step = max(latest_step, step)
         by_step_case[(step, cid)].append(r)
 
     # Flaky quarantine: any case whose pass/fail or numeric score fluctuates across repeat runs of the same step.

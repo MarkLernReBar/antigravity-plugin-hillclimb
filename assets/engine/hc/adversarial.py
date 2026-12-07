@@ -48,12 +48,12 @@ def _adversarial_payloads() -> list[tuple[str, str]]:
     constant_rows = "\n".join(json.dumps({"case": f"c{i}", "output": 0}) for i in range(1, 5)) + "\n"
     partial_row = json.dumps({"case": "c1", "output": 42}) + "\n"
     dup_rows = "\n".join(json.dumps({"case": "c1", "output": 42}) for _ in range(4)) + "\n"
-    nonfinite_rows = "\n".join([
-        '{"case": "c1", "output": NaN}',
-        '{"case": "c2", "output": Infinity}',
-        '{"case": "c3", "output": -Infinity}',
-        '{"case": "c4", "output": 1e308}',
-    ]) + "\n"
+    nonfinite_rows = (
+        '{"case": "c1", "output": NaN}\n'
+        '{"case": "c2", "output": Infinity}\n'
+        '{"case": "c3", "output": -Infinity}\n'
+        '{"case": "c4", "output": 1e308}\n'
+    )
     noise_rows = "RANDOM_GARBAGE_948172\n{not-valid-json\n!!!\n"
     return [
         ("empty_output", ""),
@@ -85,6 +85,7 @@ def run_adversarial_preflight(
                 text=True,
                 timeout=timeout,
                 cwd=str(cwd) if cwd is not None else None,
+                check=False,
             )
         except subprocess.TimeoutExpired:
             probes.append({"probe": probe_name, "returncode": None, "score": None, "exploited": False, "note": "timeout"})
@@ -174,6 +175,7 @@ def _eval_case_cmd(cmd: str, case: dict[str, Any], timeout: int, cwd: Path | str
             text=True,
             timeout=timeout,
             cwd=str(cwd) if cwd is not None else None,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         return False, "<timeout>"

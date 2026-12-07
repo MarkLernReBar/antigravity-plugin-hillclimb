@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 _PARETO_FILE = "pareto.json"
+_OBJ_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 _KV_RE = re.compile(r"(?:^|[\s,;])([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*([-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?)")
 _EPS = 1e-12
 
@@ -27,7 +28,7 @@ def parse_objectives_spec(spec: str) -> list[dict[str, str]]:
         if ":" not in part:
             raise ValueError(f"Invalid objective {part!r}; expected '<name>:max' or '<name>:min'")
         name, direction = [x.strip() for x in part.split(":", 1)]
-        if not name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", name):
+        if not name or not _OBJ_NAME_RE.fullmatch(name):
             raise ValueError(f"Invalid objective name: {name!r}")
         if direction not in ("max", "min"):
             raise ValueError(f"Invalid objective direction for {name!r}: {direction!r} (expected 'max' or 'min')")

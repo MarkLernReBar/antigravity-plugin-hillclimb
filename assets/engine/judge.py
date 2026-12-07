@@ -197,7 +197,7 @@ def ask_claude(prompt, paths, model, timeout):
         command += ["--add-dir", folder]
     if model:
         command += ["--model", model]
-    return subprocess.run(command, input=prompt, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(command, input=prompt, capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def ask_codex(prompt, paths, model, timeout):
@@ -209,7 +209,7 @@ def ask_codex(prompt, paths, model, timeout):
                 command += ["-i", str(path)]
         if model:
             command += ["-m", model]
-        result = subprocess.run(command, input=prompt, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(command, input=prompt, capture_output=True, text=True, timeout=timeout, check=False)
         if out.exists():
             result.stdout = out.read_text()
         return result
@@ -242,7 +242,7 @@ def extract_replies(text):
 
 
 def ask_shell_command(command, prompt, timeout):
-    return subprocess.run(command, shell=True, input=prompt, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(command, shell=True, input=prompt, capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def _read_artifact_text(paths):
@@ -472,7 +472,7 @@ def verdict(name, prompt, paths, model, timeout, panel_commands=None):
     try:
         raw_score = reply["score"]
         if isinstance(raw_score, bool):
-            raise ValueError
+            raise TypeError("boolean is not a valid numeric score")
         score = float(raw_score)
         if not (math.isfinite(score) and 0 <= score <= 10):
             raise ValueError

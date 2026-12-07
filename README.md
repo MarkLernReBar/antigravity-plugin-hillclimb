@@ -70,8 +70,13 @@ python3 assets/engine/hc/invariants.py --inject-bug lock_bypass
 # 3. Run the flow-ux benchmark kit preflight against 6 hard UX guards and 9 known-bad controls
 python3 -B assets/kits/preflight.py preflight --kit flow-ux
 
-# 4. Run TypeScript typecheck and the 30-test integration suite
-npm run typecheck && npm test
+# 4. Lint and typecheck the Python engine, then run the offline init->discard->keep->holdout->audit demo
+ruff check assets examples
+mypy assets/engine assets/bridge examples --ignore-missing-imports
+python3 examples/demo.py
+
+# 5. Run TypeScript typecheck, build, and the 30-test integration suite
+npm run typecheck && npm run build && npm test
 ```
 
 Captured output from running those commands in this repository:
@@ -87,6 +92,13 @@ OK assets/kits/flow-ux (sample)
   guards: completeness, task_completion, no_runtime_errors, no_layout_breaks, a11y_clean, visual_evidence
   known-bad: 9 caught
   repeats: 2 runs, spread 0.0
+
+All checks passed!
+Success: no issues found in 13 source files
+Hill Climb offline demo completed in 1.76s
+[discard] step 1 undone  0 (best 0)  Uppercase tags (regresses dev)
+[keep]    step 2 kept    1 (was 0, start 0)  Strip whitespace and lowercase tags
+[holdout] Holdout 0.3333 -> 1 (+0.6667), visible 0 -> 1 (+1).
 
 ℹ tests 30
 ℹ suites 1

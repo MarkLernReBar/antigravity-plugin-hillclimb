@@ -16,10 +16,10 @@ from hc import stats as hc_stats
 _REGEX_RE = re.compile(
     r"\b(?:re\.(?:compile|search|match|findall|fullmatch|sub|finditer)\s*\(|new\s+RegExp\s*\()"
 )
-_TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|specs?|fixtures?|__tests__)/|(?:_test|\.test|\.spec)\.", re.I)
+_TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|specs?|fixtures?|__tests__)/|(?:_test|\.test|\.spec)\.", re.IGNORECASE)
 _COMPILED_RE = re.compile(
     r"(?:^|/)(?:dist|build|out|\.next|vendor|node_modules)/|\.(?:min|bundle)\.(?:js|mjs|cjs|css)$|\.map$",
-    re.I,
+    re.IGNORECASE,
 )
 _ARCHIVE_FILE = "archive.json"
 
@@ -35,17 +35,15 @@ def _is_locked_path(rel_path: str, locked: list[str]) -> bool:
 
 def _is_prod_file(rel_path: str, locked: list[str]) -> bool:
     norm = rel_path.replace("\\", "/").lstrip("./")
-    if not norm or norm.startswith(".hill-climb/") or norm.startswith(".git/"):
+    if not norm or norm.startswith((".hill-climb/", ".git/")):
         return False
     if _is_locked_path(norm, locked):
         return False
-    if _TEST_FILE_RE.search(norm) or _COMPILED_RE.search(norm):
-        return False
-    return True
+    return not (_TEST_FILE_RE.search(norm) or _COMPILED_RE.search(norm))
 
 
 def _git_output(args: list[str], cwd: Path, env: dict[str, str] | None = None, check: bool = True) -> str:
-    res = subprocess.run(["git", *args], cwd=str(cwd), env=env, capture_output=True, text=True)
+    res = subprocess.run(["git", *args], cwd=str(cwd), env=env, capture_output=True, text=True, check=False)
     if check and res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or res.stdout.strip() or f"git {' '.join(args)} failed")
     return res.stdout
@@ -93,7 +91,7 @@ def measure_complexity(
     for rel in files:
         text = ""
         if git_ref:
-            res = subprocess.run(["git", "show", f"{git_ref}:{rel}"], cwd=str(root), capture_output=True)
+            res = subprocess.run(["git", "show", f"{git_ref}:{rel}"], cwd=str(root), capture_output=True, check=False)
             if res.returncode != 0 or len(res.stdout) > 2_000_000:
                 continue
             text = res.stdout.decode("utf-8", errors="replace")
@@ -260,7 +258,7 @@ def measure_diff_complexity(root: Path, locked: list[str] | None = None) -> tupl
     before = {"files": len(prod), "lines": 0, "nonblank_lines": 0, "regexes": 0}
     after = {"files": len(prod), "lines": 0, "nonblank_lines": 0, "regexes": 0}
     for rel in prod:
-        res = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=str(root), capture_output=True)
+        res = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=str(root), capture_output=True, check=False)
         if res.returncode == 0 and len(res.stdout) <= 2_000_000:
             b_txt = res.stdout.decode("utf-8", errors="replace")
             b_lines = b_txt.splitlines()
