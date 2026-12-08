@@ -54,6 +54,8 @@ STALL = 3
 PLATEAU = 5
 BUNDLED_DIFF_LINES = 150
 MEGA_DIFF_LINES = 250
+STALL_MAX_DIFF_LINES = 350
+SMALL_N_LIMIT = 25
 LOW_TRANSFER_RATIO = 0.30
 SLOW_CHECK_PROBE_SECONDS = 120
 SLOW_CHECK_RACE_SECONDS = 60
@@ -1794,6 +1796,19 @@ def cmd_init(args):
         seconds = (time.monotonic() - init_split_t0) if run_init_parallel else (dev_seconds + val_seconds)
         if args.paired and score == 0:
             raise Fail("--paired needs a score that is never 0")
+        slow_small_n_sec = float(os.environ.get("HILLCLIMB_SMALL_N_SLOW_SECONDS", "20") or "20")
+        if int(args.runs or 1) <= 1 and dev_seconds >= slow_small_n_sec and not getattr(args, "allow_small_noisy", False):
+            best_init_path = folder / "best.txt"
+            if best_init_path.is_file():
+                n_parsed = len(hc_diagnose.parse_case_outcomes(best_init_path.read_text(errors="replace")))
+                if 1 <= n_parsed < SMALL_N_LIMIT:
+                    pts_each = round(100.0 / n_parsed, 1)
+                    raise Fail(
+                        f"REFUSED (small-N slow check: N={n_parsed}, {dev_seconds:.1f}s): each case is ~{pts_each} pts — "
+                        "greedy auto-reverting hill climbing chases noise on small slow live-network evals. "
+                        "Freeze >=30 offline cases, run this check as a plain benchmark script without climb.py, "
+                        "or pass --allow-small-noisy if you accept the risk."
+                    )
         target = bar(args.target, score, args.direction)
         if args.guard:
             _set_running(folder, "init", phase="guards", idea=init_idea, started_at=init_started)
@@ -2030,6 +2045,7 @@ def cmd_try(args):
     if bool(getattr(args, "accept_drop", False)) and not args.fix:
         raise Fail("--accept-drop requires --fix (reserved for human-approved anti-exploit / correctness fixes).")
     files_changed, diff_lines = diff_stats(roots)
+    _check_try_circuit_breakers(folder, card, log_before, steps, diff_lines, args)
     step = len(steps) + 1
     best = card["best"]["score"]
     row = {"kind": "step", "step": step, "idea": args.idea}
@@ -2366,6 +2382,9 @@ def cmd_try(args):
                 reason = f"below min_gain (+{number(delta)} < {number(need)} — improved slightly; check run variance)"
             else:
                 reason = "no gain"
+            cb_warn = cassette_blindness_warning(folder, files_changed, delta_summary)
+            if cb_warn:
+                row["cassette_blind"] = True
             logged = append(folder, {**row, "result": "undone", "why": reason})
             extra = f"  [{reason}]" if (stat_rejected or slice_rejected or objectives or (strictly_better and not args.fix)) else ""
             split_info = _split_tag(card, dev_score, val_score, val_skipped=val_skipped)
@@ -2384,7 +2403,6 @@ def cmd_try(args):
                 )
             for warning in stall_and_notes_warnings(folder, card, steps + [logged]):
                 print(warning)
-            cb_warn = cassette_blindness_warning(folder, files_changed, delta_summary)
             if cb_warn:
                 print(cb_warn)
             arch_mode_warn = architecture_mode_warning(card, log_before + [logged])
@@ -3290,6 +3308,57 @@ def architecture_mode_warning(card, log):
         "is fighting architectural/porting work. Pause hill-climbing, finish the architecture with normal commits + unit tests, "
         "and resume climb.py only when ready to tune."
     )
+
+
+def _check_try_circuit_breakers(folder, card, log_before, steps, diff_lines, args):
+    """Hard mechanical circuit breakers that pause broken climbs instead of burning hours."""
+    if getattr(args, "force_override", False) or getattr(args, "fix", False):
+        return
+    # 1. Architecture-mode trap: >=2 --fix --accept-drop overrides
+    drops = [r for r in steps if r.get("accepted_drop")]
+    if len(drops) >= 2:
+        raise Fail(
+            f"REFUSED (ARCHITECTURE-MODE TRAP): --fix --accept-drop has been used {len(drops)} times — "
+            "the greedy score ratchet is fighting architectural/porting work. Pause climb.py, finish the architecture "
+            "with normal commits + unit tests, and run the check script as a plain benchmark "
+            "(or pass --force-override to continue climbing)."
+        )
+    # 2. Holdout-peak collapse: latest holdout dropped >=15% and >=5 pts below earlier holdout peak
+    win_holdouts = [h for h in _post_relock_holdouts(log_before) if isinstance(h.get("score"), (int, float))]
+    if len(win_holdouts) >= 2:
+        direction = card.get("direction") or "max"
+        cur_h = float(win_holdouts[-1]["score"])
+        peak_row = max(win_holdouts[:-1], key=lambda h: float(h["score"])) if direction == "max" else min(win_holdouts[:-1], key=lambda h: float(h["score"]))
+        peak_h = float(peak_row["score"])
+        drop_h = (peak_h - cur_h) if direction == "max" else (cur_h - peak_h)
+        if drop_h >= max(5.0, 0.15 * max(1.0, abs(peak_h))) - 1e-9:
+            why = peak_row.get("why") or "earlier run"
+            raise Fail(
+                f"REFUSED (HOLDOUT-PEAK COLLAPSE): latest holdout ({number(cur_h)}) is {number(drop_h)} pts worse than "
+                f"earlier peak ({number(peak_h)} at {why}). Stop tuning Dev/Val — diagnose what broke live/unseen "
+                "performance and run a fresh holdout (or pass --force-override)."
+            )
+    # 3. Cassette blindness loop: previous step got zero-case-change on network code with active cassette
+    if (
+        steps
+        and steps[-1].get("cassette_blind")
+        and not getattr(args, "no_cache", False)
+        and os.environ.get("HILLCLIMB_NO_CACHE") != "1"
+        and (folder / hc_cassette.CASSETTE_FILE).is_file()
+    ):
+        raise Fail(
+            f"REFUSED (CASSETTE BLINDNESS): previous step {steps[-1]['step']} got zero-case-change while editing "
+            f"network/search/crawl code with an active HTTP/search cache. Clear the cache (`climb.py cassette clear {card['name']}`) "
+            "or run with `--no-cache` before trying again (or pass --force-override)."
+        )
+    # 4. Anti-bloat diff cap during a stall
+    since = len(steps) - int(card.get("best", {}).get("step") or 0)
+    if since >= 2 and diff_lines > STALL_MAX_DIFF_LINES and not getattr(args, "allow_large_diff", False):
+        raise Fail(
+            f"REFUSED (STALL DIFF CAP): uncommitted diff is {diff_lines} lines (> {STALL_MAX_DIFF_LINES}) after "
+            f"{since} steps without gain. Split into 1 surgical hypothesis (<={MEGA_DIFF_LINES} lines) or exit "
+            "hill-climb mode for architectural work (or pass --allow-large-diff)."
+        )
 
 
 def small_n_suitability_warning(folder, card):
@@ -6635,6 +6704,8 @@ def parse(argv):
                       help="which split selects Keep/Discard on every try/race: dev (default), val (blind validation — discards dev-only hacks), or min (worst of dev and val — crushes dev-val gap)")
     init.add_argument("--serial-splits", action="store_true",
                       help="run --check (dev) and --val sequentially instead of in parallel (enables fail-fast --val skip under --select-on min)")
+    init.add_argument("--allow-small-noisy", action="store_true",
+                      help="allow initializing a small-N (<25 cases) slow (>=20s) climb despite high jitter risk")
     init.add_argument("--score", action="append",
                       help="regex for the score in the check output, like '(\\d+) failed'; one for all checks or one per check; the matches on the last matching line add up; a missing match fails the run under numeric and reads as 0 under failure-count")
     init.add_argument("--score-mode", choices=list(SCORE_MODES), default=None,
@@ -6700,6 +6771,8 @@ def parse(argv):
     attempt.add_argument("--probe", help="fast (<15s) pre-check command proving the edit triggers on missed case(s) before running full check")
     attempt.add_argument("--no-probe", action="store_true", help="skip the card-level --probe command for this try")
     attempt.add_argument("--no-cache", action="store_true", help="bypass the content-addressed SQLite eval cache for this try")
+    attempt.add_argument("--force-override", action="store_true", help="bypass hard circuit breakers (architecture-mode, holdout-peak collapse, cassette blindness)")
+    attempt.add_argument("--allow-large-diff", action="store_true", help="allow >350 changed lines during a stall")
 
     status = sub.add_parser("status", help="where the climb stands")
     status.add_argument("name", nargs="?")

@@ -6470,4 +6470,110 @@ print(app.SCORE)
       rmSync(work, { recursive: true, force: true });
     }
   });
+
+  it("hard circuit breakers: refuse small-N slow init, cassette-blinded retry, stall >350L diff, architecture-mode trap, and holdout-peak collapse", () => {
+    const work = mkdtempSync(join(tmpdir(), "hc-circuit-breakers-"));
+    try {
+      const repoDir = join(work, "repo");
+      mkdirSync(repoDir, { recursive: true });
+      const git = (args: string[]) =>
+        execFileSync("git", args, { cwd: repoDir, encoding: "utf8" });
+      git(["init", "-q"]);
+      git(["config", "user.email", "t@example.com"]);
+      git(["config", "user.name", "Test"]);
+
+      const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+      const hcParent = join(PLUGIN_ROOT, "assets", "engine");
+      const runClimb = (args: string[], extraEnv?: Record<string, string>) =>
+        execFileSync("python3", [climbPy, ...args], {
+          cwd: repoDir,
+          encoding: "utf8",
+          env: { ...process.env, PYTHONPATH: hcParent, ...extraEnv },
+        });
+      const expectRefused = (args: string[], pattern: RegExp, extraEnv?: Record<string, string>) => {
+        let stderr = "";
+        let failed = false;
+        try {
+          runClimb(args, extraEnv);
+        } catch (err: unknown) {
+          failed = true;
+          const e = err as { stderr?: string; stdout?: string; message?: string };
+          stderr = String(e.stderr || e.stdout || e.message || "");
+        }
+        assert.equal(failed, true, `expected climb.py ${args.join(" ")} to fail`);
+        assert.match(stderr, pattern);
+      };
+
+      const hoFile = join(work, "ho.txt");
+      writeFileSync(hoFile, "20");
+      writeFileSync(join(repoDir, "search_router.py"), "V = 1\n");
+      writeFileSync(join(repoDir, "big.py"), "X = 1\n");
+      writeFileSync(join(repoDir, "score.txt"), "40");
+      writeFileSync(
+        join(repoDir, "eval_dev.py"),
+        [
+          "import time",
+          "from hc.cassette import Cassette",
+          "Cassette().cached('search', 'q1', lambda: {'ok': 1})",
+          "time.sleep(0.2)",
+          "print('a.com: miss (emails=0, pages=0)')",
+          "print('b.com: Alice (CEO) <a@b.com> [verified]')",
+          "print(open('score.txt').read().strip())",
+        ].join("\n") + "\n",
+      );
+      writeFileSync(join(repoDir, "eval_holdout.py"), `print(open(${JSON.stringify(hoFile)}).read().strip())\n`);
+      git(["add", "."]);
+      git(["commit", "-q", "-m", "init"]);
+
+      // 1. Small-N slow admission gate refuses init without --allow-small-noisy
+      expectRefused(
+        ["init", "cb-test", "--goal", "Test circuit breakers", "--check", "python3 eval_dev.py", "--holdout", "python3 eval_holdout.py", "--direction", "max", "--target", "90"],
+        /REFUSED \(small-N slow check: N=2/,
+        { HILLCLIMB_SMALL_N_SLOW_SECONDS: "0.1" },
+      );
+
+      // Passes with --allow-small-noisy
+      runClimb(
+        ["init", "cb-test", "--goal", "Test circuit breakers", "--check", "python3 eval_dev.py", "--holdout", "python3 eval_holdout.py", "--direction", "max", "--target", "90", "--allow-small-noisy"],
+        { HILLCLIMB_SMALL_N_SLOW_SECONDS: "0.1" },
+      );
+
+      // 2. Cassette blindness gate: step 1 edits search_router.py -> zero-case-change -> step 2 is REFUSED until cache cleared
+      writeFileSync(join(repoDir, "search_router.py"), "V = 2\n");
+      runClimb(["try", "Edit search router while cached"]);
+      writeFileSync(join(repoDir, "search_router.py"), "V = 3\n");
+      expectRefused(["try", "Another edit without clearing cassette"], /REFUSED \(CASSETTE BLINDNESS\)/);
+      runClimb(["cassette", "clear", "cb-test"]);
+      git(["checkout", "--", "search_router.py"]);
+      writeFileSync(join(repoDir, "big.py"), "X = 2\n");
+      runClimb(["try", "Edit after clearing cassette"]); // succeeds now (step 2 undone, now 2 steps since gain = stalled!)
+
+      // 3. Stall diff cap: >350 lines during stall is REFUSED unless --allow-large-diff
+      writeFileSync(join(repoDir, "big.py"), Array.from({ length: 370 }, (_, i) => `X_${i} = ${i}`).join("\n") + "\n");
+      expectRefused(["try", "Huge 370L speculative diff during stall"], /REFUSED \(STALL DIFF CAP\)/);
+      runClimb(["try", "Huge diff explicitly allowed", "--allow-large-diff"]);
+
+      // 4. Holdout-peak collapse gate: holdout peaks at 60 then drops to 30 -> next try is REFUSED
+      writeFileSync(hoFile, "60");
+      runClimb(["holdout", "cb-test", "--why", "peak"]);
+      writeFileSync(hoFile, "30");
+      runClimb(["holdout", "cb-test", "--why", "collapsed"]);
+      writeFileSync(join(repoDir, "score.txt"), "45");
+      expectRefused(["try", "Keep tuning dev after holdout collapsed"], /REFUSED \(HOLDOUT-PEAK COLLAPSE\)/);
+      runClimb(["try", "Explicitly overridden try", "--force-override"]);
+
+      // 5. Architecture-mode trap: after 2 --fix --accept-drop overrides, normal try is REFUSED
+      writeFileSync(hoFile, "60");
+      runClimb(["holdout", "cb-test", "--why", "recovered"]);
+      writeFileSync(join(repoDir, "score.txt"), "42");
+      runClimb(["try", "Arch rewrite 1", "--fix", "--accept-drop"]);
+      writeFileSync(join(repoDir, "score.txt"), "40");
+      runClimb(["try", "Arch rewrite 2", "--fix", "--accept-drop"]);
+      writeFileSync(join(repoDir, "score.txt"), "41");
+      expectRefused(["try", "Normal try after 2 accept-drops"], /REFUSED \(ARCHITECTURE-MODE TRAP\)/);
+      runClimb(["try", "Override architecture mode", "--force-override"]);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
 });
