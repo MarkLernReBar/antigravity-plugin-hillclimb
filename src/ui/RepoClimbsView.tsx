@@ -436,6 +436,66 @@ function RunningBanner({ running, avgSeconds }: { running: ScannedClimbRunning; 
   );
 }
 
+function PlainEnglishSummary({ climb }: { climb: ScannedClimb }) {
+  if (climb.status !== "active") return null;
+  const isMin = climb.direction === "min";
+  const holdouts = climb.rows.filter(
+    (r) => r.kind === "holdout" && typeof r.score === "number" && Number.isFinite(r.score),
+  );
+  const latestH = holdouts.length > 0 ? holdouts[holdouts.length - 1]!.score! : null;
+  const firstH = holdouts.length > 0 ? holdouts[0]!.score! : null;
+  const peakH =
+    holdouts.length > 0
+      ? holdouts.reduce((acc, r) => (isMin ? Math.min(acc, r.score!) : Math.max(acc, r.score!)), holdouts[0]!.score!)
+      : null;
+
+  const progressLine =
+    climb.baseline !== null && climb.best !== null
+      ? `Score moved from ${fmtNum(climb.baseline)} → ${fmtNum(climb.best)}${
+          climb.target !== null ? ` (goal ${fmtNum(climb.target)})` : ""
+        } across ${climb.steps} tries (${climb.kept} kept).`
+      : `${climb.steps} tries recorded (${climb.kept} kept).`;
+
+  let realWorldLine: string | null = null;
+  if (latestH !== null) {
+    const droppedFromPeak =
+      peakH !== null && (isMin ? latestH > peakH + 2 : latestH < peakH - 2);
+    const goalPart =
+      typeof climb.holdoutTarget === "number" ? ` (goal ${fmtNum(climb.holdoutTarget)})` : "";
+    if (droppedFromPeak) {
+      realWorldLine = `Real-world test on unseen examples is at ${fmtNum(latestH)}${goalPart}, down from a peak of ${fmtNum(peakH)} — likely live throttling/rate limits or recent edits that didn't generalize.`;
+    } else if (climb.holdoutTargetMet === true) {
+      realWorldLine = `Real-world test on unseen examples hit ${fmtNum(latestH)}${goalPart} — gains are holding up live.`;
+    } else if (firstH !== null && holdouts.length > 1) {
+      realWorldLine = `Real-world test on unseen examples moved from ${fmtNum(firstH)} → ${fmtNum(latestH)}${goalPart}.`;
+    } else {
+      realWorldLine = `Real-world test on unseen examples is at ${fmtNum(latestH)}${goalPart}.`;
+    }
+  }
+
+  let nextLine = "";
+  if (climb.running) {
+    nextLine = `Currently testing step ${climb.running.step ?? climb.steps + 1} — wait for the result.`;
+  } else if (climb.verdict === "bar-reached" && !climb.health?.lowTransferWarning) {
+    nextLine = "Both the main score and real-world test hit their goals — ready to review and ship.";
+  } else if (climb.health?.overfitWarning || climb.health?.gapWideningWarning || climb.health?.lowTransferWarning) {
+    nextLine = "Next: figure out why live unseen tests lag behind the practice score before doing more practice-set tuning.";
+  } else if (climb.sinceGain >= 3) {
+    nextLine = `Stalled for ${climb.sinceGain} tries — inspect the remaining misses and try 2–3 fresh ideas in parallel.`;
+  } else {
+    nextLine = "Next: keep testing small targeted improvements until both the main score and real-world test reach their goals.";
+  }
+
+  return (
+    <div className="cl-plain-summary" aria-label="At a glance summary">
+      <div className="cl-plain-summary-title">At a glance</div>
+      <p className="cl-plain-summary-line">{progressLine}</p>
+      {realWorldLine ? <p className="cl-plain-summary-line">{realWorldLine}</p> : null}
+      <p className="cl-plain-summary-next">{nextLine}</p>
+    </div>
+  );
+}
+
 function SplitTelemetryStrip({ climb }: { climb: ScannedClimb }) {
   const hasVal = Boolean(climb.val);
   const hasHoldoutGate = typeof climb.holdoutTarget === "number";
@@ -466,9 +526,9 @@ function SplitTelemetryStrip({ climb }: { climb: ScannedClimb }) {
     <div className="cl-split-grid" aria-label="Three-split telemetry">
       <div className={`cl-split-box${selectOn === "dev" ? " is-primary" : ""}`}>
         <div className="cl-split-top">
-          <span>Debug Dev</span>
+          <span>Practice Set</span>
           <span className={`cl-pill ${selectOn === "dev" ? "cl-pill-info" : "cl-pill-muted"}`}>
-            {selectOn === "dev" ? "Selects Keep/Discard" : "Diagnostics only"}
+            {selectOn === "dev" ? "Decides Keep/Discard" : "Debug set"}
           </span>
         </div>
         <div className="cl-split-val">
@@ -478,16 +538,16 @@ function SplitTelemetryStrip({ climb }: { climb: ScannedClimb }) {
           ) : null}
         </div>
         <span className="cl-split-foot">
-          {devStart !== null ? `Baseline ${fmtNum(devStart)} · ` : ""}Per-case breakdown &amp; fast probe
+          {devStart !== null ? `Started at ${fmtNum(devStart)} · ` : ""}Examples the agent can inspect to fix misses
         </span>
       </div>
 
       {hasVal ? (
         <div className={`cl-split-box${selectOn !== "dev" ? " is-primary" : ""}`}>
           <div className="cl-split-top">
-            <span>Blind Steering Val</span>
+            <span>Blind Check</span>
             <span className="cl-pill cl-pill-ok">
-              {selectOn === "min" ? "min(dev, val) gate" : selectOn === "val" ? "Selects Keep/Discard" : "Telemetry"}
+              {selectOn === "min" ? "Lower of Practice & Blind" : selectOn === "val" ? "Decides Keep/Discard" : "Tracking"}
             </span>
           </div>
           <div className="cl-split-val">
@@ -497,7 +557,7 @@ function SplitTelemetryStrip({ climb }: { climb: ScannedClimb }) {
             ) : null}
           </div>
           <span className="cl-split-foot">
-            {valStart !== null ? `Baseline ${fmtNum(valStart)} · ` : ""}Aggregate-only · unseen vertical steering
+            {valStart !== null ? `Started at ${fmtNum(valStart)} · ` : ""}Unseen examples to catch practice-set tricks
           </span>
         </div>
       ) : null}
@@ -505,7 +565,7 @@ function SplitTelemetryStrip({ climb }: { climb: ScannedClimb }) {
       {climb.holdout || hasHoldoutGate ? (
         <div className="cl-split-box">
           <div className="cl-split-top">
-            <span>Sealed Final Holdout</span>
+            <span>Real-World Test</span>
             <span
               className={`cl-pill ${
                 climb.holdoutTargetMet === true
@@ -515,11 +575,11 @@ function SplitTelemetryStrip({ climb }: { climb: ScannedClimb }) {
                     : "cl-pill-muted"
               }`}
             >
-              {hasHoldoutGate ? `Bar ${fmtNum(climb.holdoutTarget)}` : "Sealed"}
+              {hasHoldoutGate ? `Goal ${fmtNum(climb.holdoutTarget)}` : "Unseen"}
             </span>
           </div>
           <div className="cl-split-val">
-            <span>{latestHoldout !== null ? fmtNum(latestHoldout) : "Sealed"}</span>
+            <span>{latestHoldout !== null ? fmtNum(latestHoldout) : "Not run yet"}</span>
             {holdoutDelta !== null && Math.abs(holdoutDelta) > 1e-9 ? (
               <span className={holdoutImproved ? "cl-split-delta-ok" : "cl-split-delta-warn"}>
                 {fmtSigned(holdoutDelta)}
@@ -528,10 +588,10 @@ function SplitTelemetryStrip({ climb }: { climb: ScannedClimb }) {
           </div>
           <span className="cl-split-foot">
             {climb.holdoutTargetMet === true
-              ? "Holdout bar met — BAR REACHED unlocked"
+              ? "Real-world goal met — ready to finish"
               : hasHoldoutGate
-                ? `BAR REACHED locked until Holdout ${isMin ? "≤" : "≥"} ${fmtNum(climb.holdoutTarget)}`
-                : "Aggregate-only · final generalization proof"}
+                ? `Live untouched final exam — needs ${isMin ? "≤" : "≥"} ${fmtNum(climb.holdoutTarget)} to finish`
+                : "Live untouched final exam on unseen examples"}
           </span>
         </div>
       ) : null}
@@ -2820,6 +2880,8 @@ export function RepoClimbsView({
                   </div>
                 )}
 
+                {chosen.status === "active" ? <PlainEnglishSummary climb={chosen} /> : null}
+
                 {chosen.status === "active" ? <SplitTelemetryStrip climb={chosen} /> : null}
 
                 {chosen.status === "active" ? (
@@ -2865,9 +2927,15 @@ export function RepoClimbsView({
                   </div>
                 ) : (
                   <>
-                    <HealthStrip climb={chosen} />
-
-                    <SotaInsightsPanel key={chosen.id} climb={chosen} onSteerClimb={onSteerClimb} />
+                    <details className="cl-tech-details">
+                      <summary className="cl-tech-summary">
+                        Technical details · Health, Verification, Frontier &amp; Archive
+                      </summary>
+                      <div className="cl-tech-body">
+                        <HealthStrip climb={chosen} />
+                        <SotaInsightsPanel key={chosen.id} climb={chosen} onSteerClimb={onSteerClimb} />
+                      </div>
+                    </details>
 
                     <div className="cl-stats">
                       <div className="cl-stat">
