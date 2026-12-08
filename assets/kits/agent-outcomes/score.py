@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from kitcore import score_main  # noqa: E402
+from kitcore import score_main
 
 if __name__ == "__main__":
     raise SystemExit(score_main("agent-outcomes", sys.argv[1:]))

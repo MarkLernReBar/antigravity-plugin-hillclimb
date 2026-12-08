@@ -34,7 +34,8 @@ def parse_case_scores(text: str | None) -> dict[str, float]:
                         if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
                             jsonl_out[cid.strip()] = float(val)
                             continue
-            except Exception:
+            except (json.JSONDecodeError, ValueError, TypeError):
+                # Fall through to key=value parsing for non-JSON lines.
                 pass
         m = _KV_LINE_RE.match(line)
         if m:
@@ -79,8 +80,8 @@ def paired_bootstrap_test(
         if m <= 0.0:
             non_pos += 1
     means.sort()
-    lo_idx = max(0, min(n_resamples - 1, int(math.floor((alpha / 2.0) * n_resamples))))
-    hi_idx = max(0, min(n_resamples - 1, int(math.ceil((1.0 - alpha / 2.0) * n_resamples)) - 1))
+    lo_idx = max(0, min(n_resamples - 1, math.floor((alpha / 2.0) * n_resamples)))
+    hi_idx = max(0, min(n_resamples - 1, math.ceil((1.0 - alpha / 2.0) * n_resamples) - 1))
     ci_low = means[lo_idx]
     ci_high = means[hi_idx]
     p_value = (non_pos + 1) / (n_resamples + 1)

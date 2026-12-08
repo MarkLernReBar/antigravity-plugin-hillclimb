@@ -111,6 +111,7 @@ def run_candidate(command: str, timeout: float, cwd: str) -> tuple[str, str]:
             capture_output=True,
             text=True,
             timeout=timeout,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         raise Invalid(f"candidate exceeded {timeout:g}s", EXIT_CANDIDATE)
@@ -193,7 +194,7 @@ def mean(values: list[float]) -> float:
     return sum(values) / len(values)
 
 
-def format_number(value: float | int) -> str:
+def format_number(value: float) -> str:
     if isinstance(value, int):
         return str(value)
     if value.is_integer():
@@ -204,8 +205,10 @@ def format_number(value: float | int) -> str:
 def sample_warnings(manifest: dict) -> list[str]:
     if manifest.get("sample") is True:
         return [
-            "sample fixture: this is a labelled example, not project data. "
-            "Replace the manifest and fixtures with real cases before trusting the score."
+            (
+                "sample fixture: this is a labelled example, not project data. "
+                "Replace the manifest and fixtures with real cases before trusting the score."
+            )
         ]
     return []
 
@@ -919,7 +922,7 @@ def _tuning_score(manifest: dict, rows: list[dict], holdout: dict | None = None)
     """
     if holdout is not None:
         return _tuning_final(manifest, rows, holdout)
-    space, trials, selected, total, match = _tuning_trials(manifest, rows)
+    _space, trials, _selected, total, match = _tuning_trials(manifest, rows)
     objective = manifest.get("objective", "min")
     require(objective in ("min", "max"), "manifest.objective must be min or max")
     best = (
@@ -1220,7 +1223,6 @@ def _flow_ux_guards(
     manifest: dict, rows: list[dict], _result: dict, _holdout: dict | None = None
 ) -> dict[str, list[str]]:
     flow_specs = cases(manifest, "flows")
-    by_id = {spec["id"]: spec for spec in flow_specs}
     by_flow = {row["flow"]: row for row in rows if isinstance(row.get("flow"), str)}
     raw_max_settle = manifest.get("max_settle_ms", 5000)
     require(

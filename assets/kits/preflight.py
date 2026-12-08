@@ -30,7 +30,7 @@ sys.dont_write_bytecode = True
 KIT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(KIT_ROOT))
 
-import kitcore  # noqa: E402
+import kitcore
 
 EXIT_OK = 0
 EXIT_INVALID = 2
@@ -333,13 +333,14 @@ def run_preflight(kit: dict, args: argparse.Namespace) -> dict:
         payload["errors"].append("baseline guards failed: " + json.dumps(failed_guards))
         payload["code"] = EXIT_BASELINE
         return payload
-    if args.candidate is None and "expected" in kit["baseline"]:
-        if not numbers_equal(result["score"], kit["baseline"]["expected"]):
-            payload["errors"].append(
-                f"baseline score {result['score']} does not match declared {kit['baseline']['expected']}"
-            )
-            payload["code"] = EXIT_BASELINE
-            return payload
+    if args.candidate is None and "expected" in kit["baseline"] and not numbers_equal(
+        result["score"], kit["baseline"]["expected"]
+    ):
+        payload["errors"].append(
+            f"baseline score {result['score']} does not match declared {kit['baseline']['expected']}"
+        )
+        payload["code"] = EXIT_BASELINE
+        return payload
 
     for control in kit["knownBad"]:
         entry = {

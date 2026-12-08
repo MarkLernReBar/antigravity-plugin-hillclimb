@@ -1,11 +1,12 @@
 # Hill Climb for Antigravity
 
-**Autonomous coding agents hack loose evals, overfit dev splits, and mark unverified work done unless a locked optimizer enforces every commit and contract transition.** Hill Climb pairs a two-loop optimization engine in Python with a 59-tool local SQLite MCP server and interactive Antigravity MCP App UI, prebuilt to run with zero `npm install`.
+**Autonomous coding agents hack loose evals, overfit dev splits, and mark unverified work done unless a locked optimizer enforces every commit and contract transition.** Hill Climb pairs a two-loop optimization engine in Python with a 61-tool local SQLite MCP server and interactive Antigravity MCP App UI, prebuilt to run with zero `npm install`.
 
+[![CI](https://github.com/MarkLernReBar/antigravity-plugin-hillclimb/actions/workflows/ci.yml/badge.svg)](https://github.com/MarkLernReBar/antigravity-plugin-hillclimb/actions/workflows/ci.yml)
 ![Node.js 22.5+](https://img.shields.io/badge/node-22.5%2B-339933)
 ![Python 3](https://img.shields.io/badge/python-3%2B-3776AB)
-![Tests 32 passing](https://img.shields.io/badge/tests-32%20integration%20passing-brightgreen)
-![MCP Tools 59](https://img.shields.io/badge/MCP%20tools-59%20annotated-0F766E)
+![Tests 35 passing](https://img.shields.io/badge/tests-35%20integration%20passing-brightgreen)
+![MCP Tools 61](https://img.shields.io/badge/MCP%20tools-61%20annotated-0F766E)
 ![Invariants 6950 states](https://img.shields.io/badge/invariants-6950%20states%20verified-0F766E)
 ![Runtime prebuilt](https://img.shields.io/badge/runtime-prebuilt%20ESM%20%2B%20Python%20stdlib-blue)
 ![License MIT](https://img.shields.io/badge/license-MIT-blue)
@@ -70,8 +71,11 @@ python3 assets/engine/hc/invariants.py --inject-bug lock_bypass
 # 3. Run the flow-ux benchmark kit preflight against 6 hard UX guards and 9 known-bad controls
 python3 -B assets/kits/preflight.py preflight --kit flow-ux
 
-# 4. Run TypeScript typecheck and the 32-test integration suite covering all 59 MCP tools
-npm run typecheck && npm test
+# 4. Run the offline init->discard->keep->holdout->audit demo
+python3 examples/demo.py
+
+# 5. Run TypeScript typecheck, build, and the 35-test integration suite covering all 61 MCP tools
+npm run typecheck && npm run build && npm test
 ```
 
 Captured output from running those commands in this repository:
@@ -96,9 +100,14 @@ OK assets/kits/flow-ux (sample)
   known-bad: 9 caught
   repeats: 2 runs, spread 0.0
 
-ℹ tests 32
+Hill Climb offline demo completed in 1.76s
+[discard] step 1 undone  0 (best 0)  Uppercase tags (regresses dev)
+[keep]    step 2 kept    1 (was 0, start 0)  Strip whitespace and lowercase tags
+[holdout] Holdout 0.3333 -> 1 (+0.6667), visible 0 -> 1 (+1).
+
+ℹ tests 35
 ℹ suites 1
-ℹ pass 32
+ℹ pass 35
 ℹ fail 0
 ```
 
@@ -199,7 +208,7 @@ For chat-first UI edits, `hillclimb_design(mode="kit")` scans your repository's 
 
 ### Outer loop in ranked outcomes and the MCP App
 
-The TypeScript MCP server in `src/mcp-server.ts` registers 59 tools across 35 agent-facing `hillclimb_*` tools and 24 UI RPC `app_*` tools. Every tool declares explicit 4-hint `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint`).
+The TypeScript MCP server in `src/mcp-server.ts` registers 61 tools across 37 agent-facing `hillclimb_*` tools and 24 UI RPC `app_*` tools. Every tool declares explicit 4-hint `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint`).
 
 - **Interactive MCP App (`hillclimb_open`).** Opens in the Antigravity sidebar, side pane, and inline chat threads. Tabs include **Goals** (List and pan-and-zoom Map), **Outcome Drawer**, **Flows**, **Decisions**, **Roadmap**, **Insights**, and `Cmd+K` SQLite FTS5 search. The **Climbs** Live Cockpit shows in-flight `running.json` banners, a Health and Trust Strip, a Pareto Frontier Explorer, a MAP-Elites Archive, a Parallel Race Track, and one-click Sign Attestation and Verify Invariants actions.
 - **Inline human governance.** `hillclimb_propose_change`, `hillclimb_comment` with `options`, and `hillclimb_design(mode="propose")` render interactive cards right in chat and sync with **Decisions**. Agents never self-approve contract edits or track promotions.
@@ -228,21 +237,15 @@ Nothing is transmitted to any external server.
 <!-- PORTFOLIO_STACK_START -->
 ## Part of the Proof-Carrying Agents stack
 
-Every repository in this open-source portfolio replaces agent guesswork with a mechanical proof boundary.
+This repository belongs to **Layer 4. Anti-overfit evaluation, testing, and autonomous improvement** in Mark Lerner's open-source [Proof-Carrying Agents portfolio](https://github.com/MarkLernReBar). Every repository replaces prompt guesswork with a mechanical check you can verify offline.
 
-| Layer | Repository | Mechanical guarantee |
-| --- | --- | --- |
-| Perception and decisions | [evidence-web](https://github.com/MarkLernReBar/evidence-web) | SSRF-pinned web fetching with 200-status CAPTCHA and block detection |
-| Perception and decisions | [decision-spec](https://github.com/MarkLernReBar/decision-spec) | Constrained selection over generation with conformal calibration |
-| Perception and decisions | [mail-oracle](https://github.com/MarkLernReBar/mail-oracle) | RFC 1035 DNS topology checks and four-tier contact email verification |
-| Perception and decisions | [measured-osint-skills](https://github.com/MarkLernReBar/measured-osint-skills) | Holdout-measured agent research skills with source-bound extraction |
-| Tools, streams, and effects | [mcp-grant-proxy](https://github.com/MarkLernReBar/mcp-grant-proxy) | Zero-secret MCP proxy with single-use HMAC capability grants |
-| Tools, streams, and effects | [agui-replay-ledger](https://github.com/MarkLernReBar/agui-replay-ledger) | Hash-chained SSE replay ledger with signed resume cursors |
-| Tools, streams, and effects | [django-tenant-outbox](https://github.com/MarkLernReBar/django-tenant-outbox) | Pre-effect authority checks and two-phase effect-once execution |
-| Evals and optimization | **antigravity-plugin-hillclimb** (this repo) | Two-loop autonomous optimization engine with 3-split holdout locks and MCP App |
-| Evals and optimization | [agent-behavior-eval](https://github.com/MarkLernReBar/agent-behavior-eval) | Paired arm evals with negative controls and null-replay calibration |
-| Governance and fleet ops | [arch-check](https://github.com/MarkLernReBar/arch-check) | AST architecture tier enforcement and claim-verified documentation |
-| Governance and fleet ops | [deepfleet](https://github.com/MarkLernReBar/deepfleet) | Self-hostable LangChain Deep Agents fleet platform |
-| Governance and fleet ops | [survive-cap](https://github.com/MarkLernReBar/survive-cap) | Kaplan-Meier survival capacity forecasting for multi-step agent queues |
-| Governance and fleet ops | [bb-change-gate](https://github.com/MarkLernReBar/bb-change-gate) | Zero-LLM `flock` SHA-256 change gate for scheduled agent loops |
+| Repository | Mechanical guarantee |
+| --- | --- |
+| **antigravity-plugin-hillclimb** (this repo) | Holdout-locked repo climbs, Thresholdout, CoW race lanes, Pareto/MAP-Elites, and flow-ux |
+| [outbound-copy-eval](https://github.com/MarkLernReBar/outbound-copy-eval) | Zero-LLM research-visibility detector, position-swap pairwise judge, compliance gate, and outcome-calibrated recipient simulator |
+| [agent-behavior-eval](https://github.com/MarkLernReBar/agent-behavior-eval) | Paired A/B workspaces, negative-control test checks, and null-replay calibration |
+| [journey-gate](https://github.com/MarkLernReBar/journey-gate) | Zero-LLM pytest E2E framework with AST verdict linting, revision-pinned observation, hermetic broker hops, and 7-layer live-SaaS safety |
+| [agent-experience-audit-skills](https://github.com/MarkLernReBar/agent-experience-audit-skills) | Browser stream telemetry recorder, True/New/Mine UX audit skills, and Langfuse evals |
+
+Explore all 6 layers and the complete 50-repository architecture map on the [MarkLernReBar profile](https://github.com/MarkLernReBar).
 <!-- PORTFOLIO_STACK_END -->
