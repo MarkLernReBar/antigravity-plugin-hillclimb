@@ -14,6 +14,8 @@ import shutil
 import statistics
 import subprocess
 import sys
+
+sys.dont_write_bytecode = True
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -102,7 +104,10 @@ _VALID_ISSUE_CATEGORIES = frozenset(
 def _summarize_trace(trace_path):
     if not trace_path:
         return "- none provided (judge from ordered filmstrip frames alone)"
-    raw = Path(trace_path).read_text(errors="replace").strip()
+    p = Path(trace_path)
+    if not p.is_file():
+        raise SystemExit(f"Missing --trace file: {trace_path}")
+    raw = p.read_text(errors="replace").strip()
     if not raw:
         return "- empty trace"
     try:
@@ -153,11 +158,18 @@ def _normalize_frame_issues(replies, frame_count):
             text = str(item.get("text") or "").strip()
             if not text:
                 continue
+            raw_frame = item.get("frame", 1)
+            raw_x = item.get("x", 0.5)
+            raw_y = item.get("y", 0.5)
+            if isinstance(raw_frame, bool) or isinstance(raw_x, bool) or isinstance(raw_y, bool):
+                continue
             try:
-                frame = int(item.get("frame", 1))
-                x = float(item.get("x", 0.5))
-                y = float(item.get("y", 0.5))
+                frame = int(raw_frame)
+                x = float(raw_x)
+                y = float(raw_y)
             except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(x) and math.isfinite(y)):
                 continue
             if frame < 1 or (frame_count > 0 and frame > frame_count):
                 frame = max(1, min(frame, max(1, frame_count)))
@@ -197,7 +209,7 @@ def ask_claude(prompt, paths, model, timeout):
         command += ["--add-dir", folder]
     if model:
         command += ["--model", model]
-    return subprocess.run(command, input=prompt, capture_output=True, text=True, timeout=timeout, check=False)
+    return subprocess.run(command, input=prompt, capture_output=True, text=True, timeout=timeout)
 
 
 def ask_codex(prompt, paths, model, timeout):
@@ -209,7 +221,7 @@ def ask_codex(prompt, paths, model, timeout):
                 command += ["-i", str(path)]
         if model:
             command += ["-m", model]
-        result = subprocess.run(command, input=prompt, capture_output=True, text=True, timeout=timeout, check=False)
+        result = subprocess.run(command, input=prompt, capture_output=True, text=True, timeout=timeout)
         if out.exists():
             result.stdout = out.read_text()
         return result
@@ -242,7 +254,7 @@ def extract_replies(text):
 
 
 def ask_shell_command(command, prompt, timeout):
-    return subprocess.run(command, shell=True, input=prompt, capture_output=True, text=True, timeout=timeout, check=False)
+    return subprocess.run(command, shell=True, input=prompt, capture_output=True, text=True, timeout=timeout)
 
 
 def _read_artifact_text(paths):
@@ -296,7 +308,7 @@ def _calibrate_judges(panel, rubric_text, anchors_path, models, timeout, panel_c
             pred = None
             for obj in reversed(objs):
                 val = obj.get("score", obj.get("score_first"))
-                if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val)):
+                if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val)) and 0.0 <= float(val) <= 10.0:
                     pred = float(val)
                     break
             if pred is not None:
@@ -321,8 +333,16 @@ def _parse_pairwise_reply(stdout_text):
             norm_w = {"a": "first", "b": "second"}.get(raw_w, raw_w)
             sf = obj.get("score_first")
             ss = obj.get("score_second")
-            score_first = float(sf) if not isinstance(sf, bool) and isinstance(sf, (int, float)) and math.isfinite(float(sf)) else None
-            score_second = float(ss) if not isinstance(ss, bool) and isinstance(ss, (int, float)) and math.isfinite(float(ss)) else None
+            score_first = (
+                float(sf)
+                if not isinstance(sf, bool) and isinstance(sf, (int, float)) and math.isfinite(float(sf)) and 0.0 <= float(sf) <= 10.0
+                else None
+            )
+            score_second = (
+                float(ss)
+                if not isinstance(ss, bool) and isinstance(ss, (int, float)) and math.isfinite(float(ss)) and 0.0 <= float(ss) <= 10.0
+                else None
+            )
             return {"winner": norm_w, "score_first": score_first, "score_second": score_second, "raw": obj}
     return None
 
@@ -332,7 +352,12 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
         raise SystemExit("--mode pairwise requires --candidate-a and --candidate-b")
     paths_a = files(args.candidate_a)
     paths_b = files(args.candidate_b)
-    rubric_text = Path(args.rubric).read_text(encoding="utf-8", errors="replace").strip()
+    if not paths_a or not paths_b:
+        raise SystemExit("--candidate-a and --candidate-b must each resolve to at least 1 file")
+    rubric_path = Path(args.rubric)
+    if not rubric_path.is_file():
+        raise SystemExit(f"Missing --rubric file: {args.rubric}")
+    rubric_text = rubric_path.read_text(encoding="utf-8", errors="replace").strip()
     text_a = _read_artifact_text(paths_a)
     text_b = _read_artifact_text(paths_b)
     weights, calibration = _calibrate_judges(panel, rubric_text, args.anchors, models, args.timeout, panel_commands=panel_commands)
@@ -340,15 +365,21 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
     prompt_ab = PAIRWISE_PROMPT.format(rubric=rubric_text, first_candidate=text_a, second_candidate=text_b)
     prompt_ba = PAIRWISE_PROMPT.format(rubric=rubric_text, first_candidate=text_b, second_candidate=text_a)
 
+    rounds = max(1, int(args.rounds))
+
     def eval_judge(name):
-        try:
-            r_ab = _run_single_judge(name, prompt_ab, paths_a + paths_b, models.get(name), args.timeout, panel_commands=panel_commands)
-            r_ba = _run_single_judge(name, prompt_ba, paths_b + paths_a, models.get(name), args.timeout, panel_commands=panel_commands)
-        except subprocess.TimeoutExpired:
-            return name, None, None
-        p_ab = _parse_pairwise_reply(r_ab.stdout) if r_ab.returncode == 0 else None
-        p_ba = _parse_pairwise_reply(r_ba.stdout) if r_ba.returncode == 0 else None
-        return name, p_ab, p_ba
+        round_results = []
+        for _ in range(rounds):
+            try:
+                r_ab = _run_single_judge(name, prompt_ab, paths_a + paths_b, models.get(name), args.timeout, panel_commands=panel_commands)
+                r_ba = _run_single_judge(name, prompt_ba, paths_b + paths_a, models.get(name), args.timeout, panel_commands=panel_commands)
+            except subprocess.TimeoutExpired:
+                round_results.append((None, None))
+                continue
+            p_ab = _parse_pairwise_reply(r_ab.stdout) if r_ab.returncode == 0 else None
+            p_ba = _parse_pairwise_reply(r_ba.stdout) if r_ba.returncode == 0 else None
+            round_results.append((p_ab, p_ba))
+        return name, round_results
 
     with ThreadPoolExecutor(max(1, len(panel))) as pool:
         outcomes = list(pool.map(eval_judge, panel))
@@ -364,34 +395,61 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
     win_scores_b = []
     margins = []
 
-    for name, p_ab, p_ba in outcomes:
+    for name, round_results in outcomes:
         w = float(weights.get(name, 1.0))
-        if p_ab is None or p_ba is None:
+        valid_rounds = [(p_ab, p_ba) for p_ab, p_ba in round_results if p_ab is not None and p_ba is not None]
+        if not valid_rounds:
             per_judge[name] = {"status": "error", "weight": w}
             continue
-        w_ab_raw = p_ab["winner"]
-        w_ba_raw = p_ba["winner"]
-        # Position bias: judge picked the same positional slot ("first" or "second") in both AB and BA orders!
-        if w_ab_raw in ("first", "second") and w_ab_raw == w_ba_raw:
+        biased_rounds = [
+            (p_ab["winner"], p_ba["winner"])
+            for p_ab, p_ba in valid_rounds
+            if p_ab["winner"] in ("first", "second") and p_ab["winner"] == p_ba["winner"]
+        ]
+        if len(biased_rounds) == len(valid_rounds):
             position_biased.append(name)
             per_judge[name] = {
                 "status": "position_biased",
-                "ab_winner": w_ab_raw,
-                "ba_winner": w_ba_raw,
+                "ab_winner": biased_rounds[-1][0],
+                "ba_winner": biased_rounds[-1][1],
                 "weight": w,
                 "effective_weight": 0.0,
             }
             continue
 
-        map_ab = {"first": "A", "second": "B", "a": "A", "b": "B", "tie": "tie"}.get(w_ab_raw, "tie")
-        map_ba = {"first": "B", "second": "A", "a": "A", "b": "B", "tie": "tie"}.get(w_ba_raw, "tie")
-        sa_vals = [v for v in (p_ab["score_first"], p_ba["score_second"]) if v is not None]
-        sb_vals = [v for v in (p_ab["score_second"], p_ba["score_first"]) if v is not None]
+        sa_vals = []
+        sb_vals = []
+        r_votes = {"A": 0, "B": 0, "tie": 0}
+        for p_ab, p_ba in valid_rounds:
+            w_ab_raw = p_ab["winner"]
+            w_ba_raw = p_ba["winner"]
+            if w_ab_raw in ("first", "second") and w_ab_raw == w_ba_raw:
+                continue
+            map_ab = {"first": "A", "second": "B", "a": "A", "b": "B", "tie": "tie"}.get(w_ab_raw, "tie")
+            map_ba = {"first": "B", "second": "A", "a": "A", "b": "B", "tie": "tie"}.get(w_ba_raw, "tie")
+            rsa = [v for v in (p_ab["score_first"], p_ba["score_second"]) if v is not None]
+            rsb = [v for v in (p_ab["score_second"], p_ba["score_first"]) if v is not None]
+            sa_vals.extend(rsa)
+            sb_vals.extend(rsb)
+            if map_ab == map_ba:
+                r_canon = map_ab
+            elif rsa and rsb:
+                ma, mb = sum(rsa) / len(rsa), sum(rsb) / len(rsb)
+                r_canon = "A" if ma > mb + 1e-9 else ("B" if mb > ma + 1e-9 else "tie")
+            else:
+                r_canon = "tie"
+            r_votes[r_canon] += 1
+
         score_a = (sum(sa_vals) / len(sa_vals)) if sa_vals else None
         score_b = (sum(sb_vals) / len(sb_vals)) if sb_vals else None
-
-        if map_ab == map_ba:
-            canon = map_ab
+        if r_votes["A"] > r_votes["B"] and r_votes["A"] >= r_votes["tie"]:
+            canon = "A"
+        elif r_votes["B"] > r_votes["A"] and r_votes["B"] >= r_votes["tie"]:
+            canon = "B"
+        elif r_votes["tie"] > r_votes["A"] and r_votes["tie"] > r_votes["B"]:
+            canon = "tie"
+        elif r_votes["tie"] > 0 and r_votes["A"] == 0 and r_votes["B"] == 0:
+            canon = "tie"
         elif score_a is not None and score_b is not None:
             canon = "A" if score_a > score_b + 1e-9 else ("B" if score_b > score_a + 1e-9 else "tie")
         else:
@@ -411,16 +469,22 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
             "winner": canon,
             "score_a": round(score_a, 4) if score_a is not None else None,
             "score_b": round(score_b, 4) if score_b is not None else None,
+            "rounds_completed": sum(r_votes.values()),
+            "biased_rounds": len(biased_rounds),
             "weight": w,
             "effective_weight": w,
         }
 
     mean_a = round(w_score_a / w_score_total, 4) if w_score_total > 0 else None
     mean_b = round(w_score_b / w_score_total, 4) if w_score_total > 0 else None
-    if votes["A"] > votes["B"] + 1e-9:
+    if votes["A"] > votes["B"] + 1e-9 and votes["A"] >= votes["tie"] - 1e-9:
         winner = "A"
-    elif votes["B"] > votes["A"] + 1e-9:
+    elif votes["B"] > votes["A"] + 1e-9 and votes["B"] >= votes["tie"] - 1e-9:
         winner = "B"
+    elif votes["tie"] > votes["A"] + 1e-9 and votes["tie"] > votes["B"] + 1e-9:
+        winner = "tie"
+    elif votes["tie"] > 0.0 and votes["A"] <= 1e-9 and votes["B"] <= 1e-9:
+        winner = "tie"
     elif mean_a is not None and mean_b is not None and abs(mean_a - mean_b) > 1e-9:
         winner = "A" if mean_a > mean_b else "B"
     else:
@@ -431,19 +495,43 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
         spread_candidates.append(max(win_scores_a) - min(win_scores_a))
     elif winner == "B" and len(win_scores_b) >= 2:
         spread_candidates.append(max(win_scores_b) - min(win_scores_b))
+    elif winner == "tie":
+        if len(win_scores_b) >= 2:
+            spread_candidates.append(max(win_scores_b) - min(win_scores_b))
+        if len(win_scores_a) >= 2:
+            spread_candidates.append(max(win_scores_a) - min(win_scores_a))
     if len(margins) >= 2:
         spread_candidates.append(max(margins) - min(margins))
     spread = round(max(spread_candidates), 4) if spread_candidates else 0.0
+    vote_conflict = (votes["A"] > 0.0 and votes["B"] > 0.0) and (
+        (not margins) or abs(votes["A"] - votes["B"]) <= 1e-9
+    )
+    quorum_needed = max(1, len(panel) // 2 + 1)
+    quorum_met = len(unbiased) >= quorum_needed
     threshold = float(args.disagreement_threshold)
-    escalate = (len(unbiased) == 0) or (spread > threshold + 1e-12)
+    escalate = (not quorum_met) or vote_conflict or (spread > threshold + 1e-12)
+
+    if args.score_metric == "margin":
+        if mean_a is not None and mean_b is not None:
+            out_score = round(mean_b - mean_a, 4)
+        else:
+            out_score = 1.0 if winner == "B" else (-1.0 if winner == "A" else 0.0)
+    else:
+        if mean_b is not None:
+            out_score = mean_b
+        else:
+            out_score = 1.0 if winner == "B" else (0.5 if winner == "tie" else 0.0)
 
     payload = {
         "mode": "pairwise",
         "winner": winner,
+        "score_metric": args.score_metric,
+        "printed_score": out_score if quorum_met else None,
         "weighted_votes": {k: round(v, 4) for k, v in votes.items()},
         "weighted_scores": {"A": mean_a, "B": mean_b},
         "position_biased_judges": position_biased,
         "unbiased_judges": unbiased,
+        "quorum_needed": quorum_needed,
         "judge_weights": weights,
         "calibration": calibration,
         "spread": spread,
@@ -451,11 +539,27 @@ def _run_pairwise_mode(args, panel, models, panel_commands):
         "escalate_to_human": escalate,
         "per_judge": per_judge,
     }
+    if args.notes:
+        note_lines = [
+            "# Pairwise judge notes",
+            "",
+            f"- Winner: {winner} (metric={args.score_metric}, score={out_score:g}, spread={spread:g}, escalate={escalate})",
+        ]
+        for jname, jinfo in per_judge.items():
+            note_lines.append(f"- {jname}: status={jinfo.get('status')} winner={jinfo.get('winner', '-')} A={jinfo.get('score_a')} B={jinfo.get('score_b')}")
+        Path(args.notes).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.notes).write_text("\n".join(note_lines) + "\n", encoding="utf-8")
     if args.out_json:
         out_path = Path(args.out_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    out_score = mean_b if winner == "B" and mean_b is not None else (mean_a if mean_a is not None else (1.0 if winner == "B" else 0.0))
+    if not quorum_met:
+        print(
+            f"Pairwise judge panel invalid: only {len(unbiased)}/{len(panel)} unbiased judge(s) "
+            f"(need {quorum_needed}; position_biased={position_biased}); escalating to human.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     print(f"{out_score:g}")
     return payload
 
@@ -468,17 +572,17 @@ def verdict(name, prompt, paths, model, timeout, panel_commands=None):
     replies = extract_replies(result.stdout)
     if result.returncode or not replies:
         return name, None, (result.stderr or result.stdout).strip()[-300:]
-    reply = replies[-1]
-    try:
-        raw_score = reply["score"]
-        if isinstance(raw_score, bool):
-            raise TypeError("boolean is not a valid numeric score")
-        score = float(raw_score)
-        if not (math.isfinite(score) and 0 <= score <= 10):
-            raise ValueError
-        return name, score, reply
-    except (ValueError, KeyError, TypeError):
-        return name, None, json.dumps(reply)[:300]
+    for reply in reversed(replies):
+        try:
+            raw_score = reply["score"]
+            if isinstance(raw_score, bool):
+                continue
+            score = float(raw_score)
+            if math.isfinite(score) and 0 <= score <= 10:
+                return name, score, reply
+        except (ValueError, KeyError, TypeError):
+            continue
+    return name, None, json.dumps(replies[-1])[:300]
 
 
 def main(argv=None):
@@ -492,11 +596,13 @@ def main(argv=None):
                         help="standard (static files/images), filmstrip (ordered UX flow screenshots + trace), or pairwise (order-swapped A vs B)")
     parser.add_argument("--trace", help="optional flow_trace.json with naive-user interaction telemetry (filmstrip mode)")
     parser.add_argument("--out-json", help="optional path to write structured median score, axes, pairwise results, and frame_issues JSON")
-    parser.add_argument("--panel", default="claude,codex", help="comma list from: " + ",".join(JUDGES))
+    parser.add_argument("--panel", default=None, help="comma list from: " + ",".join(JUDGES))
     parser.add_argument("--panel-commands", help="JSON file mapping judge names to shell commands (reads prompt on stdin, outputs JSON)")
     parser.add_argument("--anchors", help="optional JSON file of human-scored anchor artifacts for judge MAE calibration weighting")
     parser.add_argument("--disagreement-threshold", type=float, default=2.0,
                         help="inter-rater score spread above which escalate_to_human is flagged (default: 2.0)")
+    parser.add_argument("--score-metric", choices=["candidate_b", "margin"], default="candidate_b",
+                        help="scalar printed on stdout in --mode pairwise: candidate_b (Candidate B weighted mean, default) or margin (B - A)")
     parser.add_argument("--rounds", type=int, default=1, help="votes per judge, more votes cut noise")
     parser.add_argument("--model", action="append", default=[], help="judge=model, like codex=gpt-5.5")
     parser.add_argument("--notes", default=".hill-climb/judge-notes.md", help="where the panel feedback goes")
@@ -505,13 +611,24 @@ def main(argv=None):
 
     panel_commands = None
     if args.panel_commands:
-        raw_pc = json.loads(Path(args.panel_commands).read_text(encoding="utf-8"))
+        pc_path = Path(args.panel_commands)
+        if not pc_path.is_file():
+            raise SystemExit(f"Missing --panel-commands file: {args.panel_commands}")
+        raw_pc = json.loads(pc_path.read_text(encoding="utf-8"))
         if not isinstance(raw_pc, dict) or not raw_pc:
             raise SystemExit("--panel-commands must be a non-empty JSON object mapping judge_name -> command")
         panel_commands = {str(k): str(v) for k, v in raw_pc.items()}
-        panel = list(panel_commands.keys())
+        if args.panel:
+            requested = [name.strip() for name in args.panel.split(",") if name.strip()]
+            unknown = [name for name in requested if name not in panel_commands]
+            if unknown:
+                raise SystemExit(f"Unknown judge in --panel (not in --panel-commands): {', '.join(unknown)}")
+            panel = requested
+        else:
+            panel = list(panel_commands.keys())
     else:
-        panel = [name.strip() for name in args.panel.split(",") if name.strip()]
+        raw_panel = args.panel if args.panel is not None else "claude,codex"
+        panel = [name.strip() for name in raw_panel.split(",") if name.strip()]
         if not panel:
             raise SystemExit(f"Empty --panel. Choose from: {', '.join(JUDGES)}")
         unknown = [name for name in panel if name not in JUDGES]
@@ -536,9 +653,14 @@ def main(argv=None):
         return
     if not args.candidate:
         raise SystemExit("--candidate is required unless --mode pairwise is used")
-    rubric_text = Path(args.rubric).read_text().strip()
+    rubric_path = Path(args.rubric)
+    if not rubric_path.is_file():
+        raise SystemExit(f"Missing --rubric file: {args.rubric}")
+    rubric_text = rubric_path.read_text().strip()
     weights, calibration = _calibrate_judges(panel, rubric_text, args.anchors, models, args.timeout, panel_commands=panel_commands)
     candidate, reference = files(args.candidate), files(args.reference)
+    if not candidate:
+        raise SystemExit("--candidate resolved to 0 files")
     if args.mode == "filmstrip":
         prompt = FILMSTRIP_PROMPT.format(
             rubric=rubric_text,
@@ -589,12 +711,13 @@ def main(argv=None):
         for iss in frame_issues:
             cat_tag = f"/{iss['category']}" if iss.get("category") else ""
             lines.append(f"- Frame {iss['frame']} [{iss['severity']}{cat_tag}] ({iss['x']}, {iss['y']}): {iss['text']}")
-    Path(args.notes).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.notes).write_text("\n".join(lines) + "\n")
+    if args.notes:
+        Path(args.notes).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.notes).write_text("\n".join(lines) + "\n")
     print("\n".join(lines[2:]), file=sys.stderr)
     if len(scores) < max(1, len(jobs) // 2 + 1):
         raise SystemExit(f"Only {len(scores)} of {len(jobs)} judges answered. No score.")
-    if args.anchors:
+    if calibration:
         valid_pairs = [(float(weights.get(name, 1.0)), score) for name, score, _ in results if score is not None]
         total_w = sum(w for w, _ in valid_pairs)
         median_score = (sum(w * s for w, s in valid_pairs) / total_w) if total_w > 0 else statistics.median(scores)

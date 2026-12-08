@@ -38,7 +38,7 @@ Shared files sit beside the kit folders:
 Run from the repository root. `KITS=.hill-climb/kits`.
 
 ```sh
-# list the five kits
+# list the six kits
 python3 "$KITS/preflight.py" list --json
 
 # preflight: baseline, known-bad controls, repeat noise, exit code
@@ -124,8 +124,9 @@ Packaged sample fixtures, as measured by `preflight.py preflight --kit <id>`:
 | correctness | 5 cases | 6 |
 | latency-cost | 29.0 ms | 7 |
 | retrieval | 1.0 MRR | 9 |
-| agent-outcomes | 3 tasks | 7 |
+| agent-outcomes | 3 tasks | 8 |
 | tuning | 11.8 ms validation | 8 visible + 2 final |
+| flow-ux | 8.8 / 10 | 9 |
 
 Custom project data passes the same preflight checks via `--data <dir>` when
 `<dir>` contains `kit.json` (`data.sample: false`), `cases.json`, and

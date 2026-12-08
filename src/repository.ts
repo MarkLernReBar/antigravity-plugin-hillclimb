@@ -142,6 +142,9 @@ function isSqliteBusyError(error: unknown): boolean {
 }
 
 export function openDatabase(dataDir = defaultDataDir()): DatabaseSync {
+  if (dataDir === ":memory:") {
+    return new DatabaseSync(":memory:");
+  }
   mkdirSync(dataDir, { recursive: true });
   const dbPath = join(dataDir, "hillclimb.db");
   const db = new DatabaseSync(dbPath, { timeout: 5000 });
@@ -771,7 +774,11 @@ export function createRepository(db: DatabaseSync) {
     return null;
   }
 
-  function resolveProjectId(override?: string | null, directory?: string | null): string {
+  function resolveProjectId(
+    override?: string | null,
+    directory?: string | null,
+    opts?: { readOnly?: boolean },
+  ): string {
     if (override && override.trim() !== "") {
       const found = getProject(override.trim());
       return found ? found.id : override.trim();
@@ -780,6 +787,15 @@ export function createRepository(db: DatabaseSync) {
       const abs = resolve(directory.trim());
       const found = getProject(abs);
       if (found) return found.id;
+      if (opts?.readOnly) {
+        const slug =
+          basename(abs)
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, "-")
+            .replace(/^-+|-+$/g, "") || "project";
+        const taken = new Set([...listProjects().map((p) => p.id), ...treeProjects()]);
+        return taken.has(slug) ? `unregistered:${abs}` : slug;
+      }
       const registered = registerProject({ directory: abs });
       return registered.id;
     }

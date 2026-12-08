@@ -8,7 +8,7 @@ import type { LiveData } from "./view-props.js";
 import { number, redactSecrets } from "./state.js";
 import { clearScanCache } from "./repo-ops.js";
 import { applyCore } from "./tree.js";
-import { read as bridgeRead, recipe as bridgeRecipe, type BridgeRead } from "./search-bridge.js";
+import { read as bridgeRead, recipe as bridgeRecipe, validateRig, type BridgeRead } from "./search-bridge.js";
 import { rigSchema, type Rig } from "./rig.js";
 import { excludePath, hasIgnoreRule, joinPath, resolvePath, withIgnoreRule } from "./engine.js";
 
@@ -312,6 +312,7 @@ function redactRigForDisplay(rig: Rig): Rig {
       check: rig.check.map(redactSecrets),
       guard: rig.guard.map(redactSecrets),
       holdout: redactSecrets(rig.holdout),
+      ...(rig.val !== undefined ? { val: redactSecrets(rig.val) } : {}),
       lock: rig.lock.map(redactSecrets),
       ...(rig.score !== undefined ? { score: rig.score.map(redactSecrets) } : {}),
       ...(rig.preflight !== undefined ? { preflight: redactSecrets(rig.preflight) } : {}),
@@ -904,6 +905,11 @@ export function createRuntime(repo: Repository, overrides: RuntimeOptions = {}) 
       throw new RuntimeError("bad_rig", `That is not a rig the bridge can run: ${detail}`);
     }
     const rig: Rig = parsed.data;
+    try {
+      validateRig(outcome, rig);
+    } catch (error) {
+      throw new RuntimeError("bad_rig", `That is not a rig the bridge can run: ${message(error)}`);
+    }
     const body = rig.engine === "repo" && rig.scoreMode === undefined ? { ...rig, scoreMode: RIG_SCORE_MODE.numeric } : rig;
     const stamp = nowIso();
     writeRigStmt.run(projectId, key, version, rig.engine, JSON.stringify(body), stamp, stamp);

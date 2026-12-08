@@ -668,15 +668,15 @@
 }
 
 .pf-table th {
-  border-bottom: 1px solid var(--pf-line);
-  color: var(--pf-muted);
+  border-bottom: 1px solid var(--pf-line, var(--hc-line));
+  color: var(--pf-muted, var(--hc-muted));
   font-weight: 600;
   padding: 6px 8px;
   text-align: left;
 }
 
 .pf-table td {
-  border-bottom: 1px solid var(--pf-line);
+  border-bottom: 1px solid var(--pf-line, var(--hc-line));
   padding: 6px 8px;
   vertical-align: top;
 }

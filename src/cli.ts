@@ -1,13 +1,16 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createRepository, defaultDataDir, openDatabase, type Repository } from "./repository.js";
+import { createRepository, defaultDataDir, openDatabase, type Repository, type SearchHit } from "./repository.js";
 import { createRuntime } from "./runtime.js";
 import {
+  discoverRepository,
   ENGINE_COMMANDS,
+  forgeRepositoryClimb,
   formatSetupText,
   getClimbCard,
+  getClimbCompass,
   getClimbList,
   getClimbLog,
   getClimbNotes,
@@ -28,11 +31,15 @@ import { exportShareableReport, generateArtifactFromTemplate, type ArtifactTempl
 import { blueprintActions, listBlueprints, parseMarkdownImport } from "./templates.js";
 import { createAutomationEngine, ingestAlert } from "./hooks.js";
 import { createTelemetryStore } from "./telemetry-store.js";
+import { createAutoTracker } from "./auto-track.js";
 import { ingestProductionFailure } from "./production-feedback.js";
 import { startLoopbackServer } from "./http-server.js";
 import { HillClimbError } from "./errors.js";
 
 const BOOLEAN_FLAGS = new Set(["json", "apply", "help", "watch", "propose"]);
+const FREEFORM_VALUE_FLAGS = new Set([
+  "actual", "expected", "title", "message", "body", "query", "input", "source", "trace", "why",
+]);
 
 export function parseArgs(argv: string[]) {
   const positionals: string[] = [];
@@ -53,7 +60,7 @@ export function parseArgs(argv: string[]) {
           options[key] = true;
         } else {
           const next = argv[i + 1];
-          if (next !== undefined && !next.startsWith("--") && next !== "-h") {
+          if (next !== undefined && (FREEFORM_VALUE_FLAGS.has(key) || (!next.startsWith("--") && next !== "-h"))) {
             options[key] = next;
             i++;
           } else {
@@ -66,6 +73,9 @@ export function parseArgs(argv: string[]) {
     } else {
       positionals.push(token);
     }
+  }
+  if (options.dir === undefined && typeof options.directory === "string") {
+    options.dir = options.directory;
   }
   return { positionals, options };
 }
@@ -96,6 +106,9 @@ Repo engine commands (reads disk without running checks):
   hillclimb notes [--name <climb>] [--dir <repo>]
   hillclimb verdict [--name <climb>] [--dir <repo>]
   hillclimb engine [--dir <repo>] [--json]
+  hillclimb discover [--dir <repo>] [--json]
+  hillclimb forge <name> [--kind auto|code|perf|agent|prompt|rag|api|ui] [--dataset <file>] [--group-key <field>] [--candidate <cmd>] [--goal <text>] [--vault <dir>] [--apply] [--dir <repo>] [--json]
+  hillclimb next [--name <climb>] [--dir <repo>] [--json]
 
 Contract tree commands:
   hillclimb projects [--register <dir>] [--name <label>] [--id <id>]
@@ -103,13 +116,14 @@ Contract tree commands:
   hillclimb act '<json>' [--project <id>]
   hillclimb lint [--project <id>]
   hillclimb sync [--project <id>] [--dir <repo>] [--watch]
-  hillclimb search <query> [--project <id>] [--limit N] [--json]
-  hillclimb insights [--project <id>] [--days 30] [--track main] [--json]
+  hillclimb search <query> [--project <id>] [--type <kind>] [--limit N] [--json]
+  hillclimb insights [--project <id>] [--dir <repo>] [--days 30] [--track main] [--query <text>] [--json]
+  hillclimb artifact [list|get|generate|save|delete] [--id <id>] [--template <id>] [--title <t>] [--body <b>] [--folder <f>] [--project <id>] [--apply] [--json]
   hillclimb export [--project <id>] [--format html|markdown] [--release <name>] [--out <file>]
   hillclimb import [--blueprint <id> | --file <md>] [--project <id>] [--propose] [--apply]
   hillclimb ingest-alert --key <K> --message <msg> --source <src> [--severity error|warning|info] [--project <id>]
-  hillclimb ingest-failure --outcome <K> --trace <id> --title <t> --expected <e> --actual <a> [--input '<json>'] [--source <src>] [--project <id>]
-  hillclimb memory [query] [--project <id>] [--json]
+  hillclimb ingest-failure --outcome <K> --trace <id> --title <t> --expected <e> --actual <a> [--criteria C1,C2] [--severity error|warning|info] [--dir <repo>] [--input '<json>'] [--source <src>] [--project <id>]
+  hillclimb memory [query] [--query <text>] [--project <id>] [--dir <repo>] [--json]
   hillclimb serve [--port 4318] [--token <secret>] [--data-dir <dir>]
 
 CI evidence & equal-budget studies:
@@ -341,7 +355,14 @@ async function main(): Promise<number> {
         if (!query) throw new HillClimbError("Pass a search query: hillclimb search <query>", { code: "missing_query" });
         const activeRepo = ensureRepo();
         const pid = str(options.project) || str(options.dir) ? activeRepo.resolveProjectId(str(options.project), str(options.dir)) : null;
-        const hits = activeRepo.search(pid, query, { limit: num(options.limit) ?? 25 });
+        const rawTypes = (str(options.type) ?? str(options.types))
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean) as SearchHit["entityType"][] | undefined;
+        const hits = activeRepo.search(pid, query, {
+          types: rawTypes && rawTypes.length > 0 ? rawTypes : undefined,
+          limit: num(options.limit) ?? 25,
+        });
         if (bool(options.json)) {
           console.log(JSON.stringify({ query, project: pid, hits }, null, 2));
         } else if (hits.length === 0) {
@@ -355,13 +376,20 @@ async function main(): Promise<number> {
       }
       case "insights": {
         const activeRepo = ensureRepo();
-        const project = activeRepo.resolveProjectId(str(options.project), str(options.dir));
-        const dir = str(options.dir) ?? activeRepo.getProject(project)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 50, includeNotes: false }) : null;
+        const inferredDir =
+          str(options.dir) ??
+          (!str(options.project) && existsSync(join(process.cwd(), ".hill-climb")) ? process.cwd() : undefined);
+        const project = activeRepo.resolveProjectId(str(options.project), inferredDir);
+        const dir = inferredDir ?? activeRepo.getProject(project)?.directory ?? null;
+        const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 50, includeNotes: false, bypassCache: true }) : null;
+        if (scanned) {
+          createAutoTracker(activeRepo).syncTelemetryAndMemory(project, scanned.climbs);
+        }
         const ins = computeInsights(activeRepo, project, {
           days: num(options.days) ?? 30,
           track: str(options.track) ?? "main",
           scannedClimbs: scanned,
+          memoryQuery: str(options.query),
         });
         console.log(JSON.stringify(ins, null, 2));
         return 0;
@@ -433,6 +461,59 @@ async function main(): Promise<number> {
       case "artifact": {
         const activeRepo = ensureRepo();
         const project = activeRepo.resolveProjectId(str(options.project), str(options.dir));
+        const validArtifactSubs = ["list", "get", "generate", "save", "delete"] as const;
+        const rawSub = positionals[0];
+        if (rawSub && !(validArtifactSubs as readonly string[]).includes(rawSub)) {
+          throw new HillClimbError(
+            `Unknown artifact subcommand ${JSON.stringify(rawSub)}. Use: ${validArtifactSubs.join(" | ")}.`,
+            { code: "invalid_artifact_subcommand" },
+          );
+        }
+        const sub = rawSub ?? "generate";
+        if (sub === "list") {
+          const artifacts = activeRepo.listArtifacts(project, str(options.folder));
+          if (bool(options.json)) {
+            console.log(JSON.stringify({ project, artifacts }, null, 2));
+          } else if (artifacts.length === 0) {
+            console.log("No artifacts saved.");
+          } else {
+            for (const a of artifacts) {
+              console.log(`${a.id}  [${a.folder}]  v${a.version}  ${a.title}`);
+            }
+          }
+          return 0;
+        }
+        if (sub === "get") {
+          const id = str(options.id) ?? positionals[1];
+          if (!id) throw new HillClimbError("Pass --id <artifact-id> or a positional artifact id.", { code: "missing_artifact_id" });
+          const found = activeRepo.getArtifact(project, id);
+          if (!found) throw new HillClimbError(`Artifact ${id} not found in project ${project}.`, { code: "artifact_not_found" });
+          console.log(bool(options.json) ? JSON.stringify(found, null, 2) : found.body);
+          return 0;
+        }
+        if (sub === "delete") {
+          const id = str(options.id) ?? positionals[1];
+          if (!id) throw new HillClimbError("Pass --id <artifact-id> or a positional artifact id.", { code: "missing_artifact_id" });
+          const deleted = activeRepo.deleteArtifact(project, id);
+          console.log(JSON.stringify({ project, id, deleted }, null, 2));
+          return deleted ? 0 : 1;
+        }
+        if (sub === "save") {
+          const title = str(options.title);
+          const body = str(options.body) ?? (str(options.file) ? readFileSync(resolve(str(options.file)!), "utf8") : undefined);
+          if (!title || !body) {
+            throw new HillClimbError("Pass --title <title> and --body <markdown> (or --file <path>).", { code: "missing_artifact_fields" });
+          }
+          const saved = activeRepo.saveArtifact(project, {
+            id: str(options.id),
+            title,
+            body,
+            folder: str(options.folder) ?? "General",
+            actor: "cli",
+          });
+          console.log(JSON.stringify(saved, null, 2));
+          return 0;
+        }
         const template = (str(options.template) ?? "weekly-update") as ArtifactTemplateId;
         const dir = str(options.dir) ?? activeRepo.getProject(project)?.directory ?? null;
         const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 25, includeNotes: false }) : null;
@@ -489,10 +570,12 @@ async function main(): Promise<number> {
                 "GET /api/v1/projects/:id/next",
                 "GET /api/v1/projects/:id/search?q=...",
                 "GET /api/v1/projects/:id/insights",
+                "GET /api/v1/projects/:id/memory?q=...",
                 "GET /api/v1/projects/:id/artifacts",
                 "GET /api/v1/projects/:id/export?format=html|markdown",
                 "POST /api/v1/projects/:id/act",
                 "POST /api/v1/projects/:id/alerts",
+                "POST /api/v1/projects/:id/failures",
                 "POST /api/v1/projects/:id/artifacts",
               ],
             },
@@ -579,15 +662,21 @@ async function main(): Promise<number> {
             parsedInput = rawInput;
           }
         }
+        const rawSev = str(options.severity);
+        const severity =
+          rawSev === "critical" || rawSev === "error" || rawSev === "warning" ? rawSev : undefined;
+        const rawCriteria = str(options.criteria) ?? str(options.criterion);
         const result = ingestProductionFailure(activeRepo, {
           project,
+          directory: str(options.dir),
           outcomeKey,
-          criterionIds: str(options.criteria)?.split(",").map((s) => s.trim()).filter(Boolean),
+          criterionIds: rawCriteria?.split(",").map((s) => s.trim()).filter(Boolean),
           traceId,
           title,
           input: parsedInput,
           expectedBehavior,
           actualError,
+          severity,
           source: str(options.source) ?? "cli:prod",
           track: str(options.track),
           actor: "cli",
@@ -600,7 +689,25 @@ async function main(): Promise<number> {
         const db = openDatabase(dataDir);
         try {
           const tempRepo = createRepository(db);
-          const project = str(options.project) === "*" ? "*" : tempRepo.resolveProjectId(str(options.project), str(options.dir));
+          const inferredDir =
+            str(options.dir) ??
+            (!str(options.project) && existsSync(join(process.cwd(), ".hill-climb")) ? process.cwd() : undefined);
+          const project =
+            str(options.project) === "*" ? "*" : tempRepo.resolveProjectId(str(options.project), inferredDir);
+          const tracker = createAutoTracker(tempRepo);
+          if (project === "*") {
+            for (const p of tempRepo.listProjects()) {
+              if (!p.directory) continue;
+              const scanned = scanProjectClimbs(p.directory, { rowLimit: 200, includeNotes: false, bypassCache: true });
+              tracker.syncTelemetryAndMemory(p.id, scanned.climbs);
+            }
+          } else {
+            const repoDir = inferredDir ?? tempRepo.getProject(project)?.directory ?? null;
+            if (repoDir) {
+              const scanned = scanProjectClimbs(repoDir, { rowLimit: 200, includeNotes: false, bypassCache: true });
+              tracker.syncTelemetryAndMemory(project, scanned.climbs);
+            }
+          }
           const store = createTelemetryStore(db);
           const entries = store.queryTransferMemory(project, positionals.join(" ") || str(options.query));
           if (bool(options.json)) {
@@ -617,6 +724,57 @@ async function main(): Promise<number> {
         } finally {
           db.close();
         }
+      }
+      case "discover": {
+        const dir = resolveRepoDirectory(str(options.dir));
+        const info = discoverRepository(dir);
+        if (bool(options.json)) {
+          console.log(JSON.stringify(info, null, 2));
+        } else {
+          console.log(`Repo: ${info.directory}`);
+          console.log(`Stack: ${info.languages.join(", ")} | Recommended: ${info.recommended_kind}`);
+          if (info.guards.length > 0) console.log(`Guards: ${info.guards.join(", ")}`);
+          for (const bp of info.blueprints) {
+            console.log(`  [${bp.id}] ${bp.title}\n    ${bp.command}`);
+          }
+        }
+        return 0;
+      }
+      case "forge": {
+        const dir = resolveRepoDirectory(str(options.dir));
+        const name = positionals[0] ?? str(options.name) ?? "climb-1";
+        const kindRaw = str(options.kind) ?? "auto";
+        const forged = forgeRepositoryClimb(dir, {
+          name,
+          kind: kindRaw as "auto" | "code" | "perf" | "agent" | "prompt" | "rag" | "api" | "ui",
+          goal: str(options.goal),
+          dataset: str(options.dataset),
+          groupKey: str(options["group-key"]),
+          candidate: str(options.candidate),
+          vault: str(options.vault),
+          apply: bool(options.apply),
+        });
+        if (bool(options.json)) {
+          console.log(JSON.stringify(forged, null, 2));
+        } else {
+          const sc = forged.split_counts;
+          console.log(`${forged.applied ? "Forged" : "Preview"} ${forged.name} (${forged.title})`);
+          console.log(`3-Split: dev=${sc.dev}, val=${sc.val}, holdout=${sc.holdout} (leaked_groups=${sc.leaked_groups})`);
+          console.log(`Init:\n  ${forged.init_command}`);
+        }
+        return 0;
+      }
+      case "next": {
+        const dir = resolveRepoDirectory(str(options.dir));
+        const compass = getClimbCompass(dir, str(options.name) ?? positionals[0]);
+        if (bool(options.json)) {
+          console.log(JSON.stringify(compass, null, 2));
+        } else {
+          console.log(`Compass [${compass.name}] ${compass.phase.toUpperCase()} -> ${compass.action}`);
+          console.log(compass.headline);
+          console.log(`Next: ${compass.next_command}`);
+        }
+        return 0;
       }
       case "study-report": {
         const res = await runStudyReport({

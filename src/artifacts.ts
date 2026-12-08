@@ -92,8 +92,12 @@ export function generateArtifactFromTemplate(
   const lines: string[] = [];
 
   const tplMeta = ARTIFACT_TEMPLATES.find((t) => t.id === opts.template);
-  const folder = opts.folder?.trim() || tplMeta?.folder || "General";
-  const title = opts.title?.trim() || `${tplMeta?.title ?? opts.template} — ${projName} (${today})`;
+  if (!tplMeta) {
+    const allowed = ARTIFACT_TEMPLATES.map((t) => t.id).join(", ");
+    throw new Error(`Unknown artifact template "${String(opts.template)}"; choose from: ${allowed}`);
+  }
+  const folder = opts.folder?.trim() || tplMeta.folder || "General";
+  const title = opts.title?.trim() || `${tplMeta.title} — ${projName} (${today})`;
 
   lines.push(`# ${title}`);
   lines.push("");

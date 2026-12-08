@@ -16,34 +16,43 @@ from hc import stats as hc_stats
 _REGEX_RE = re.compile(
     r"\b(?:re\.(?:compile|search|match|findall|fullmatch|sub|finditer)\s*\(|new\s+RegExp\s*\()"
 )
-_TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|specs?|fixtures?|__tests__)/|(?:_test|\.test|\.spec)\.", re.IGNORECASE)
+_TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|specs?|fixtures?|__tests__)/|(?:_test|\.test|\.spec)\.", re.I)
 _COMPILED_RE = re.compile(
     r"(?:^|/)(?:dist|build|out|\.next|vendor|node_modules)/|\.(?:min|bundle)\.(?:js|mjs|cjs|css)$|\.map$",
-    re.IGNORECASE,
+    re.I,
 )
 _ARCHIVE_FILE = "archive.json"
 
 
+def _norm_rel(path: str) -> str:
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
 def _is_locked_path(rel_path: str, locked: list[str]) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = _norm_rel(rel_path)
     for item in locked or []:
-        l_norm = item.replace("\\", "/").rstrip("/").lstrip("./")
-        if norm == l_norm or norm.startswith(l_norm + "/"):
+        l_norm = _norm_rel(item).rstrip("/")
+        if l_norm and (norm == l_norm or norm.startswith(l_norm + "/")):
             return True
     return False
 
 
 def _is_prod_file(rel_path: str, locked: list[str]) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
-    if not norm or norm.startswith((".hill-climb/", ".git/")):
+    norm = _norm_rel(rel_path)
+    if not norm or norm.startswith(".hill-climb/") or norm.startswith(".git/"):
         return False
     if _is_locked_path(norm, locked):
         return False
-    return not (_TEST_FILE_RE.search(norm) or _COMPILED_RE.search(norm))
+    if _TEST_FILE_RE.search(norm) or _COMPILED_RE.search(norm):
+        return False
+    return True
 
 
 def _git_output(args: list[str], cwd: Path, env: dict[str, str] | None = None, check: bool = True) -> str:
-    res = subprocess.run(["git", *args], cwd=str(cwd), env=env, capture_output=True, text=True, check=False)
+    res = subprocess.run(["git", *args], cwd=str(cwd), env=env, capture_output=True, text=True)
     if check and res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or res.stdout.strip() or f"git {' '.join(args)} failed")
     return res.stdout
@@ -91,7 +100,7 @@ def measure_complexity(
     for rel in files:
         text = ""
         if git_ref:
-            res = subprocess.run(["git", "show", f"{git_ref}:{rel}"], cwd=str(root), capture_output=True, check=False)
+            res = subprocess.run(["git", "show", f"{git_ref}:{rel}"], cwd=str(root), capture_output=True)
             if res.returncode != 0 or len(res.stdout) > 2_000_000:
                 continue
             text = res.stdout.decode("utf-8", errors="replace")
@@ -127,15 +136,31 @@ def complexity_bucket(lines: int) -> str:
     return "xlarge"
 
 
-def describe_niche(complexity: dict[str, int], output_text: str = "") -> tuple[str, dict[str, Any]]:
+def describe_niche(
+    complexity: dict[str, int],
+    output_text: str = "",
+    direction: str = "max",
+) -> tuple[str, dict[str, Any]]:
     """Compute a deterministic MAP-Elites behavioral niche key from complexity & pass profile."""
     bucket = complexity_bucket(int(complexity.get("lines", 0)))
     case_scores = hc_stats.parse_case_scores(output_text or "")
     pass_sig = None
     if len(case_scores) >= 2:
         # Distinguish behavioral regimes when multiple cases exist with mixed pass/fail profiles.
-        passed_names = sorted(k for k, v in case_scores.items() if v > 0)
-        failed_names = sorted(k for k, v in case_scores.items() if v <= 0)
+        if direction == "min":
+            vals = list(case_scores.values())
+            if any(v <= 0 for v in vals) and any(v > 0 for v in vals):
+                passed_names = sorted(k for k, v in case_scores.items() if v <= 0)
+                failed_names = sorted(k for k, v in case_scores.items() if v > 0)
+            elif max(vals) - min(vals) > 1e-9:
+                mid = (min(vals) + max(vals)) / 2.0
+                passed_names = sorted(k for k, v in case_scores.items() if v <= mid)
+                failed_names = sorted(k for k, v in case_scores.items() if v > mid)
+            else:
+                passed_names, failed_names = [], []
+        else:
+            passed_names = sorted(k for k, v in case_scores.items() if v > 0)
+            failed_names = sorted(k for k, v in case_scores.items() if v <= 0)
         if passed_names and failed_names:
             digest = hashlib.sha1(",".join(passed_names).encode("utf-8")).hexdigest()[:6]
             pass_sig = f"{len(passed_names)}of{len(case_scores)}-{digest}"
@@ -220,9 +245,9 @@ def record_archive_candidate(
         git_ref="HEAD" if from_head else None,
         start_commit=start_commit,
     )
-    cell_key, desc = describe_niche(comp, output_text)
-    existing = cells.get(cell_key)
     direction = card.get("direction") or "max"
+    cell_key, desc = describe_niche(comp, output_text, direction=direction)
+    existing = cells.get(cell_key)
     should_store = existing is None or _score_is_better(score, float(existing.get("score", 0.0)), direction)
     if not should_store:
         return {"stored": False, "cell": cell_key, "total_cells": len(cells)}
@@ -258,7 +283,7 @@ def measure_diff_complexity(root: Path, locked: list[str] | None = None) -> tupl
     before = {"files": len(prod), "lines": 0, "nonblank_lines": 0, "regexes": 0}
     after = {"files": len(prod), "lines": 0, "nonblank_lines": 0, "regexes": 0}
     for rel in prod:
-        res = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=str(root), capture_output=True, check=False)
+        res = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=str(root), capture_output=True)
         if res.returncode == 0 and len(res.stdout) <= 2_000_000:
             b_txt = res.stdout.decode("utf-8", errors="replace")
             b_lines = b_txt.splitlines()

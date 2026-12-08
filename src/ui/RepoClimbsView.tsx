@@ -1,4 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  ClimbCompassResult,
+  ForgeClimbResult,
+  RepoDiscoveryResult,
+  ScannedCacheStats,
+  ScannedSliceSummary,
+} from "../repo-ops.js";
+import { TrajectoryChart } from "./TrajectoryChart.js";
+import { MissionForge } from "./MissionForge.js";
 
 export interface ScannedClimbRow {
   kind: string;
@@ -18,6 +27,42 @@ export interface ScannedClimbRow {
   skeptic?: string | null;
   prevScore?: number | null;
   visible?: number | null;
+  statTest?: {
+    method?: string;
+    pValue?: number | null;
+    alpha?: number | null;
+    sufficient?: boolean;
+    significant?: boolean;
+    n?: number | null;
+    ciLow?: number | null;
+    ciHigh?: number | null;
+  } | null;
+  earlyStopped?: boolean;
+  runsSaved?: number | null;
+  simpler?: boolean;
+  complexityDelta?: { lines: number; regexes: number } | null;
+  archiveCell?: string | null;
+  thresholdoutTriggered?: boolean | null;
+  values?: Record<string, number> | null;
+  hypervolume?: number | null;
+}
+
+export interface ClimbSteerRequest {
+  climbName: string;
+  directory: string;
+  action:
+    | "pareto_select"
+    | "archive_checkout"
+    | "race_graft"
+    | "race_promote"
+    | "race_run"
+    | "ablate"
+    | "attest"
+    | "verify_invariants"
+    | "preflight_adversarial"
+    | "check_invariance";
+  target?: string;
+  secondary?: string;
 }
 
 export interface ScannedClimbRunning {
@@ -186,8 +231,16 @@ export interface ScannedClimb {
   paretoFront?: ScannedParetoFront | null;
   archiveSummary?: ScannedArchiveSummary | null;
   telemetrySummary?: ScannedTelemetrySummary | null;
+  cacheStats?: ScannedCacheStats | null;
+  sliceSummary?: ScannedSliceSummary | null;
   vaultStatus?: ScannedVaultStatus | null;
   attestation?: ScannedAttestationSummary | null;
+  statTest?: string | null;
+  alpha?: number | null;
+  raceEarlyStop?: boolean;
+  autoMinGain?: boolean;
+  preferSimpler?: boolean;
+  objectives?: Array<{ name: string; direction: "min" | "max" }> | null;
   hasBestOutput?: boolean;
   hasLastOutput?: boolean;
 }
@@ -518,14 +571,21 @@ function ParallelRaceTrack({
   climb,
   selectedSource,
   onSelectSource,
+  onSteerClimb,
 }: {
   climb: ScannedClimb;
   selectedSource: string;
   onSelectSource: (source: string) => void;
+  onSteerClimb?: (req: ClimbSteerRequest) => Promise<{ ok: boolean; message: string }>;
 }) {
   const lanes = climb.raceLanes ?? [];
   const hasRunning = lanes.some((l) => l.status === "running");
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
+  const checkedLanes = lanes.filter((l) => l.status === "checked" || l.status === "winner");
+  const [graftA, setGraftA] = useState("");
+  const [graftB, setGraftB] = useState("");
+  const [graftBusy, setGraftBusy] = useState(false);
+  const [graftMsg, setGraftMsg] = useState<{ ok: boolean; text: string } | null>(null);
   useEffect(() => {
     if (!hasRunning) return;
     const id = window.setInterval(() => setNowSec(Date.now() / 1000), 1000);
@@ -538,6 +598,31 @@ function ParallelRaceTrack({
   const winnerCount = lanes.filter((l) => l.beatsBest && l.status !== "promoted").length;
   const phases = lanePhases(climb);
   const isMin = climb.direction === "min";
+  const laneA = graftA && checkedLanes.some((l) => l.lane === graftA) ? graftA : checkedLanes[0]?.lane ?? "";
+  const laneB =
+    graftB && graftB !== laneA && checkedLanes.some((l) => l.lane === graftB)
+      ? graftB
+      : checkedLanes.find((l) => l.lane !== laneA)?.lane ?? "";
+
+  const handleGraft = async () => {
+    if (!onSteerClimb || !laneA || !laneB || laneA === laneB) return;
+    setGraftBusy(true);
+    setGraftMsg(null);
+    try {
+      const res = await onSteerClimb({
+        climbName: climb.name,
+        directory: climb.directory,
+        action: "race_graft",
+        target: laneA,
+        secondary: laneB,
+      });
+      setGraftMsg({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setGraftMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setGraftBusy(false);
+    }
+  };
 
   return (
     <section className="cl-race-wrap" aria-label="Parallel Race Track">
@@ -562,6 +647,36 @@ function ParallelRaceTrack({
           </span>
         ) : null}
       </div>
+
+      {checkedLanes.length >= 2 ? (
+        <div className="cl-small" style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", marginBottom: 8 }}>
+          <span className="cl-muted">Graft lanes:</span>
+          <select aria-label="Graft lane A" value={laneA} onChange={(e) => setGraftA(e.target.value)}>
+            {checkedLanes.map((l) => (
+              <option key={l.lane} value={l.lane}>{l.lane}</option>
+            ))}
+          </select>
+          <span className="cl-muted">+</span>
+          <select aria-label="Graft lane B" value={laneB} onChange={(e) => setGraftB(e.target.value)}>
+            {checkedLanes.map((l) => (
+              <option key={l.lane} value={l.lane}>{l.lane}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="hill-action-btn"
+            disabled={!onSteerClimb || graftBusy || !laneA || !laneB || laneA === laneB}
+            onClick={() => void handleGraft()}
+          >
+            {graftBusy ? "Grafting…" : "Graft lanes"}
+          </button>
+          {graftMsg ? (
+            <span className={graftMsg.ok ? "cl-split-delta-ok" : "cl-split-delta-warn"} role="status">
+              {graftMsg.text}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="cl-race-grid">
         {lanes.map((lane) => {
@@ -600,14 +715,23 @@ function ParallelRaceTrack({
                     : { label: "READY", tone: "prep" };
 
           return (
-            <button
+            <div
               key={lane.lane}
-              type="button"
               className={`cl-lane-card${isWinner ? " is-winner" : ""}${isRunning ? " is-running" : ""}${isSelected ? " is-selected" : ""}`}
               onClick={() => onSelectSource(lane.lane)}
             >
               <div className="cl-lane-top">
-                <span className="cl-lane-name">{lane.lane}</span>
+                <button
+                  type="button"
+                  className="cl-lane-select"
+                  aria-pressed={isSelected}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectSource(lane.lane);
+                  }}
+                >
+                  <span className="cl-lane-name">{lane.lane}</span>
+                </button>
                 <span className={`cl-pill cl-pill-${pill.tone}`}>
                   {isRunning ? <i className="cl-pulse" /> : null}
                   {pill.label}
@@ -683,14 +807,38 @@ function ParallelRaceTrack({
               <div className="cl-lane-foot">
                 <span>
                   {lane.diffLines !== null
-                    ? `${lane.diffLines} line${lane.diffLines === 1 ? "" : "s"}${lane.files.length > 0 ? ` · ${lane.files.length} file${lane.files.length === 1 ? "" : "s"}` : ""}`
+                    ? `${lane.diffLines} line${lane.diffLines === 1 ? "" : "s"}${(lane.files?.length ?? 0) > 0 ? ` · ${lane.files.length} file${lane.files.length === 1 ? "" : "s"}` : ""}`
                     : isRunning && lane.pid
                       ? `PID ${lane.pid}`
-                      : lane.files.length > 0
+                      : (lane.files?.length ?? 0) > 0
                         ? `${lane.files.length} file${lane.files.length === 1 ? "" : "s"}`
                         : "worktree isolated"}
                 </span>
-                <span>
+                <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                  {lane.beatsBest && lane.status !== "promoted" && !isRunning ? (
+                    <button
+                      type="button"
+                      className="hill-action-btn"
+                      disabled={!onSteerClimb || graftBusy}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!onSteerClimb || graftBusy) return;
+                        setGraftBusy(true);
+                        setGraftMsg(null);
+                        void onSteerClimb({
+                          climbName: climb.name,
+                          directory: climb.directory,
+                          action: "race_promote",
+                          target: lane.lane,
+                        })
+                          .then((res) => setGraftMsg({ ok: res.ok, text: res.message }))
+                          .catch((err) => setGraftMsg({ ok: false, text: err instanceof Error ? err.message : String(err) }))
+                          .finally(() => setGraftBusy(false));
+                      }}
+                    >
+                      Promote
+                    </button>
+                  ) : null}
                   {lane.seconds !== null
                     ? fmtDuration(lane.seconds)
                     : isRunning && liveElapsed !== null
@@ -698,7 +846,7 @@ function ParallelRaceTrack({
                       : ""}
                 </span>
               </div>
-            </button>
+            </div>
           );
         })}
       </div>
@@ -833,49 +981,159 @@ interface HealthItem {
   tone: "ok" | "warn" | "bad" | "info" | "muted";
 }
 
-function SotaInsightsPanel({ climb }: { climb: ScannedClimb }) {
+function SotaInsightsPanel({
+  climb,
+  onSteerClimb,
+}: {
+  climb: ScannedClimb;
+  onSteerClimb?: (req: ClimbSteerRequest) => Promise<{ ok: boolean; message: string }>;
+}) {
   const pf = climb.paretoFront;
   const arch = climb.archiveSummary;
   const tel = climb.telemetrySummary;
   const vault = climb.vaultStatus;
   const att = climb.attestation;
-  if (!pf && !arch && !tel && !vault && !att) return null;
+  const [xAxisIdx, setXAxisIdx] = useState(0);
+  const [yAxisIdx, setYAxisIdx] = useState(1);
+  const [steerBusy, setSteerBusy] = useState<string | null>(null);
+  const [steerNotice, setSteerNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showInvariance, setShowInvariance] = useState(false);
+  const [invCases, setInvCases] = useState("");
+  const [invCmd, setInvCmd] = useState(() => climb.check[0] ?? "");
+
+  if (!pf && !arch && !tel && !vault && !att && !onSteerClimb) return null;
+
+  const runSteer = async (key: string, req: ClimbSteerRequest) => {
+    if (!onSteerClimb) return;
+    setSteerBusy(key);
+    setSteerNotice(null);
+    try {
+      const res = await onSteerClimb(req);
+      setSteerNotice({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setSteerNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSteerBusy(null);
+    }
+  };
 
   const canPlot2D = Boolean(pf && pf.objectives.length >= 2 && pf.frontier.length >= 1);
   let svgPlot: React.ReactNode = null;
   if (canPlot2D && pf) {
-    const ox = pf.objectives[0]!;
-    const oy = pf.objectives[1]!;
+    const safeX = xAxisIdx < pf.objectives.length ? xAxisIdx : 0;
+    const safeY = yAxisIdx < pf.objectives.length && yAxisIdx !== safeX ? yAxisIdx : safeX === 0 ? 1 : 0;
+    const ox = pf.objectives[safeX]!;
+    const oy = pf.objectives[safeY]!;
     const xs = pf.frontier.map((p) => p.values[ox.name] ?? 0);
     const ys = pf.frontier.map((p) => p.values[oy.name] ?? 0);
     const minX = Math.min(...xs);
     const maxX = Math.max(...xs);
     const minY = Math.min(...ys);
     const maxY = Math.max(...ys);
-    const spanX = maxX - minX || 1;
-    const spanY = maxY - minY || 1;
-    const W = 280;
-    const H = 110;
-    const pad = 16;
+    const rawSpanX = maxX - minX;
+    const rawSpanY = maxY - minY;
+    const W = 320;
+    const H = 136;
+    const padL = 44;
+    const padR = 16;
+    const padT = 18;
+    const padB = 24;
+    const innerW = W - padL - padR;
+    const innerH = H - padT - padB;
+    const mapX = (v: number) => (rawSpanX === 0 ? padL + innerW / 2 : padL + ((v - minX) / rawSpanX) * innerW);
+    const mapY = (v: number) => (rawSpanY === 0 ? padT + innerH / 2 : padT + innerH - ((v - minY) / rawSpanY) * innerH);
     const pts = pf.frontier
       .map((p) => ({
         step: p.step,
         xVal: p.values[ox.name] ?? 0,
         yVal: p.values[oy.name] ?? 0,
-        cx: pad + (((p.values[ox.name] ?? 0) - minX) / spanX) * (W - 2 * pad),
-        cy: H - pad - (((p.values[oy.name] ?? 0) - minY) / spanY) * (H - 2 * pad),
+        cx: mapX(p.values[ox.name] ?? 0),
+        cy: mapY(p.values[oy.name] ?? 0),
       }))
       .sort((a, b) => a.cx - b.cx);
     const linePath = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p.cx.toFixed(1)},${p.cy.toFixed(1)}`).join(" ");
+    const optX = ox.direction === "max" ? W - padR - 4 : padL + 4;
+    const optY = oy.direction === "max" ? padT + 10 : H - padB - 4;
+    const optAnchor = ox.direction === "max" ? "end" : "start";
     svgPlot = (
       <div style={{ marginTop: 6 }}>
+        <div className="cl-small" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span className="cl-muted">X</span>
+            <select
+              aria-label="Pareto X objective"
+              value={safeX}
+              onChange={(e) => {
+                const nextX = Number(e.target.value);
+                if (nextX === safeY) setYAxisIdx(safeX);
+                setXAxisIdx(nextX);
+              }}
+            >
+              {pf.objectives.map((o, idx) => (
+                <option key={o.name} value={idx}>{o.name} ({o.direction})</option>
+              ))}
+            </select>
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span className="cl-muted">Y</span>
+            <select
+              aria-label="Pareto Y objective"
+              value={safeY}
+              onChange={(e) => {
+                const nextY = Number(e.target.value);
+                if (nextY === safeX) setXAxisIdx(safeY);
+                setYAxisIdx(nextY);
+              }}
+            >
+              {pf.objectives.map((o, idx) => (
+                <option key={o.name} value={idx}>{o.name} ({o.direction})</option>
+              ))}
+            </select>
+          </label>
+          {pf.objectives.length > 2 ? (
+            <span className="cl-muted">{pf.objectives.length}D projection (2D line omitted)</span>
+          ) : null}
+        </div>
         <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} role="img" aria-label="Pareto frontier scatter">
-          <line x1={pad} y1={H - pad} x2={W - pad} y2={H - pad} stroke="currentColor" strokeOpacity={0.2} />
-          <line x1={pad} y1={pad} x2={pad} y2={H - pad} stroke="currentColor" strokeOpacity={0.2} />
-          {pts.length >= 2 ? <path d={linePath} fill="none" stroke="var(--hc-accent, #4f8cff)" strokeWidth={1.75} /> : null}
+          <rect x={padL} y={padT} width={innerW} height={innerH} rx={4} fill="none" stroke="currentColor" strokeOpacity={0.12} />
+          <line x1={padL} y1={H - padB} x2={W - padR} y2={H - padB} stroke="currentColor" strokeOpacity={0.25} />
+          <line x1={padL} y1={padT} x2={padL} y2={H - padB} stroke="currentColor" strokeOpacity={0.25} />
+          {rawSpanY === 0 ? (
+            <text className="cl-axis" x={padL - 5} y={padT + innerH / 2 + 3} textAnchor="end" fontSize={9}>{fmtNum(minY)}</text>
+          ) : (
+            <>
+              <text className="cl-axis" x={padL - 5} y={padT + 8} textAnchor="end" fontSize={9}>{fmtNum(maxY)}</text>
+              <text className="cl-axis" x={padL - 5} y={H - padB} textAnchor="end" fontSize={9}>{fmtNum(minY)}</text>
+            </>
+          )}
+          {rawSpanX === 0 ? (
+            <text className="cl-axis" x={padL + innerW / 2} y={H - 8} textAnchor="middle" fontSize={9}>{fmtNum(minX)}</text>
+          ) : (
+            <>
+              <text className="cl-axis" x={padL} y={H - 8} textAnchor="start" fontSize={9}>{fmtNum(minX)}</text>
+              <text className="cl-axis" x={W - padR} y={H - 8} textAnchor="end" fontSize={9}>{fmtNum(maxX)}</text>
+            </>
+          )}
+          <text className="cl-axis" x={optX} y={optY} textAnchor={optAnchor} fontSize={9}>★ optimal</text>
+          {pf.objectives.length === 2 && pts.length >= 2 ? (
+            <path d={linePath} fill="none" stroke="var(--cl-accent, #4f8cff)" strokeWidth={1.75} />
+          ) : null}
           {pts.map((p) => (
-            <g key={p.step}>
-              <circle cx={p.cx} cy={p.cy} r={4} fill="var(--hc-accent, #4f8cff)" />
+            <g
+              key={p.step}
+              style={{ cursor: onSteerClimb ? "pointer" : "default" }}
+              onClick={() => {
+                if (onSteerClimb && steerBusy === null) {
+                  void runSteer(`pareto:${p.step}`, {
+                    climbName: climb.name,
+                    directory: climb.directory,
+                    action: "pareto_select",
+                    target: String(p.step),
+                  });
+                }
+              }}
+            >
+              <circle cx={Number(p.cx.toFixed(1))} cy={Number(p.cy.toFixed(1))} r={4.5} fill="var(--cl-accent, #4f8cff)" />
               <title>{`step ${p.step}: ${ox.name}=${fmtNum(p.xVal)}, ${oy.name}=${fmtNum(p.yVal)}`}</title>
             </g>
           ))}
@@ -888,47 +1146,220 @@ function SotaInsightsPanel({ climb }: { climb: ScannedClimb }) {
     );
   }
 
+  const vaultTone = vault
+    ? vault.remaining === 0
+      ? "bad"
+      : vault.enabled || vault.thresholdout
+        ? "ok"
+        : "info"
+    : "muted";
+  const attTone = att ? (att.strictAuditClean ? "ok" : "warn") : "muted";
+  const telTone = tel ? (tel.flakyCases.length > 0 ? "warn" : "info") : "muted";
+
   return (
     <div className="cl-section">
       <div className="cl-section-label">Verification, Frontier &amp; Archive</div>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 6, alignItems: "center" }}>
         {vault ? (
-          <span className="hc-pill">
+          <span className={`cl-pill cl-pill-${vaultTone}`}>
             Vault{vault.enabled ? " isolated" : ""}{vault.budget !== null ? ` · budget ${vault.remaining ?? vault.budget}/${vault.budget}` : ""}
             {vault.thresholdout ? " · Thresholdout" : ""}
           </span>
         ) : null}
         {att ? (
-          <span className="hc-pill">
+          <span className={`cl-pill cl-pill-${attTone}`}>
             Attestation {att.strictAuditClean ? "signed/clean" : "signed/findings"}
             {att.commitSha ? ` (${att.commitSha.slice(0, 7)})` : ""}
           </span>
         ) : null}
         {tel ? (
-          <span className="hc-pill">
+          <span className={`cl-pill cl-pill-${telTone}`}>
             Telemetry: {tel.totalCases} cases
             {tel.flakyCases.length > 0 ? ` · ${tel.flakyCases.length} flaky` : ""}
             {tel.failureClusters.length > 0 ? ` · ${tel.failureClusters.length} clusters` : ""}
           </span>
         ) : null}
         {arch ? (
-          <span className="hc-pill">
+          <span className="cl-pill cl-pill-info">
             MAP-Elites: {arch.cellCount} niche{arch.cellCount === 1 ? "" : "s"}
           </span>
         ) : null}
+        <span style={{ marginLeft: "auto", display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="hill-action-btn"
+            disabled={!onSteerClimb || steerBusy !== null}
+            onClick={() =>
+              void runSteer("preflight", {
+                climbName: climb.name,
+                directory: climb.directory,
+                action: "preflight_adversarial",
+              })
+            }
+          >
+            {steerBusy === "preflight" ? "Testing…" : "Preflight Adversarial"}
+          </button>
+          <button
+            type="button"
+            className="hill-action-btn"
+            disabled={!onSteerClimb || steerBusy !== null}
+            onClick={() =>
+              void runSteer("attest", { climbName: climb.name, directory: climb.directory, action: "attest" })
+            }
+          >
+            {steerBusy === "attest" ? "Signing…" : "Sign Attestation"}
+          </button>
+          <button
+            type="button"
+            className="hill-action-btn"
+            disabled={!onSteerClimb || steerBusy !== null}
+            onClick={() =>
+              void runSteer("invariants", {
+                climbName: climb.name,
+                directory: climb.directory,
+                action: "verify_invariants",
+              })
+            }
+          >
+            {steerBusy === "invariants" ? "Checking…" : "Verify Invariants"}
+          </button>
+          <button
+            type="button"
+            className="hill-action-btn"
+            disabled={!onSteerClimb || steerBusy !== null}
+            aria-expanded={showInvariance}
+            onClick={() => setShowInvariance((v) => !v)}
+          >
+            {steerBusy === "invariance" ? "Testing…" : "Check Invariance"}
+          </button>
+        </span>
       </div>
+      {showInvariance ? (
+        <form
+          style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", margin: "6px 0" }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            const casesPath = invCases.trim();
+            const cmdStr = invCmd.trim();
+            if (!casesPath || !cmdStr) {
+              setSteerNotice({ ok: false, text: "Provide both a cases JSON path and candidate command." });
+              return;
+            }
+            void runSteer("invariance", {
+              climbName: climb.name,
+              directory: climb.directory,
+              action: "check_invariance",
+              target: casesPath,
+              secondary: cmdStr,
+            });
+          }}
+        >
+          <input
+            type="text"
+            aria-label="Invariance cases JSON path"
+            placeholder="cases.json (repo-relative)"
+            value={invCases}
+            onChange={(e) => setInvCases(e.target.value)}
+            style={{ flex: "1 1 160px", minWidth: 140 }}
+          />
+          <input
+            type="text"
+            aria-label="Invariance candidate command"
+            placeholder="candidate command"
+            value={invCmd}
+            onChange={(e) => setInvCmd(e.target.value)}
+            style={{ flex: "2 1 200px", minWidth: 160 }}
+          />
+          <button type="submit" className="hill-action-btn" disabled={!onSteerClimb || steerBusy !== null}>
+            {steerBusy === "invariance" ? "Running…" : "Run"}
+          </button>
+        </form>
+      ) : null}
+      {steerNotice ? (
+        <p className={`cl-small ${steerNotice.ok ? "cl-split-delta-ok" : "cl-split-delta-warn"}`} role="status" style={{ margin: "4px 0 6px" }}>
+          {steerNotice.text}
+        </p>
+      ) : null}
       {pf ? (
         <div style={{ marginTop: 6 }}>
           <div className="cl-small">
             <strong>Pareto Frontier</strong> ({pf.frontier.length} point{pf.frontier.length === 1 ? "" : "s"}, HV {fmtNum(pf.hypervolume)})
           </div>
           {svgPlot}
+          {pf.frontier.length > 0 ? (
+            <div style={{ overflowX: "auto", marginTop: 6 }}>
+              <table className="pf-table" aria-label="Pareto operating points" style={{ width: "100%", fontSize: 11.5 }}>
+                <thead>
+                  <tr>
+                    <th scope="col">Step</th>
+                    {pf.objectives.map((o) => (
+                      <th key={o.name} scope="col">{o.name} ({o.direction})</th>
+                    ))}
+                    <th scope="col">Idea</th>
+                    <th scope="col">Commit</th>
+                    <th scope="col">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pf.frontier.map((pt) => (
+                    <tr key={pt.step}>
+                      <td>#{pt.step}</td>
+                      {pf.objectives.map((o) => (
+                        <td key={o.name}>{fmtNum(pt.values[o.name])}</td>
+                      ))}
+                      <td>{pt.idea ?? "—"}</td>
+                      <td>{pt.commit ? <code>{pt.commit.slice(0, 7)}</code> : "—"}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="hill-action-btn"
+                          disabled={!onSteerClimb || steerBusy !== null}
+                          onClick={() =>
+                            void runSteer(`pareto:${pt.step}`, {
+                              climbName: climb.name,
+                              directory: climb.directory,
+                              action: "pareto_select",
+                              target: String(pt.step),
+                            })
+                          }
+                        >
+                          {steerBusy === `pareto:${pt.step}` ? "Selecting…" : "Select"}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
         </div>
       ) : null}
       {arch && arch.cells.length > 0 ? (
-        <div className="cl-small cl-muted" style={{ marginTop: 6 }}>
-          Archive niches:{" "}
-          {arch.cells.slice(0, 6).map((c) => `${c.cell}=${fmtNum(c.score)}${c.lines !== null ? ` (${c.lines}L)` : ""}`).join(" · ")}
+        <div className="cl-small" style={{ marginTop: 6, display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+          <span className="cl-muted">Archive niches:</span>
+          {arch.cells.slice(0, 8).map((c) => (
+            <span key={c.cell} className="cl-meta-chip" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <span>
+                {c.cell}={fmtNum(c.score)}{c.lines !== null ? ` (${c.lines}L)` : ""}
+              </span>
+              <button
+                type="button"
+                className="hc-link"
+                style={{ fontSize: 11 }}
+                disabled={!onSteerClimb || steerBusy !== null}
+                onClick={() =>
+                  void runSteer(`arch:${c.cell}`, {
+                    climbName: climb.name,
+                    directory: climb.directory,
+                    action: "archive_checkout",
+                    target: c.cell,
+                  })
+                }
+              >
+                {steerBusy === `arch:${c.cell}` ? "…" : "Checkout"}
+              </button>
+            </span>
+          ))}
         </div>
       ) : null}
       {tel && (tel.flakyCases.length > 0 || tel.failureClusters.length > 0) ? (
@@ -1018,11 +1449,17 @@ function HealthStrip({ climb }: { climb: ScannedClimb }) {
     typeof climb.holdoutTarget === "number" &&
     climb.holdoutTargetMet === false
   ) {
-    const latestH = holdouts.length > 0 ? fmtNum(holdouts[holdouts.length - 1]!.score) : "not yet run";
+    const staleN = climb.keptSinceHoldout ?? 0;
+    const latestH =
+      holdouts.length > 0
+        ? staleN > 0
+          ? `${fmtNum(holdouts[holdouts.length - 1]!.score)} (stale: ${staleN} kept step${staleN === 1 ? "" : "s"} since holdout)`
+          : fmtNum(holdouts[holdouts.length - 1]!.score)
+        : "not yet run";
     alerts.push({
       tone: "warn",
       tag: "Holdout bar",
-      text: `Selection bar met (${fmtNum(climb.best)}), but blind holdout (${latestH}) is still below holdout target ${fmtNum(climb.holdoutTarget)} — keep generalizing before claiming victory.`,
+      text: `Selection bar met (${fmtNum(climb.best)}), but blind holdout (${latestH}) has not freshly met holdout target ${fmtNum(climb.holdoutTarget)} — re-run holdout or keep generalizing before claiming victory.`,
     });
   }
   if (h?.overfitWarning) alerts.push({ tone: "bad", tag: "Overfit", text: h.overfitWarning });
@@ -1422,6 +1859,16 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
       diffMeta: string;
       skeptic: string | null;
       time: string;
+      devScore?: number | null;
+      valScore?: number | null;
+      statTest?: ScannedClimbRow["statTest"];
+      earlyStopped?: boolean;
+      runsSaved?: number | null;
+      simpler?: boolean;
+      complexityDelta?: { lines: number; regexes: number } | null;
+      archiveCell?: string | null;
+      thresholdoutTriggered?: boolean | null;
+      values?: Record<string, number> | null;
     }> = [];
     let stepNum = 0;
     for (const row of climb.rows) {
@@ -1443,6 +1890,9 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
           diffMeta: "",
           skeptic: null,
           time: relativeTime(row.time),
+          devScore: row.devScore ?? null,
+          valScore: row.valScore ?? null,
+          values: row.values ?? null,
         });
         continue;
       }
@@ -1480,6 +1930,15 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
           diffMeta,
           skeptic: null,
           time: relativeTime(row.time),
+          devScore: row.devScore ?? null,
+          valScore: row.valScore ?? null,
+          statTest: row.statTest ?? null,
+          earlyStopped: row.earlyStopped === true,
+          runsSaved: row.runsSaved ?? null,
+          simpler: row.simpler === true,
+          complexityDelta: row.complexityDelta ?? null,
+          archiveCell: row.archiveCell ?? null,
+          values: row.values ?? null,
         });
         continue;
       }
@@ -1508,6 +1967,10 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
           diffMeta: "",
           skeptic: null,
           time: relativeTime(row.time),
+          devScore: row.devScore ?? null,
+          valScore: row.valScore ?? null,
+          values: row.values ?? null,
+          thresholdoutTriggered: row.thresholdoutTriggered ?? null,
         });
         continue;
       }
@@ -1538,6 +2001,10 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
           diffMeta: "",
           skeptic: null,
           time: relativeTime(row.time),
+          devScore: row.devScore ?? null,
+          valScore: row.valScore ?? null,
+          values: row.values ?? null,
+          thresholdoutTriggered: row.thresholdoutTriggered ?? null,
         });
         continue;
       }
@@ -1622,10 +2089,66 @@ function StepTimeline({ climb }: { climb: ScannedClimb }) {
               <div className="cl-event-head">
                 <span className={`cl-pill cl-pill-${e.tone}`}>{e.badge}</span>
                 {e.skeptic ? <span className="cl-pill cl-pill-ok">Skeptic-audited</span> : null}
+                {e.simpler ? (
+                  <span className="cl-pill cl-pill-ok">
+                    Simpler
+                    {e.complexityDelta
+                      ? ` (${e.complexityDelta.lines >= 0 ? `+${e.complexityDelta.lines}` : e.complexityDelta.lines}L${
+                          e.complexityDelta.regexes !== 0
+                            ? `, ${e.complexityDelta.regexes >= 0 ? `+${e.complexityDelta.regexes}` : e.complexityDelta.regexes} regex`
+                            : ""
+                        })`
+                      : ""}
+                  </span>
+                ) : null}
+                {e.statTest ? (
+                  <span
+                    className={`cl-pill ${
+                      e.statTest.sufficient === false
+                        ? "cl-pill-muted"
+                        : e.statTest.significant
+                          ? "cl-pill-ok"
+                          : "cl-pill-warn"
+                    }`}
+                  >
+                    {e.statTest.method ?? "stat"}
+                    {e.statTest.sufficient === false
+                      ? ` insufficient (n=${e.statTest.n ?? 0})`
+                      : `${typeof e.statTest.pValue === "number" ? ` p=${fmtNum(e.statTest.pValue)}` : ""}${
+                          typeof e.statTest.ciLow === "number" && typeof e.statTest.ciHigh === "number"
+                            ? ` [${fmtNum(e.statTest.ciLow)}, ${fmtNum(e.statTest.ciHigh)}]`
+                            : ""
+                        }${typeof e.statTest.n === "number" ? ` (n=${e.statTest.n})` : ""}`}
+                  </span>
+                ) : null}
+                {e.thresholdoutTriggered ? <span className="cl-pill cl-pill-info">Thresholdout DP</span> : null}
                 <span className="cl-event-score">
                   {e.score !== null ? <strong>{fmtNum(e.score)}</strong> : null}
                   {e.delta ? <span className="cl-delta"> ({e.delta})</span> : null}
                 </span>
+                {typeof e.devScore === "number" || typeof e.valScore === "number" ? (
+                  <span className="cl-meta-chip">
+                    {typeof e.devScore === "number" ? `dev ${fmtNum(e.devScore)}` : ""}
+                    {typeof e.devScore === "number" && typeof e.valScore === "number" ? " / " : ""}
+                    {typeof e.valScore === "number" ? `val ${fmtNum(e.valScore)}` : ""}
+                  </span>
+                ) : null}
+                {e.earlyStopped ? (
+                  <span className="cl-meta-chip">
+                    Early-stopped
+                    {typeof e.runsSaved === "number" && e.runsSaved > 0
+                      ? ` · saved ${e.runsSaved} run${e.runsSaved === 1 ? "" : "s"}`
+                      : ""}
+                  </span>
+                ) : null}
+                {e.archiveCell ? <span className="cl-meta-chip">Archive: {e.archiveCell}</span> : null}
+                {e.values && Object.keys(e.values).length > 0 ? (
+                  <span className="cl-meta-chip">
+                    {Object.entries(e.values)
+                      .map(([k, v]) => `${k}=${fmtNum(v)}`)
+                      .join(" · ")}
+                  </span>
+                ) : null}
                 {e.duration ? <span className="cl-meta-chip">{e.duration}</span> : null}
                 {e.diffMeta ? <span className="cl-meta-chip">{e.diffMeta}</span> : null}
                 {e.time ? <span className="cl-muted cl-event-time">{e.time}</span> : null}
@@ -1724,6 +2247,189 @@ function buildClimbContextMarkdown(climb: ScannedClimb): string {
   return lines.join("\n");
 }
 
+function MissionCompassHero({
+  climb,
+  onLoadCompass,
+  onSteerClimb,
+}: {
+  climb: ScannedClimb;
+  onLoadCompass?: (climbName: string, directory?: string) => Promise<ClimbCompassResult>;
+  onSteerClimb?: (req: ClimbSteerRequest) => Promise<{ ok: boolean; message: string }>;
+}) {
+  const [compass, setCompass] = useState<ClimbCompassResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+
+  useEffect(() => {
+    setCompass(null);
+    setActionMsg(null);
+  }, [climb.id]);
+
+  const refreshCompass = async () => {
+    if (!onLoadCompass) return;
+    setLoading(true);
+    setActionMsg(null);
+    try {
+      const res = await onLoadCompass(climb.name, climb.directory);
+      setCompass(res);
+    } catch (err) {
+      setActionMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const triggerSteer = async (action: "ablate" | "race_run") => {
+    if (!onSteerClimb) return;
+    setBusyAction(action);
+    setActionMsg(null);
+    try {
+      const res = await onSteerClimb({
+        climbName: climb.name,
+        directory: climb.directory,
+        action,
+      });
+      setActionMsg({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setActionMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const st = statusOf(climb.verdict, climb);
+  const cache = climb.cacheStats;
+  const sliceSum = climb.sliceSummary;
+  const worstSlice = compass?.worst_slice
+    ? {
+        slice: compass.worst_slice.slice,
+        passRate: compass.worst_slice.pass_rate,
+        cases: compass.worst_slice.cases,
+      }
+    : sliceSum?.worstSlice ?? null;
+  const topStage = compass?.stage_bottlenecks?.[0]
+    ? {
+        stage: compass.stage_bottlenecks[0].stage,
+        failedCases: compass.stage_bottlenecks[0].failed_cases,
+        share: compass.stage_bottlenecks[0].share,
+      }
+    : sliceSum?.topStageBottleneck ?? null;
+  const hasLanes = Boolean(climb.raceLanes && climb.raceLanes.length > 0);
+  const headline = compass?.headline ?? plainSummary(climb);
+  const phaseTag = compass ? `${compass.phase} · ${compass.action.replaceAll("_", " ")}` : st.label;
+
+  return (
+    <section className={`cl-compass cl-compass-${st.tone}`} aria-label="Mission Compass">
+      <div className="cl-compass-top">
+        <div className="cl-compass-badges">
+          <span className="cl-section-label">Mission Compass</span>
+          <span className={`cl-pill cl-pill-${st.tone}`}>{phaseTag}</span>
+          {cache && (cache.hits > 0 || cache.entries > 0) ? (
+            <span
+              className="cl-pill cl-pill-info"
+              title={`EvalCache: ${cache.entries} entries, ${cache.hits} hits / ${cache.misses} misses`}
+            >
+              Cache {cache.hits} hit{cache.hits === 1 ? "" : "s"}
+              {cache.secondsSaved > 0.05 ? ` · ${cache.secondsSaved.toFixed(1)}s saved` : ""}
+            </span>
+          ) : null}
+          {worstSlice ? (
+            <span
+              className={`cl-pill ${worstSlice.passRate < 0.7 ? "cl-pill-warn" : "cl-pill-muted"}`}
+              title={`Group-DRO worst slice (${worstSlice.cases} cases)`}
+            >
+              Worst slice: {worstSlice.slice} ({Math.round(worstSlice.passRate * 100)}%)
+            </span>
+          ) : null}
+          {topStage ? (
+            <span className="cl-pill cl-pill-warn" title="Stage where most failures originate">
+              Bottleneck: {topStage.stage} ({Math.round(topStage.share * 100)}%)
+            </span>
+          ) : null}
+        </div>
+        <div className="cl-compass-actions">
+          {onLoadCompass ? (
+            <button
+              type="button"
+              className="hill-action-btn"
+              disabled={loading || busyAction !== null}
+              onClick={() => void refreshCompass()}
+            >
+              {loading ? "Loading…" : compass ? "Refresh Compass" : "Load Next Action"}
+            </button>
+          ) : null}
+          {onSteerClimb ? (
+            <button
+              type="button"
+              className="hill-action-btn"
+              disabled={busyAction !== null}
+              title="Counterfactually revert each changed file in an isolated worktree to detect zero-gain bloat"
+              onClick={() => void triggerSteer("ablate")}
+            >
+              {busyAction === "ablate" ? "Ablating…" : "Ablate Bloat"}
+            </button>
+          ) : null}
+          {onSteerClimb && hasLanes ? (
+            <button
+              type="button"
+              className="hc-btn hc-btn-primary"
+              disabled={busyAction !== null}
+              title="Run all pending race lanes concurrently and auto-graft complementary winners"
+              onClick={() => void triggerSteer("race_run")}
+            >
+              {busyAction === "race_run" ? "Racing…" : "Run Parallel Race"}
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <p className="cl-compass-headline">{headline}</p>
+      {climb.goal ? (
+        <p className="cl-goal">
+          <strong>Goal:</strong> {climb.goal}
+        </p>
+      ) : null}
+
+      {compass?.next_command ? (
+        <div className="cl-compass-cmd">
+          <code>{compass.next_command}</code>
+          <button
+            type="button"
+            className="hill-action-btn"
+            onClick={() => {
+              if (typeof navigator !== "undefined" && navigator.clipboard) {
+                void navigator.clipboard.writeText(compass.next_command);
+                setCopiedCmd(true);
+                setTimeout(() => setCopiedCmd(false), 1500);
+              }
+            }}
+          >
+            {copiedCmd ? "Copied ✓" : "Copy"}
+          </button>
+        </div>
+      ) : null}
+
+      {compass && compass.dead_ends.length > 0 ? (
+        <p className="cl-small cl-muted" style={{ margin: 0 }}>
+          <strong>Dead ends to skip:</strong> {compass.dead_ends.slice(0, 3).join(" · ")}
+        </p>
+      ) : null}
+
+      {actionMsg ? (
+        <p
+          className={`cl-small ${actionMsg.ok ? "cl-split-delta-ok" : "cl-split-delta-warn"}`}
+          role="status"
+          style={{ margin: 0 }}
+        >
+          {actionMsg.text}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
 export function RepoClimbsView({
   payload,
   loading,
@@ -1735,6 +2441,12 @@ export function RepoClimbsView({
   attachedContextId,
   onAttachContext,
   onOpenFile,
+  onSteerClimb,
+  onDiscover,
+  onForge,
+  onLoadCompass,
+  initialSelectedClimbId,
+  openForgeNonce,
 }: {
   payload: RepoClimbsPayload | null;
   loading: boolean;
@@ -1746,13 +2458,36 @@ export function RepoClimbsView({
   attachedContextId?: string | null;
   onAttachContext?: (id: string, label: string, markdown: string) => Promise<void>;
   onOpenFile?: (filePath: string, baseDir?: string | null) => Promise<void>;
+  onSteerClimb?: (req: ClimbSteerRequest) => Promise<{ ok: boolean; message: string }>;
+  onDiscover?: () => Promise<RepoDiscoveryResult>;
+  onForge?: (opts: {
+    name: string;
+    kind: "auto" | "code" | "perf" | "agent" | "prompt" | "rag" | "api" | "ui";
+    goal?: string;
+    dataset?: string;
+    candidate?: string;
+    apply?: boolean;
+  }) => Promise<ForgeClimbResult>;
+  onLoadCompass?: (climbName: string, directory?: string) => Promise<ClimbCompassResult>;
+  initialSelectedClimbId?: string | null;
+  openForgeNonce?: number;
 }) {
   const [scope, setScope] = useState<"current" | "all">("current");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialSelectedClimbId ?? null);
   const [logSourceByClimb, setLogSourceByClimb] = useState<Record<string, string>>({});
   const [trackingId, setTrackingId] = useState<string | null>(null);
   const [togglingAuto, setTogglingAuto] = useState(false);
   const [upgradingEngine, setUpgradingEngine] = useState(false);
+  const [forgeOpen, setForgeOpen] = useState(false);
+  const [chartMode, setChartMode] = useState<"trajectory" | "attempts">("trajectory");
+
+  useEffect(() => {
+    if (initialSelectedClimbId) setSelectedId(initialSelectedClimbId);
+  }, [initialSelectedClimbId]);
+
+  useEffect(() => {
+    if (openForgeNonce && openForgeNonce > 0) setForgeOpen(true);
+  }, [openForgeNonce]);
 
   if (loading && !payload) {
     return <p className="cl-loading" role="status">Checking repository for active climbs…</p>;
@@ -1817,7 +2552,7 @@ export function RepoClimbsView({
               type="button"
               className={`cl-auto-toggle${payload.autoTrackClimbs !== false ? " is-on" : ""}`}
               disabled={togglingAuto}
-              title="Automatically track current climbs as Outcomes in the Outcomes tab"
+              title="Automatically track current climbs as Outcomes in the Goals tab"
               onClick={async () => {
                 setTogglingAuto(true);
                 try {
@@ -1839,11 +2574,33 @@ export function RepoClimbsView({
           ) : (
             <span className="cl-muted">Updates every 10s</span>
           )}
+          {onDiscover && onForge ? (
+            <button
+              type="button"
+              className="hc-btn hc-btn-primary"
+              aria-expanded={forgeOpen}
+              onClick={() => setForgeOpen((open) => !open)}
+            >
+              {forgeOpen ? "Hide Mission Forge" : "+ New climb"}
+            </button>
+          ) : null}
           <button type="button" className="hill-action-btn" onClick={onRefresh} disabled={loading}>
             {loading ? "Refreshing…" : "Refresh"}
           </button>
         </div>
       </div>
+
+      {forgeOpen && onDiscover && onForge ? (
+        <MissionForge
+          onDiscover={onDiscover}
+          onForge={async (opts) => {
+            const res = await onForge(opts);
+            if (opts.apply) onRefresh();
+            return res;
+          }}
+          onClose={() => setForgeOpen(false)}
+        />
+      ) : null}
 
       {payload.engineDrift === "diverged" || (payload.engineDrift === "missing" && payload.climbs.length > 0) ? (
         <div className="cl-engine-banner">
@@ -1879,13 +2636,24 @@ export function RepoClimbsView({
       ) : null}
 
       {visible.length === 0 ? (
-        <div className="cl-empty">
-          <h3>No climbs running yet</h3>
-          <p>
-            When an agent runs <code>climb.py</code> in this project or a swarm worktree, its live score trajectory and
-            every edit it tries will show up here.
-          </p>
-        </div>
+        onDiscover && onForge && !forgeOpen ? (
+          <MissionForge
+            onDiscover={onDiscover}
+            onForge={async (opts) => {
+              const res = await onForge(opts);
+              if (opts.apply) onRefresh();
+              return res;
+            }}
+          />
+        ) : (
+          <div className="cl-empty">
+            <h3>No climbs running yet</h3>
+            <p>
+              When an agent runs <code>climb.py</code> in this project or a swarm worktree, its live score trajectory and
+              every edit it tries will show up here.
+            </p>
+          </div>
+        )
       ) : (
         <>
           {visible.length > 1 ? (
@@ -2039,18 +2807,28 @@ export function RepoClimbsView({
                   <RunningBanner running={chosen.running} avgSeconds={chosen.avgCheckSeconds} />
                 ) : null}
 
-                <div className={`cl-summary cl-summary-${statusOf(chosen.verdict, chosen).tone}`}>
-                  <p>{plainSummary(chosen)}</p>
-                  {chosen.goal ? <p className="cl-goal"><strong>Goal:</strong> {chosen.goal}</p> : null}
-                </div>
+                {chosen.status === "active" ? (
+                  <MissionCompassHero
+                    climb={chosen}
+                    onLoadCompass={onLoadCompass}
+                    onSteerClimb={onSteerClimb}
+                  />
+                ) : (
+                  <div className={`cl-summary cl-summary-${statusOf(chosen.verdict, chosen).tone}`}>
+                    <p>{plainSummary(chosen)}</p>
+                    {chosen.goal ? <p className="cl-goal"><strong>Goal:</strong> {chosen.goal}</p> : null}
+                  </div>
+                )}
 
                 {chosen.status === "active" ? <SplitTelemetryStrip climb={chosen} /> : null}
 
                 {chosen.status === "active" ? (
                   <ParallelRaceTrack
+                    key={chosen.id}
                     climb={chosen}
                     selectedSource={chosenLogSource}
                     onSelectSource={setChosenLogSource}
+                    onSteerClimb={onSteerClimb}
                   />
                 ) : null}
 
@@ -2089,7 +2867,7 @@ export function RepoClimbsView({
                   <>
                     <HealthStrip climb={chosen} />
 
-                    <SotaInsightsPanel climb={chosen} />
+                    <SotaInsightsPanel key={chosen.id} climb={chosen} onSteerClimb={onSteerClimb} />
 
                     <div className="cl-stats">
                       <div className="cl-stat">
@@ -2164,7 +2942,39 @@ export function RepoClimbsView({
                       })()}
                     </div>
 
-                    <ScoreChart climb={chosen} />
+                    <div className="cl-chart-switch-row">
+                      <div className="cl-seg cl-seg-sm" role="tablist" aria-label="Chart view">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={chartMode === "trajectory"}
+                          className={chartMode === "trajectory" ? "is-active" : ""}
+                          onClick={() => setChartMode("trajectory")}
+                        >
+                          3-Split Trajectory
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={chartMode === "attempts"}
+                          className={chartMode === "attempts" ? "is-active" : ""}
+                          onClick={() => setChartMode("attempts")}
+                        >
+                          All Attempts &amp; Relocks
+                        </button>
+                      </div>
+                    </div>
+                    {chartMode === "trajectory" ? (
+                      <TrajectoryChart
+                        rows={chosen.rows}
+                        baseline={chosen.baseline}
+                        target={chosen.target}
+                        holdoutTarget={chosen.holdoutTarget}
+                        direction={chosen.direction}
+                      />
+                    ) : (
+                      <ScoreChart climb={chosen} />
+                    )}
                     <BreakdownCard climb={chosen} onOpenFile={onOpenFile} />
                     <StepTimeline key={chosen.id} climb={chosen} />
 
@@ -2234,6 +3044,49 @@ export function RepoClimbsView({
                         ) : null}
                         <dt>Direction</dt>
                         <dd>{chosen.direction === "min" ? "Lower is better" : "Higher is better"} ({chosen.scoreMode ?? "failure-count"})</dd>
+                        {chosen.objectives && chosen.objectives.length > 0 ? (
+                          <>
+                            <dt>Pareto objectives</dt>
+                            <dd>
+                              <code>{chosen.objectives.map((o) => `${o.name}:${o.direction}`).join(", ")}</code>
+                            </dd>
+                          </>
+                        ) : null}
+                        {chosen.statTest ? (
+                          <>
+                            <dt>Statistical test</dt>
+                            <dd>
+                              <code>{chosen.statTest}</code>
+                              {typeof chosen.alpha === "number" ? <span className="cl-muted"> (alpha {chosen.alpha})</span> : null}
+                            </dd>
+                          </>
+                        ) : null}
+                        {chosen.preferSimpler || chosen.raceEarlyStop || chosen.autoMinGain ? (
+                          <>
+                            <dt>Selection policies</dt>
+                            <dd>
+                              {[
+                                chosen.preferSimpler ? "prefer-simpler (parsimony)" : null,
+                                chosen.raceEarlyStop ? "race early-stop" : null,
+                                chosen.autoMinGain ? "auto min-gain" : null,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </dd>
+                          </>
+                        ) : null}
+                        {chosen.vaultStatus ? (
+                          <>
+                            <dt>Holdout vault</dt>
+                            <dd>
+                              {chosen.vaultStatus.enabled ? "Isolated vault" : "Local holdout"}
+                              {chosen.vaultStatus.budget !== null
+                                ? ` · budget ${chosen.vaultStatus.remaining ?? chosen.vaultStatus.budget}/${chosen.vaultStatus.budget}`
+                                : ""}
+                              {chosen.vaultStatus.thresholdout ? " · Thresholdout DP" : ""}
+                            </dd>
+                          </>
+                        ) : null}
                         <dt>Regression guards</dt>
                         <dd><code>{chosen.guards.join(" ; ") || "none"}</code></dd>
                         <dt>Holdout check</dt>

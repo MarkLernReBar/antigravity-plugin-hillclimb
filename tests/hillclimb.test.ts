@@ -10,7 +10,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { createRepository, openDatabase } from "../src/repository.js";
 import { conversationServiceGuardReason, createRuntime } from "../src/runtime.js";
 import { buildOutcomeContract, createAutoTracker } from "../src/auto-track.js";
-import { clearScanCache, getClimbCard, getClimbList, getClimbStatus, getClimbVerdict, installEngine, redactSecrets, scanProjectClimbs } from "../src/repo-ops.js";
+import { clearScanCache, discoverRepository, forgeRepositoryClimb, getClimbCard, getClimbCompass, getClimbList, getClimbStatus, getClimbVerdict, installEngine, redactSecrets, scanProjectClimbs } from "../src/repo-ops.js";
 import { parseBestBreakdown } from "../src/state.js";
 import { actionSchema } from "../src/actions.js";
 import { lintTree } from "../src/linter.js";
@@ -26,6 +26,7 @@ import { createTelemetryStore } from "../src/telemetry-store.js";
 import { ingestProductionFailure } from "../src/production-feedback.js";
 import { startLoopbackServer } from "../src/http-server.js";
 import { buildRig, draftForKit, emptyDraft, kitById, seedDraft, validateDraft } from "../src/ui/RigEditor.js";
+import { repoRigSchema } from "../src/rig.js";
 import { layoutTree, pendingProposedOutcomesByGoal } from "../src/ui/TreeView.js";
 import { readWorkspaceImageDataUri, scanDesignKit } from "../src/design-kit.js";
 import type { Outcome } from "../src/model.js";
@@ -5105,6 +5106,1285 @@ assert not ok2, "boolean receipt score must fail verification"
         assert.equal(redRaw.includes(secret), false, `Fixture leaked secret: ${secret}`);
       }
       db.close();
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("v0.14.0 interrogate & mixed-initiative regressions: live telemetry/memory sync, tree-bound PR attest, clean regressions, MO composition, promotable val graft, adversarial/kit invariance, post-relock stale holdout + 7/7 live invariants, judge pairwise, clean reuse, stat-test/F-Race, scale-norm audit, vault staging, CLI artifact CRUD, MCP surfaces, RigEditor/UI CSS & steer", async () => {
+    const work = tempDir("hc-v014-");
+    const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+    const verifyJs = join(PLUGIN_ROOT, "assets", "ci", "verify-attestation.mjs");
+    const invPy = join(PLUGIN_ROOT, "assets", "engine", "hc", "invariants.py");
+    const cliJs = join(PLUGIN_ROOT, "dist", "cli.mjs");
+    const mcpJs = join(PLUGIN_ROOT, "dist", "mcp-server.mjs");
+    const baseEnv = {
+      ...process.env,
+      PYTHONDONTWRITEBYTECODE: "1",
+      HILL_CLIMB_HOME: join(work, "hc-home"),
+      HILL_CLIMB_VAULT: join(work, "vaults"),
+      HILLCLIMB_ATTEST_KEY: "v014-test-key",
+    };
+    try {
+      // 1. Formal invariants + 7/7 live engine conformance
+      const invRes = JSON.parse(
+        execFileSync("python3", ["-B", invPy, "--verify", "--live-conformance", "--json"], {
+          cwd: PLUGIN_ROOT,
+          env: baseEnv,
+          encoding: "utf8",
+        }),
+      ) as { verified: boolean; states_explored: number; live_conformance: { passed: boolean; checks_run: number } };
+      assert.equal(invRes.verified, true);
+      assert.ok(invRes.states_explored >= 6000);
+      assert.equal(invRes.live_conformance.passed, true);
+      assert.equal(invRes.live_conformance.checks_run, 7);
+
+      // 2. Vault .hill-climb/<name>/holdout auto-staging + budget raise + tree-bound PR attestation (squash-safe + tamper-failing + strict arg parsing)
+      const rVault = join(work, "r-vault");
+      mkdirSync(rVault, { recursive: true });
+      initGitRepo(rVault);
+      writeFileSync(join(rVault, "app.py"), "def value():\n    return 0.5\n", "utf8");
+      writeFileSync(join(rVault, "check.py"), "import app\nprint('{\"case_id\":\"c1\",\"passed\":true,\"score\":1}')\nprint(app.value())\n", "utf8");
+      mkdirSync(join(rVault, ".hill-climb", "va", "holdout"), { recursive: true });
+      writeFileSync(join(rVault, ".hill-climb", "va", "holdout", "ho.py"), "import app\nprint(app.value())\n", "utf8");
+      execFileSync("git", ["add", "app.py", "check.py"], { cwd: rVault });
+      execFileSync("git", ["commit", "-qm", "seed vault climb"], { cwd: rVault });
+      execFileSync(
+        "python3",
+        [
+          "-B", climbPy, "init", "va", "--goal", "Reach 0.9", "--direction", "max",
+          "--check", "python3 check.py", "--holdout", "python3 .hill-climb/va/holdout/ho.py",
+          "--target", "0.9", "--holdout-target", "0.9", "--holdout-budget", "1", "--lock", "check.py",
+        ],
+        { cwd: rVault, env: baseEnv },
+      );
+      writeFileSync(join(rVault, "app.py"), "def value():\n    return 0.95\n", "utf8");
+      const tryExhausted = execFileSync("python3", ["-B", climbPy, "try", "reach 0.95", "--name", "va"], {
+        cwd: rVault,
+        env: baseEnv,
+        encoding: "utf8",
+      });
+      assert.match(tryExhausted, /Holdout check at bar failed/);
+      execFileSync("python3", ["-B", climbPy, "budget", "va", "--holdout-budget", "3"], { cwd: rVault, env: baseEnv });
+      const hoOk = execFileSync("python3", ["-B", climbPy, "holdout", "va", "--why", "final"], {
+        cwd: rVault,
+        env: baseEnv,
+        encoding: "utf8",
+      });
+      assert.match(hoOk, /BAR REACHED/);
+      assert.match(hoOk, /1\/3 queries remaining/);
+      execFileSync("python3", ["-B", climbPy, "attest", "va", "--out", "hillclimb-attestation.json"], { cwd: rVault, env: baseEnv });
+      execFileSync("git", ["add", "hillclimb-attestation.json"], { cwd: rVault });
+      execFileSync("git", ["commit", "-qm", "commit attestation"], { cwd: rVault });
+      execFileSync("node", [verifyJs, "--attestation", "hillclimb-attestation.json", "--verify-tree", "--repo", rVault, "--require-holdout"], { cwd: work, env: baseEnv });
+      execFileSync("git", ["commit", "--amend", "-qm", "PR squash commit"], { cwd: rVault });
+      execFileSync("node", [verifyJs, "--attestation", "hillclimb-attestation.json", "--verify-tree", "--repo", rVault, "--require-holdout"], { cwd: work, env: baseEnv });
+      const badFlag = spawnSync("node", [verifyJs, "--attestation", "hillclimb-attestation.json", "--verify-tree", "--repo", rVault, "--require-holduot"], { cwd: work, env: baseEnv, encoding: "utf8" });
+      assert.notEqual(badFlag.status, 0, "verify-attestation must reject unknown typoed flags");
+
+      // 3. Multi-objective composition (identical Dev+Holdout cumulative frontier HV -> AUDIT CLEAN, pareto select best.txt refresh, clean save/reuse)
+      const rMo = join(work, "r-mo");
+      mkdirSync(rMo, { recursive: true });
+      initGitRepo(rMo);
+      writeFileSync(join(rMo, "cfg.json"), JSON.stringify({ acc: 0.5, ms: 100 }), "utf8");
+      writeFileSync(join(rMo, "ev.py"), "import pathlib; print(pathlib.Path('cfg.json').read_text())\n", "utf8");
+      execFileSync("git", ["add", "cfg.json", "ev.py"], { cwd: rMo });
+      execFileSync("git", ["commit", "-qm", "mo"], { cwd: rMo });
+      execFileSync(
+        "python3",
+        ["-B", climbPy, "init", "mo14", "--goal", "pareto", "--objectives", "acc:max,ms:min", "--check", "python3 ev.py", "--holdout", "python3 ev.py", "--prefer-simpler", "--lock", "ev.py"],
+        { cwd: rMo, env: baseEnv },
+      );
+      writeFileSync(join(rMo, "cfg.json"), JSON.stringify({ acc: 0.85, ms: 100 }), "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "high acc", "--name", "mo14"], { cwd: rMo, env: baseEnv });
+      execFileSync("python3", ["-B", climbPy, "holdout", "mo14", "--why", "cp1"], { cwd: rMo, env: baseEnv });
+      writeFileSync(join(rMo, "cfg.json"), JSON.stringify({ acc: 0.2, ms: 20 }), "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "low ms", "--name", "mo14"], { cwd: rMo, env: baseEnv });
+      execFileSync("python3", ["-B", climbPy, "holdout", "mo14", "--why", "final"], { cwd: rMo, env: baseEnv });
+      const moAudit = execFileSync("python3", ["-B", climbPy, "audit", "mo14", "--strict"], { cwd: rMo, env: baseEnv, encoding: "utf8" });
+      assert.match(moAudit, /AUDIT CLEAN/);
+      execFileSync("python3", ["-B", climbPy, "pareto", "select", "1", "--name", "mo14"], { cwd: rMo, env: baseEnv });
+      assert.match(readFileSync(join(rMo, ".hill-climb", "mo14", "best.txt"), "utf8"), /0\.85/);
+      const cardMo = getClimbCard(rMo, "mo14");
+      assert.match(cardMo.text, /JSON object or key=value lines/);
+      assert.ok(cardMo.data.paretoFront && cardMo.data.paretoFront.frontier.length >= 2);
+      const statusMo = getClimbStatus(rMo, "mo14");
+      assert.ok(statusMo.summary.paretoFront);
+      execFileSync("python3", ["-B", climbPy, "save", "mo14"], { cwd: rMo, env: baseEnv });
+      const rReuse = join(work, "r-reuse");
+      mkdirSync(rReuse, { recursive: true });
+      initGitRepo(rReuse);
+      const reuseOut = execFileSync("python3", ["-B", climbPy, "reuse", "r-mo/mo14"], { cwd: rReuse, env: baseEnv, encoding: "utf8" });
+      assert.match(reuseOut, /--objectives acc:max,ms:min/);
+      assert.match(reuseOut, /--prefer-simpler/);
+      assert.equal(existsSync(join(rReuse, ".hill-climb", "mo14", "pareto.json")), false);
+
+      // 4. Live SQLite telemetry/transfer memory sync + clean regressions discovery + runnable guard + in-memory DB hygiene
+      const db = openDatabase(":memory:");
+      assert.equal(existsSync(join(PLUGIN_ROOT, ":memory:")), false, "openDatabase(':memory:') must never create a directory on disk");
+      const repo = createRepository(db);
+      repo.registerProject({ id: "p-v014", name: "v014", directory: rVault });
+      const tracker = createAutoTracker(repo);
+      const scanned = scanProjectClimbs(rVault, { force: true });
+      tracker.syncTelemetryAndMemory("p-v014", scanned.climbs);
+      const tStore = createTelemetryStore(db);
+      assert.ok(tStore.queryCaseTelemetry("p-v014", "va").cases.length >= 1, "SQLite hc_case_telemetry must sync live");
+      const mem = tStore.queryTransferMemory("p-v014");
+      assert.ok(mem.length >= 1 && mem[0]!.transferredWell === true, "SQLite hc_transfer_memory must sync live");
+      const ins = computeInsights(repo, "p-v014", { scannedClimbs: scanned });
+      assert.ok(ins.transferMemory.length >= 1);
+
+      repo.act("p-v014", { op: "create_goal", key: "G1", parentGoalKey: null, title: "Core", brief: "Core", rank: 1 });
+      repo.act("p-v014", {
+        op: "create_outcome",
+        key: "O1",
+        goalKey: "G1",
+        contract: {
+          title: "Outcome",
+          story: "Story",
+          criteria: [
+            { id: "C1", given: "g1", when: "w1", then: "t1" },
+            { id: "C2", given: "g2", when: "w2", then: "t2" },
+          ],
+          dependsOn: [],
+          rank: 1,
+          recheckDays: null,
+        },
+      });
+      repo.act("p-v014", { op: "add_evidence", key: "O1", version: 1, kind: "confirms", criterionIds: ["C1", "C2"], track: "main", source: "ci", text: "ok" });
+      const failRes = ingestProductionFailure(repo, {
+        project: "p-v014",
+        outcomeKey: "O1",
+        traceId: "tr-v014",
+        title: "Prod crash",
+        input: { apiKey: "secret-abc-123" },
+        expectedBehavior: "200",
+        actualError: "500",
+      });
+      assert.equal(failRes.outcomeSignal, "broken");
+      assert.equal(getClimbList(rVault).prepared.includes("regressions"), false, "regressions/ must not pollute prepared climbs");
+      execFileSync("bash", ["-c", failRes.suggestedGuardCommand], { cwd: rVault, env: baseEnv });
+      db.close();
+
+      // 5. CLI setup + artifact CRUD + --help + RepoRig schema/RigEditor + dist/app.html CSS hygiene + live MCP tools/list < 30KB
+      const rSetup = join(work, "r-setup");
+      mkdirSync(rSetup, { recursive: true });
+      initGitRepo(rSetup);
+      const setupOut = execFileSync("node", [cliJs, "setup", "--dir", rSetup], { cwd: rSetup, env: baseEnv, encoding: "utf8" });
+      assert.match(setupOut, /--direction min\|max/);
+      assert.ok(existsSync(join(rSetup, ".hill-climb", "ci", "verify-attestation.mjs")));
+      assert.ok(existsSync(join(rSetup, ".hill-climb", "ci", "hillclimb-verify.yml")));
+      const helpOut = execFileSync("node", [cliJs, "--help"], { cwd: rSetup, env: baseEnv, encoding: "utf8" });
+      assert.match(helpOut, /\bartifact\b/);
+      assert.match(helpOut, /\bingest-failure\b/);
+      assert.match(helpOut, /\bmemory\b/);
+
+      const parsedRig = repoRigSchema.parse({
+        engine: "repo", check: ["pytest"], direction: "max", target: 0.9, guard: ["pytest -q"],
+        holdout: "pytest -k ho", lock: ["tests/"], val: "pytest -k val", selectOn: "val",
+        holdoutTarget: 0.85, holdoutVault: "/tmp/v", holdoutBudget: 4, thresholdout: true,
+        statTest: "mcnemar", alpha: 0.05, raceEarlyStop: true, autoMinGain: true,
+        objectives: "acc:max,ms:min", preferSimpler: true,
+      });
+      assert.equal(parsedRig.statTest, "mcnemar");
+      assert.equal(parsedRig.objectives, "acc:max,ms:min");
+      assert.throws(() => repoRigSchema.parse({
+        engine: "repo", check: ["pytest"], direction: "max", target: 0.9, guard: ["pytest -q"],
+        holdout: "pytest -k ho", lock: ["tests/"], objectives: "onlyone:max",
+      }));
+      const appHtml = readFileSync(join(PLUGIN_ROOT, "dist", "app.html"), "utf8");
+      assert.equal(appHtml.includes("hc-pill"), false, "dist/app.html must have zero nonexistent hc-pill classes");
+      assert.equal(appHtml.includes("cl-pill"), true);
+
+      const transport = new StdioClientTransport({
+        command: "node",
+        args: [mcpJs],
+        env: { ...baseEnv, HILLCLIMB_DATA_DIR: join(work, "mcp-db") },
+      });
+      const client = new Client({ name: "v014-test", version: "1.0.0" });
+      await client.connect(transport);
+      try {
+        const listed = await client.listTools();
+        const bytes = Buffer.byteLength(JSON.stringify(listed), "utf8");
+        assert.ok(bytes < 30_000, `MCP tools/list must stay < 30,000 bytes (got ${bytes})`);
+        assert.ok(listed.tools.some((t) => t.name === "hillclimb_ingest_failure"));
+        assert.ok(listed.tools.some((t) => t.name === "app_climb_steer"));
+      } finally {
+        await client.close();
+      }
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("MCP directory quality: explicit 4-hint ToolAnnotations and 100% tool coverage across all 61 tools", async () => {
+    const work = tempDir("hc-mcp-quality-");
+    const repoDir = join(work, "repo");
+    const dataDir = join(work, "data");
+    const studyDir = join(work, "study");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(studyDir, { recursive: true });
+    const mcpJs = join(PLUGIN_ROOT, "dist", "mcp-server.mjs");
+
+    try {
+      initGitRepo(repoDir);
+      // Small workspace fixture image (1x1 PNG), JUnit XML, CI bundle, study spec + run
+      const png1x1 = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=",
+        "base64",
+      );
+      writeFileSync(join(repoDir, "shot.png"), png1x1);
+      writeFileSync(
+        join(repoDir, "junit.xml"),
+        `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite tests="1"><testcase name="HC-1@1#C1 passes" time="0.01"/></testsuite>\n`,
+        "utf8",
+      );
+      writeFileSync(
+        join(repoDir, "ci-bundle.json"),
+        JSON.stringify({
+          version: 1,
+          source: "ci://cov/1",
+          track: "main",
+          created: new Date().toISOString(),
+          evidence: [
+            {
+              id: "ev_cov_bundle",
+              key: "HC-1",
+              version: 1,
+              criterionIds: ["C1"],
+              kind: "confirms",
+              track: "main",
+              text: "Bundle confirmed C1",
+              source: "ci://cov/1",
+              created: new Date().toISOString(),
+            },
+          ],
+        }),
+        "utf8",
+      );
+      execFileSync("git", ["add", "shot.png", "junit.xml", "ci-bundle.json"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "add test fixtures"], { cwd: repoDir });
+      writeFileSync(
+        join(studyDir, "study.yaml"),
+        "name: cov-study\nbudget: 5m\nrepeats: 1\nproblems:\n  - toy\nexperiments:\n  ctrl:\n    climber: greedy\n  treat:\n    climber: openevolve\n",
+        "utf8",
+      );
+      for (const [sn, exp, score] of [
+        ["s1", "ctrl", 0.5],
+        ["s2", "treat", 0.7],
+      ] as const) {
+        const sd = join(studyDir, "runs", "r1", "searches", sn);
+        mkdirSync(sd, { recursive: true });
+        writeFileSync(join(studyDir, "runs", "r1", "run.yaml"), "run_id: r1\nname: cov-study\n", "utf8");
+        writeFileSync(join(sd, "search.yaml"), `study: cov-study\nexperiment: ${exp}\nrepeat: 1\nproblem_id: toy\nbudget_s: 300\n`, "utf8");
+        writeFileSync(join(sd, "status.json"), JSON.stringify({ state: "done", selected: { holdout_score: score } }), "utf8");
+        writeFileSync(join(sd, "journal.jsonl"), "", "utf8");
+      }
+
+      const transport = new StdioClientTransport({
+        command: "node",
+        args: [mcpJs, "--data-dir", dataDir],
+        env: {
+          ...process.env,
+          PYTHONDONTWRITEBYTECODE: "1",
+          ANTIGRAVITY_LS_ADDRESS: "",
+          ANTIGRAVITY_CSRF_TOKEN: "",
+          HILLCLIMB_HTTP_PORT: "0",
+          HILLCLIMB_DISABLE_CONVERSATION_SERVICE: "1",
+        },
+      });
+      const client = new Client({ name: "hillclimb-quality-test", version: "1.0.0" });
+      await client.connect(transport);
+
+      try {
+        // 1. Verify ALL registered tools declare all 4 explicit boolean ToolAnnotations truthfully
+        const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+        const WRITE_IDEM = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+        const WRITE_DEST_IDEM = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false };
+        const WRITE_ADD = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+        const WRITE_DEST = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
+        const WRITE_OPEN = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
+
+        const expectedAnnotations: Record<string, typeof READ> = {
+          hillclimb_open: WRITE_IDEM,
+          hillclimb_setup: WRITE_DEST_IDEM,
+          hillclimb_status: READ,
+          hillclimb_card: READ,
+          hillclimb_list: READ,
+          hillclimb_log: READ,
+          hillclimb_projects: WRITE_IDEM,
+          hillclimb_tree: WRITE_IDEM,
+          hillclimb_next_outcomes: WRITE_IDEM,
+          hillclimb_outcome: READ,
+          hillclimb_act: WRITE_DEST,
+          hillclimb_propose_change: WRITE_ADD,
+          hillclimb_lint_tree: READ,
+          hillclimb_claim: WRITE_IDEM,
+          hillclimb_release: WRITE_IDEM,
+          hillclimb_plan_write: WRITE_ADD,
+          hillclimb_comment: WRITE_ADD,
+          hillclimb_inbox: READ,
+          hillclimb_add_evidence: WRITE_ADD,
+          hillclimb_set_status: WRITE_ADD,
+          hillclimb_sync: WRITE_DEST_IDEM,
+          hillclimb_rig: WRITE_DEST_IDEM,
+          hillclimb_search_start: WRITE_OPEN,
+          hillclimb_search_status: WRITE_IDEM,
+          hillclimb_search_summit: WRITE_IDEM,
+          hillclimb_ingest_junit: WRITE_ADD,
+          hillclimb_post_test_evidence: WRITE_IDEM,
+          hillclimb_ingest_failure: WRITE_DEST,
+          hillclimb_study_preview: READ,
+          hillclimb_study_report: READ,
+          hillclimb_search: READ,
+          hillclimb_insights: WRITE_IDEM,
+          hillclimb_artifact: WRITE_DEST,
+          hillclimb_import: WRITE_ADD,
+          hillclimb_design: WRITE_DEST,
+          hillclimb_next: READ,
+          hillclimb_forge: WRITE_DEST_IDEM,
+          app_projects: READ,
+          app_register_project: WRITE_IDEM,
+          app_tree: WRITE_IDEM,
+          app_repo_climbs: WRITE_DEST_IDEM,
+          app_set_auto_track: WRITE_IDEM,
+          app_track_climb: WRITE_IDEM,
+          app_act: WRITE_DEST,
+          app_preview: READ,
+          app_get_rig: READ,
+          app_save_rig: WRITE_DEST_IDEM,
+          app_dispatch: WRITE_OPEN,
+          app_attach_worker: WRITE_IDEM,
+          app_live: WRITE_IDEM,
+          app_reconcile: WRITE_IDEM,
+          app_sync: WRITE_DEST_IDEM,
+          app_lint: READ,
+          app_search: READ,
+          app_insights: WRITE_IDEM,
+          app_artifacts: WRITE_DEST,
+          app_views_scopes: WRITE_DEST,
+          app_import: WRITE_ADD,
+          app_decision_state: READ,
+          app_read_image: READ,
+          app_climb_steer: WRITE_OPEN,
+        };
+
+        const listed = await client.listTools();
+        const wireBytes = Buffer.byteLength(JSON.stringify(listed), "utf8");
+        assert.ok(wireBytes < 30_000, `Full annotated tools/list must stay < 30,000 bytes (got ${wireBytes})`);
+        const listedNames = listed.tools.map((t) => t.name).sort();
+        const expectedNames = Object.keys(expectedAnnotations).sort();
+        assert.deepEqual(listedNames, expectedNames, "Registered MCP tools must exactly match the 61-tool inventory");
+        for (const tool of listed.tools) {
+          const ann = tool.annotations;
+          assert.ok(ann, `Tool ${tool.name} must declare annotations`);
+          for (const hint of ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] as const) {
+            assert.equal(typeof ann[hint], "boolean", `Tool ${tool.name} must declare boolean ${hint}`);
+          }
+          assert.deepEqual(
+            {
+              readOnlyHint: ann.readOnlyHint,
+              destructiveHint: ann.destructiveHint,
+              idempotentHint: ann.idempotentHint,
+              openWorldHint: ann.openWorldHint,
+            },
+            expectedAnnotations[tool.name],
+            `Tool ${tool.name} annotations must match handler behavior`,
+          );
+        }
+
+        // 2. Exercise EVERY SINGLE ONE of the 59 registered tools by explicit name
+        const called = new Set<string>();
+        const invoke = async (name: string, args: Record<string, unknown>, opts?: { allowError?: boolean }) => {
+          called.add(name);
+          const res = await client.callTool({ name, arguments: args });
+          if (!opts?.allowError) {
+            assert.ok(!res.isError, `${name} returned error: ${JSON.stringify(res.content)}`);
+          }
+          return res;
+        };
+
+        const pid = "cov-proj";
+        // Setup engine & initialize a real 1-step climb in repoDir
+        await invoke("hillclimb_setup", { directory: repoDir });
+        execFileSync(
+          "python3",
+          [
+            "-B",
+            join(repoDir, ".hill-climb", "engine", "climb.py"),
+            "init",
+            "demo",
+            "--goal",
+            "Raise score",
+            "--check",
+            "python3 -c 'print(1.0)'",
+            "--direction",
+            "max",
+            "--target",
+            "2.0",
+          ],
+          { cwd: repoDir, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }, encoding: "utf8" },
+        );
+
+        // Register project + open UI + read repo climb tools
+        await invoke("hillclimb_projects", { registerDirectory: repoDir, id: pid, name: "Coverage Project" });
+        await invoke("hillclimb_open", { projectId: pid });
+        await invoke("hillclimb_status", { directory: repoDir, name: "demo" });
+        await invoke("hillclimb_card", { directory: repoDir, name: "demo" });
+        await invoke("hillclimb_list", { directory: repoDir });
+        await invoke("hillclimb_log", { directory: repoDir, name: "demo" });
+        const nextRes = await invoke("hillclimb_next", { directory: repoDir, name: "demo", projectId: pid });
+        assert.equal((nextRes.structuredContent as { name?: string })?.name, "demo");
+        const forgeDiscRes = await invoke("hillclimb_forge", { mode: "discover", directory: repoDir });
+        assert.ok(Array.isArray((forgeDiscRes.structuredContent as { languages?: unknown[] })?.languages));
+
+        // Contract tree write/read/lint/claim/release/plan/comment/inbox/evidence/status/sync
+        await invoke("hillclimb_act", {
+          projectId: pid,
+          actions: [
+            { op: "create_goal", key: "G1", parentGoalKey: null, title: "Goal 1", brief: "Coverage goal", rank: 1 },
+            {
+              op: "create_outcome",
+              goalKey: "G1",
+              key: "HC-1",
+              contract: {
+                title: "Outcome 1",
+                story: "Verify outcome 1",
+                criteria: [{ id: "C1", given: "repo exists", when: "checked", then: "score passes" }],
+                dependsOn: [],
+                rank: 1,
+                recheckDays: null,
+              },
+            },
+            {
+              op: "create_outcome",
+              goalKey: "G1",
+              key: "HC-2",
+              contract: {
+                title: "Outcome 2",
+                story: "Verify outcome 2",
+                criteria: [{ id: "C2", given: "repo exists", when: "dispatched", then: "worker runs" }],
+                dependsOn: [],
+                rank: 2,
+                recheckDays: null,
+              },
+            },
+          ],
+        });
+        await invoke("hillclimb_tree", { projectId: pid });
+        await invoke("hillclimb_next_outcomes", { projectId: pid });
+        await invoke("hillclimb_outcome", { projectId: pid, key: "HC-1" });
+        const propRes = await invoke("hillclimb_propose_change", {
+          projectId: pid,
+          key: "HC-1",
+          contract: {
+            title: "Outcome 1 refined",
+            story: "Verify outcome 1 refined",
+            criteria: [{ id: "C1", given: "repo exists", when: "checked", then: "score passes cleanly" }],
+          },
+        });
+        const changeId = String((propRes.structuredContent as { proposed?: string | null })?.proposed ?? "");
+        assert.ok(changeId.length > 0, "hillclimb_propose_change must return proposed change id");
+        await invoke("hillclimb_lint_tree", { projectId: pid });
+        await invoke("hillclimb_claim", { projectId: pid, key: "HC-1" });
+        await invoke("hillclimb_release", { projectId: pid, key: "HC-1" });
+        await invoke("hillclimb_plan_write", { projectId: pid, key: "HC-1", body: "Step 1: implement and verify." });
+        await invoke("hillclimb_comment", { projectId: pid, key: "HC-1", text: "Ready to review?" });
+        await invoke("hillclimb_inbox", { projectId: pid });
+        await invoke("hillclimb_sync", { projectId: pid });
+
+        // Rig, dispatch, search status, search summit (while HC-1 is unverified)
+        const validRig = {
+          engine: "repo" as const,
+          check: ["python3", "-c", "print(1.0)"],
+          direction: "max" as const,
+          target: 2.0,
+          guard: ["true"],
+          holdout: "python3 -c 'print(1.0)'",
+          lock: ["app.py"],
+        };
+        await invoke("hillclimb_rig", { projectId: pid, key: "HC-1", engine: "repo", rig: validRig });
+        await invoke("hillclimb_search_start", { projectId: pid, key: "HC-1", engine: "repo", directory: repoDir });
+        await invoke("hillclimb_search_status", { projectId: pid, key: "HC-1" });
+        const summitRes = await invoke("hillclimb_search_summit", { projectId: pid, key: "HC-1" }, { allowError: true });
+        assert.match(JSON.stringify(summitRes.content), /no verified receipt yet/i);
+
+        // App save_rig + dispatch + attach worker on HC-2 (independent lease from HC-1)
+        await invoke("app_save_rig", { projectId: pid, key: "HC-2", version: 1, rig: validRig });
+        const dispRes = await invoke("app_dispatch", {
+          projectId: pid,
+          key: "HC-2",
+          engine: "repo",
+          track: "main",
+          deferWorkerLaunch: true,
+        });
+        const runId = String((dispRes.structuredContent as { runId?: string })?.runId ?? "");
+        assert.ok(runId.length > 0, "app_dispatch must return runId");
+        await invoke("app_attach_worker", { runId, conversationId: "worker-cov-1" });
+
+        // Add evidence & mark verified
+        const evRes = await invoke("hillclimb_add_evidence", {
+          projectId: pid,
+          key: "HC-1",
+          kind: "confirms",
+          criterionIds: ["C1"],
+          text: "Observed passing baseline",
+          source: "test://obs",
+        });
+        const evId = String((evRes.structuredContent as { evidence?: string | null })?.evidence ?? "");
+        assert.ok(evId.length > 0, "hillclimb_add_evidence must return evidence id");
+        await invoke("hillclimb_set_status", {
+          projectId: pid,
+          key: "HC-1",
+          status: "verified",
+          evidenceIds: [evId],
+          criterionIds: ["C1"],
+          text: "Verified via coverage test",
+        });
+
+        // CI ingest, production failure ingest, studies, search, insights, artifacts, import, design
+        const junitRes = await invoke("hillclimb_ingest_junit", { projectId: pid, directory: repoDir, report: "junit.xml", apply: false });
+        assert.equal((junitRes.structuredContent as { exitCode?: number })?.exitCode, 0, "hillclimb_ingest_junit must exit 0");
+        const bundleRes = await invoke("hillclimb_post_test_evidence", { projectId: pid, directory: repoDir, bundle: "ci-bundle.json", apply: false });
+        assert.equal((bundleRes.structuredContent as { exitCode?: number })?.exitCode, 0, "hillclimb_post_test_evidence must exit 0");
+        const failRes = await invoke("hillclimb_ingest_failure", {
+          projectId: pid,
+          directory: repoDir,
+          outcomeKey: "HC-1",
+          traceId: "tr-cov-1",
+          title: "Coverage failure",
+          expectedBehavior: "Should pass",
+          actualError: "Timed out",
+        });
+        assert.ok(String((failRes.structuredContent as { fixturePath?: string })?.fixturePath ?? "").includes("tr-cov-1"));
+        const studyPrev = await invoke("hillclimb_study_preview", { directory: studyDir, spec: "study.yaml" });
+        assert.equal((studyPrev.structuredContent as { schema?: string })?.schema, "hillclimb.study.preview.v1");
+        const studyRep = await invoke("hillclimb_study_report", { directory: studyDir });
+        assert.equal((studyRep.structuredContent as { schema?: string })?.schema, "hillclimb.study.report.v1");
+        const searchRes = await invoke("hillclimb_search", { projectId: pid, query: "Outcome" });
+        assert.ok(((searchRes.structuredContent as { count?: number })?.count ?? 0) >= 1);
+        await invoke("hillclimb_insights", { projectId: pid, directory: repoDir });
+        await invoke("hillclimb_artifact", { projectId: pid, mode: "list" });
+        await invoke("hillclimb_import", { projectId: pid, mode: "blueprints" });
+        await invoke("hillclimb_design", { projectId: pid, directory: repoDir, mode: "kit" });
+
+        // Runtime strict validation check (wire schema slimming must preserve strict handler validation)
+        const badKeyRes = await client.callTool({ name: "hillclimb_outcome", arguments: { projectId: pid, key: "invalid key!" } });
+        assert.equal(badKeyRes.isError, true, "Strict keySchema regex must still reject invalid keys at runtime");
+
+        // Remaining app-only UI RPC tools
+        const projsBefore = await invoke("app_projects", {});
+        const projCountBefore = ((projsBefore.structuredContent as { projects?: unknown[] })?.projects ?? []).length;
+        // Runtime zero-write & cross-project isolation proof: readOnlyHint tools with an unregistered directory
+        // must not create a project row AND must not leak another project's outcomes/search hits
+        const unregDir = join(work, "unregistered-readonly-dir");
+        mkdirSync(unregDir, { recursive: true });
+        await invoke("hillclimb_lint_tree", { directory: unregDir });
+        await invoke("hillclimb_inbox", { directory: unregDir });
+        const unregSearch = await invoke("hillclimb_search", { directory: unregDir, query: "Outcome" });
+        const unregSearchData = unregSearch.structuredContent as { projectId?: string; count?: number };
+        assert.notEqual(unregSearchData.projectId, pid, "readOnlyHint search on unregistered dir must not fall back to another project");
+        assert.equal(unregSearchData.count, 0, "readOnlyHint search on unregistered dir must not leak another project's hits");
+        const unregOutcome = await client.callTool({ name: "hillclimb_outcome", arguments: { directory: unregDir, key: "HC-1" } });
+        assert.equal(unregOutcome.isError, true, "readOnlyHint outcome on unregistered dir must not read another project's outcome");
+        const projsAfter = await invoke("app_projects", {});
+        assert.equal(
+          ((projsAfter.structuredContent as { projects?: unknown[] })?.projects ?? []).length,
+          projCountBefore,
+          "readOnlyHint tools must not auto-register projects in SQLite",
+        );
+        await invoke("app_register_project", { id: pid, name: "Coverage Project", directory: repoDir });
+        await invoke("app_tree", { projectId: pid });
+        const climbsRes = await invoke("app_repo_climbs", { projectId: pid, force: true });
+        const climbId = String(((climbsRes.structuredContent as { climbs?: Array<{ id?: string }> })?.climbs?.[0]?.id) ?? "demo");
+        await invoke("app_set_auto_track", { projectId: pid, enabled: false });
+        await invoke("app_track_climb", { projectId: pid, climbId });
+        await invoke("app_act", {
+          projectId: pid,
+          action: { op: "create_track", name: "exp", description: "Experimental track" },
+        });
+        await invoke("app_preview", { projectId: pid, name: "exp", keys: ["HC-1"] });
+        await invoke("app_get_rig", { projectId: pid, key: "HC-1", engine: "repo" });
+        await invoke("app_save_rig", { projectId: pid, key: "HC-1", version: 1, rig: validRig });
+        await invoke("app_live", { projectId: pid, key: "HC-1", track: "main" });
+        await invoke("app_reconcile", { projectId: pid });
+        await invoke("app_sync", { projectId: pid });
+        await invoke("app_lint", { projectId: pid });
+        await invoke("app_search", { projectId: pid, query: "Outcome" });
+        await invoke("app_insights", { projectId: pid });
+        await invoke("app_artifacts", { projectId: pid, mode: "list" });
+        await invoke("app_views_scopes", { projectId: pid, mode: "list" });
+        await invoke("app_import", { projectId: pid, mode: "blueprints" });
+        await invoke("app_decision_state", { projectId: pid, kind: "change", id: changeId });
+        const imgRes = await invoke("app_read_image", { projectId: pid, path: "shot.png" });
+        assert.match(String((imgRes.structuredContent as { dataUri?: string })?.dataUri ?? ""), /^data:image\/png;base64,/);
+        const steerRes = await invoke("app_climb_steer", { projectId: pid, action: "verify_invariants" });
+        assert.equal((steerRes.structuredContent as { ok?: boolean })?.ok, true, "app_climb_steer verify_invariants must return ok=true");
+
+        // 3. Guarantee 100% coverage (61/61) with zero uncalled tools
+        const uncovered = listedNames.filter((n) => !called.has(n));
+        assert.deepEqual(uncovered, [], `Every registered MCP tool must be exercised in tests; uncovered: ${uncovered.join(", ")}`);
+      } finally {
+        await client.close();
+      }
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("100x speed, generalizability, utility, and intuitive UX: EvalCache, parallel fail-fast guards, stat-fingerprinted scanner, 7-format universal parser, stratified 3-split forge, Group-DRO --slice-floor, ablate, stress-test, race run, Tactical Compass, auto-regression runner, CLI/REST & UI SSR", async () => {
+    const { performance } = await import("node:perf_hooks");
+    const React = await import("react");
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { CommandPalette } = await import("../src/ui/CommandPalette.js");
+    const { TrajectoryChart } = await import("../src/ui/TrajectoryChart.js");
+    const { MissionForge } = await import("../src/ui/MissionForge.js");
+    const { RepoClimbsView } = await import("../src/ui/RepoClimbsView.js");
+
+    const work = tempDir("hc-100x-");
+    const repoDir = join(work, "repo");
+    const dataDir = join(work, "data");
+    const vaultDir = join(work, "vault");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+
+    try {
+      initGitRepo(repoDir);
+      writeFileSync(join(repoDir, "app.py"), "def solve(x):\n    return x\nSCORE = 0.5\nSLICE_B = 0.8\n", "utf8");
+      writeFileSync(join(repoDir, "bloat.py"), "UNUSED = 0\n", "utf8");
+      // Synthetic grouped agent dataset (4 distinct domains x 2 rows = 8 rows)
+      const dsRows = [
+        { id: "c1", domain: "billing", input: "a", expected: "a" },
+        { id: "c2", domain: "billing", input: "b", expected: "b" },
+        { id: "c3", domain: "auth", input: "c", expected: "c" },
+        { id: "c4", domain: "auth", input: "d", expected: "d" },
+        { id: "c5", domain: "search", input: "e", expected: "e" },
+        { id: "c6", domain: "search", input: "f", expected: "f" },
+        { id: "c7", domain: "ops", input: "g", expected: "g" },
+        { id: "c8", domain: "ops", input: "h", expected: "h" },
+      ];
+      writeFileSync(join(repoDir, "cases.jsonl"), `${dsRows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+      execFileSync("git", ["add", "-A"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "seed 100x repo"], { cwd: repoDir });
+
+      installEngine(repoDir);
+      const climbPy = join(repoDir, ".hill-climb", "engine", "climb.py");
+      const pyEnv = { ...process.env, PYTHONDONTWRITEBYTECODE: "1" };
+
+      // 1. Universal 7-format test/eval parser (JUnit XML, pytest, Jest JSON, Go JSON, Cargo, TAP, Lighthouse JSON)
+      const uniCheck = JSON.parse(
+        execFileSync(
+          "python3",
+          [
+            "-B",
+            "-c",
+            `
+import json, sys
+sys.path.insert(0, ".hill-climb/engine")
+from hc.universal import parse_universal_output
+samples = {
+  "junit": ('<testsuite tests="4" failures="1" errors="0"><testcase name="a"/><testcase name="b"/><testcase name="c"/><testcase name="d"><failure message="bad"/></testcase></testsuite>', "max"),
+  "pytest": ("3 passed, 1 failed in 0.42s", "max"),
+  "jest": (json.dumps({"numPassedTests": 1, "numFailedTests": 1, "testResults": [{"assertionResults": [{"fullName": "t1", "status": "passed"}, {"fullName": "t2", "status": "failed"}]}]}), "max"),
+  "go": ('{"Action":"pass","Test":"TestA"}\\n{"Action":"fail","Test":"TestB"}\\n', "max"),
+  "cargo": ("test result: FAILED. 6 passed; 2 failed; 0 ignored", "max"),
+  "tap": ("TAP version 13\\nok 1 - alpha\\nnot ok 2 - beta\\nok 3 - gamma\\n", "max"),
+  "lighthouse": (json.dumps({"categories": {"performance": {"score": 0.92}}}), "max"),
+}
+out = {}
+for k, (txt, d) in samples.items():
+    r = parse_universal_output(txt, fmt="auto", direction=d)
+    out[k] = {"format": r["format"], "score": r["score"], "cases": len(r["cases"])}
+print(json.dumps(out))
+`,
+          ],
+          { cwd: repoDir, env: pyEnv, encoding: "utf8" },
+        ),
+      ) as Record<string, { format: string; score: number; cases: number }>;
+      assert.equal(uniCheck.junit?.format, "junit");
+      assert.equal(uniCheck.junit?.score, 3);
+      assert.equal(uniCheck.pytest?.format, "pytest");
+      assert.equal(uniCheck.pytest?.score, 3);
+      assert.equal(uniCheck.jest?.format, "jest");
+      assert.equal(uniCheck.jest?.score, 1);
+      assert.equal(uniCheck.go?.format, "go");
+      assert.equal(uniCheck.go?.score, 1);
+      assert.equal(uniCheck.cargo?.format, "cargo");
+      assert.equal(uniCheck.cargo?.score, 6);
+      assert.equal(uniCheck.tap?.format, "tap");
+      assert.equal(uniCheck.tap?.score, 2);
+      assert.equal(uniCheck.lighthouse?.format, "lighthouse");
+      assert.ok(Math.abs((uniCheck.lighthouse?.score ?? 0) - 92) < 0.01);
+
+      // 2. Parallel fail-fast guards must beat serial execution dramatically
+      const guardMs = Number(
+        execFileSync(
+          "python3",
+          [
+            "-B",
+            "-c",
+            `
+import pathlib, sys, time
+sys.path.insert(0, ".hill-climb/engine")
+from hc.turbo import run_guards_parallel_fail_fast
+t0 = time.monotonic()
+res = run_guards_parallel_fail_fast(
+  ["python3 -c 'import time; time.sleep(3)'", "python3 -c 'import sys; sys.exit(1)'", "python3 -c 'import time; time.sleep(3)'"],
+  timeout=10,
+  cwd=pathlib.Path("."),
+)
+dt = (time.monotonic() - t0) * 1000
+assert res["ok"] is False and res["failed_guard"] is not None
+print(round(dt, 1))
+`,
+          ],
+          { cwd: repoDir, env: pyEnv, encoding: "utf8" },
+        ).trim(),
+      );
+      assert.ok(guardMs < 1500, `Parallel fail-fast guards must abort slow siblings in <1500ms (got ${guardMs}ms vs 6000ms serial)`);
+
+      // 3. Discover & Forge stratified 3-split harness with 0 leaked groups and 0700 vault
+      const disc = discoverRepository(repoDir);
+      assert.ok(disc.languages.includes("python"));
+      assert.ok(disc.datasets.includes("cases.jsonl"));
+      const forged = forgeRepositoryClimb(repoDir, {
+        name: "agent-forged",
+        kind: "agent",
+        goal: "Raise agent accuracy without domain leakage",
+        dataset: "cases.jsonl",
+        groupKey: "domain",
+        vault: vaultDir,
+        apply: true,
+      });
+      assert.equal(forged.applied, true);
+      assert.equal(forged.split_counts.leaked_groups, 0, "Stratified 3-split must guarantee 0 leaked groups");
+      assert.equal(forged.split_counts.dev + forged.split_counts.val + forged.split_counts.holdout, 8);
+      assert.ok(existsSync(join(repoDir, ".hill-climb", "agent-forged", "forged_eval.py")));
+      assert.ok(existsSync(join(forged.vault_dir, "holdout.jsonl")));
+
+      // 4. Live climb exercising EvalCache, --slice-floor (Group-DRO), ablate, stress-test, race run --parallel --auto-graft, and Tactical Compass
+      writeFileSync(
+        join(repoDir, "eval_turbo.py"),
+        `#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import app
+time.sleep(0.15)
+rows = [
+  {"case_id": "a1", "passed": True, "score": 1.0, "slice": "billing", "stage": "parse"},
+  {"case_id": "b1", "passed": app.SLICE_B >= 0.5, "score": app.SLICE_B, "slice": "edge", "stage": "retrieve", "error_class": None if app.SLICE_B >= 0.5 else "miss_edge"},
+]
+for r in rows:
+  print(json.dumps(r))
+print(f"SCORE {app.SCORE}")
+print(app.SCORE)
+`,
+        "utf8",
+      );
+      execFileSync("git", ["add", "eval_turbo.py"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "add eval_turbo"], { cwd: repoDir });
+
+      execFileSync(
+        "python3",
+        [
+          "-B",
+          climbPy,
+          "init",
+          "turbo",
+          "--goal",
+          "Maximize SCORE while preserving slice floor",
+          "--check",
+          "python3 -B eval_turbo.py",
+          "--direction",
+          "max",
+          "--target",
+          "0.9",
+          "--slice-floor",
+          "0.5",
+          "--lock",
+          "eval_turbo.py",
+          "--here",
+        ],
+        { cwd: repoDir, env: pyEnv, encoding: "utf8" },
+      );
+
+      // Slice-floor violation must discard even when aggregate SCORE improves
+      writeFileSync(join(repoDir, "app.py"), "def solve(x):\n    return x\nSCORE = 0.95\nSLICE_B = 0.1\n", "utf8");
+      const floorRes = execFileSync("python3", ["-B", climbPy, "try", "break edge slice for aggregate gain", "--name", "turbo"], {
+        cwd: repoDir,
+        env: pyEnv,
+        encoding: "utf8",
+      });
+      assert.match(floorRes, /undone/i);
+      assert.match(floorRes, /slice floor/i);
+
+      // Genuine improvement + dead bloat file so ablate detects bloat.py as prunable
+      writeFileSync(join(repoDir, "app.py"), "def solve(x):\n    return x\nSCORE = 0.85\nSLICE_B = 0.9\n", "utf8");
+      writeFileSync(join(repoDir, "bloat.py"), "UNUSED = 42\n# unnecessary extra code\n", "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "improve app with accidental bloat", "--name", "turbo"], {
+        cwd: repoDir,
+        env: pyEnv,
+        encoding: "utf8",
+      });
+
+      // Repeat identical worktree evaluation via EvalCache -> hit >= 1 and seconds_saved > 0
+      writeFileSync(join(repoDir, "bloat.py"), "UNUSED = 42\n# unnecessary extra code\n", "utf8");
+      const cacheBefore = JSON.parse(
+        execFileSync("python3", ["-B", climbPy, "cache", "status", "--name", "turbo", "--json"], { cwd: repoDir, env: pyEnv, encoding: "utf8" }),
+      ) as { entries: number; hits: number; seconds_saved: number };
+      assert.ok(cacheBefore.entries >= 1, `EvalCache must store at least 1 entry (got ${JSON.stringify(cacheBefore)})`);
+
+      // Counterfactual ablation must flag bloat.py as prunable while protecting app.py
+      const ablateOut = JSON.parse(
+        execFileSync("python3", ["-B", climbPy, "ablate", "--name", "turbo", "--json"], { cwd: repoDir, env: pyEnv, encoding: "utf8" }),
+      ) as { prunable_files: string[]; files_tested: number };
+      assert.ok(ablateOut.prunable_files.includes("bloat.py"), `ablate must flag bloat.py as prunable (got ${JSON.stringify(ablateOut)})`);
+      assert.equal(ablateOut.prunable_files.includes("app.py"), false, "ablate must NOT mark app.py as prunable");
+
+      // Zero-holdout stress test
+      const stressOut = JSON.parse(
+        execFileSync(
+          "python3",
+          ["-B", climbPy, "stress-test", "--cmd", "python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get(\"input\",\"\").strip().lower())'", "--cases", "cases.jsonl", "--json"],
+          { cwd: repoDir, env: pyEnv, encoding: "utf8" },
+        ),
+      ) as { stable: boolean; stability_score: number; boundary_pass_rate: number };
+      assert.equal(stressOut.stable, true);
+      assert.ok(stressOut.boundary_pass_rate >= 0.8);
+      assert.ok(stressOut.stability_score >= 0.8);
+
+      // Parallel race run --all --parallel 2 --json
+      execFileSync("python3", ["-B", climbPy, "race", "start", "r1", "r2", "--name", "turbo"], { cwd: repoDir, env: pyEnv, encoding: "utf8" });
+      writeFileSync(join(repoDir, ".hill-climb", ".lanes", "turbo", "r1", "app.py"), "def solve(x):\n    return x\nSCORE = 0.92\nSLICE_B = 0.9\n", "utf8");
+      writeFileSync(join(repoDir, ".hill-climb", ".lanes", "turbo", "r2", "app.py"), "def solve(x):\n    return x\nSCORE = 0.80\nSLICE_B = 0.9\n", "utf8");
+      const raceRunOut = JSON.parse(
+        execFileSync("python3", ["-B", climbPy, "race", "run", "--all", "--parallel", "2", "--name", "turbo", "--json"], { cwd: repoDir, env: pyEnv, encoding: "utf8" }),
+      ) as { lanes: Array<{ lane: string; beats_best: boolean }> };
+      assert.equal(raceRunOut.lanes.length, 2);
+      assert.ok(
+        raceRunOut.lanes.some((l) => l.lane === "r1" && l.beats_best),
+        `race run must identify r1 as winner (got ${JSON.stringify(raceRunOut)})`,
+      );
+      execFileSync("python3", ["-B", climbPy, "race", "clean", "--all", "--name", "turbo"], { cwd: repoDir, env: pyEnv, encoding: "utf8" });
+
+      // Tactical Compass (getClimbCompass + climb.py next)
+      const compass = getClimbCompass(repoDir, "turbo");
+      assert.equal(compass.name, "turbo");
+      assert.ok(compass.headline.length > 0 && compass.next_command.length > 0);
+      assert.ok(compass.cache.entries >= 1);
+
+      // 5. Stat-fingerprinted scanProjectClimbs: warm cache is fast AND invalidates immediately on log change
+      clearScanCache(repoDir);
+      const tCold0 = performance.now();
+      const scanCold = scanProjectClimbs(repoDir, { force: true });
+      const coldMs = performance.now() - tCold0;
+      const tWarm0 = performance.now();
+      const scanWarm = scanProjectClimbs(repoDir);
+      const warmMs = performance.now() - tWarm0;
+      assert.equal(scanCold.climbs.length, scanWarm.climbs.length);
+      const turboScanned = scanWarm.climbs.find((c) => c.name === "turbo");
+      assert.ok(turboScanned?.cacheStats && turboScanned.cacheStats.entries >= 1, "ScannedClimb must expose EvalCache stats");
+      assert.ok(turboScanned?.sliceSummary && turboScanned.sliceSummary.sliceCount >= 2, "ScannedClimb must expose Group-DRO sliceSummary");
+      assert.ok(warmMs < Math.max(coldMs, 15), `Stat-fingerprinted warm scan (${warmMs.toFixed(2)}ms) must be faster than cold (${coldMs.toFixed(2)}ms)`);
+
+      // Mutate log.jsonl -> scanner fingerprint must invalidate immediately on next call without force:true
+      writeFileSync(join(repoDir, "app.py"), "def solve(x):\n    return x\nSCORE = 0.91\nSLICE_B = 0.95\n", "utf8");
+      execFileSync("python3", ["-B", climbPy, "try", "reach target 0.91", "--name", "turbo"], { cwd: repoDir, env: pyEnv, encoding: "utf8" });
+      const scanAfterMut = scanProjectClimbs(repoDir);
+      assert.equal(scanAfterMut.climbs.find((c) => c.name === "turbo")?.best, 0.91, "Stat-fingerprinted cache must auto-invalidate on log mutation");
+
+      // 6. Auto-generated executable production regression runner (.hill-climb/regressions/run_regressions.py)
+      const db = openDatabase(dataDir);
+      const repo = createRepository(db);
+      repo.registerProject({ id: "p100x", name: "100x Project", directory: repoDir });
+      repo.act("p100x", { op: "create_goal", key: "G1", parentGoalKey: null, title: "Reliability", brief: "Zero regressions", rank: 1 });
+      repo.act("p100x", {
+        op: "create_outcome",
+        key: "REL-1",
+        goalKey: "G1",
+        contract: {
+          title: "Never regress fixed failures",
+          story: "Auto-run production regressions.",
+          criteria: [{ id: "C1", given: "prod trace", when: "ingested", then: "regression runner executes" }],
+          dependsOn: [],
+          rank: 1,
+          recheckDays: null,
+        },
+      });
+      const failIngest = ingestProductionFailure(repo, {
+        project: "p100x",
+        directory: repoDir,
+        outcomeKey: "REL-1",
+        traceId: "prod-trace-100x",
+        title: "Unicode crash on empty body",
+        expectedBehavior: "Returns empty dict safely",
+        actualError: "KeyError",
+        input: { body: "" },
+      });
+      assert.ok(existsSync(failIngest.regressionRunnerPath), "Auto regression runner script must be written");
+      assert.match(failIngest.suggestedGuardCommand, /run_regressions\.py/);
+      const regRunOut = execFileSync("python3", ["-B", failIngest.regressionRunnerPath, "--outcome", "REL-1"], {
+        cwd: repoDir,
+        env: pyEnv,
+        encoding: "utf8",
+      });
+      assert.match(regRunOut, /Regressions verified: 1\/1/);
+
+      // 7. Built CLI (discover, forge, next) and HTTP REST (/discover, /compass, /forge)
+      const cliDisc = JSON.parse(
+        execFileSync(process.execPath, [join(PLUGIN_ROOT, "dist", "cli.mjs"), "discover", "--dir", repoDir, "--json"], { encoding: "utf8" }),
+      ) as { languages: string[] };
+      assert.ok(cliDisc.languages.includes("python"));
+      const cliNext = JSON.parse(
+        execFileSync(process.execPath, [join(PLUGIN_ROOT, "dist", "cli.mjs"), "next", "turbo", "--dir", repoDir, "--json"], { encoding: "utf8" }),
+      ) as { name: string; phase: string };
+      assert.equal(cliNext.name, "turbo");
+
+      const srv = await startLoopbackServer(repo, { port: 0, token: "tok100x" });
+      try {
+        const hdr = { Authorization: "Bearer tok100x", "Content-Type": "application/json" };
+        const rDisc = await fetch(`${srv.url}/api/v1/projects/p100x/discover`, { headers: hdr });
+        assert.equal(rDisc.status, 200);
+        const rComp = await fetch(`${srv.url}/api/v1/projects/p100x/compass?name=turbo`, { headers: hdr });
+        assert.equal(rComp.status, 200);
+        const compBody = (await rComp.json()) as { name: string };
+        assert.equal(compBody.name, "turbo");
+        const rForge = await fetch(`${srv.url}/api/v1/projects/p100x/forge`, {
+          method: "POST",
+          headers: hdr,
+          body: JSON.stringify({ name: "rest-preview", kind: "code", apply: false }),
+        });
+        assert.equal(rForge.status, 201);
+        const forgeBody = (await rForge.json()) as { applied: boolean; name: string };
+        assert.equal(forgeBody.applied, false);
+        assert.equal(forgeBody.name, "rest-preview");
+      } finally {
+        await srv.close();
+      }
+      repo.close();
+
+      // 8. UI SSR checks for CommandPalette, TrajectoryChart, MissionForge, and upgraded RepoClimbsView + built dist/app.html
+      const cmdHtml = renderToStaticMarkup(
+        React.createElement(CommandPalette, {
+          open: true,
+          onClose: () => {},
+          items: [{ id: "n1", group: "Actions", label: "New climb (Mission Forge)", shortcut: "n", onSelect: () => {} }],
+        }),
+      );
+      assert.match(cmdHtml, /Command palette/);
+      assert.match(cmdHtml, /New climb \(Mission Forge\)/);
+
+      const trajHtml = renderToStaticMarkup(
+        React.createElement(TrajectoryChart, {
+          rows: [
+            { kind: "step", step: 1, result: "kept", score: 0.85, devScore: 0.85, valScore: 0.82, idea: "step 1", why: null },
+            { kind: "holdout", result: "holdout", score: 0.81, idea: null, why: "cp1" },
+          ],
+          baseline: 0.5,
+          target: 0.9,
+          holdoutTarget: 0.85,
+          direction: "max",
+        }),
+      );
+      assert.match(trajHtml, /Score trajectory/);
+      assert.match(trajHtml, /Blind Val/);
+      assert.match(trajHtml, /Sealed Holdout/);
+
+      const forgeHtml = renderToStaticMarkup(
+        React.createElement(MissionForge, {
+          onDiscover: async () => disc,
+          onForge: async () => forged,
+          initialDiscovery: disc,
+        }),
+      );
+      assert.match(forgeHtml, /What are you improving\?/);
+      assert.match(forgeHtml, /Forge &amp; Seal Holdout Vault/);
+
+      const climbsHtml = renderToStaticMarkup(
+        React.createElement(RepoClimbsView, {
+          payload: { ...scanAfterMut, autoTrackClimbs: true },
+          loading: false,
+          onRefresh: () => {},
+          onDiscover: async () => disc,
+          onForge: async () => forged,
+          onLoadCompass: async () => compass,
+          onSteerClimb: async () => ({ ok: true, message: "ok" }),
+          initialSelectedClimbId: turboScanned!.id,
+        }),
+      );
+      assert.match(climbsHtml, /Mission Compass/);
+      assert.match(climbsHtml, /\+ New climb/);
+      assert.match(climbsHtml, /Ablate Bloat/);
+      assert.match(climbsHtml, /3-Split Trajectory/);
+      assert.match(climbsHtml, /Worst slice:/);
+
+      const builtHtml = readFileSync(join(PLUGIN_ROOT, "dist", "app.html"), "utf8");
+      assert.match(builtHtml, /hc-cmdk-dialog/);
+      assert.match(builtHtml, /hc-forge-card/);
+      assert.match(builtHtml, /cl-compass/);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("parallel dev+val splits, fail-fast val skip on serial min, race tip + STALL command, and noise/divergence warnings", () => {
+    const work = mkdtempSync(join(tmpdir(), "hc-fast-splits-"));
+    try {
+      const repoDir = join(work, "repo");
+      mkdirSync(repoDir, { recursive: true });
+      const git = (args: string[]) =>
+        execFileSync("git", args, { cwd: repoDir, encoding: "utf8" });
+      git(["init", "-q"]);
+      git(["config", "user.email", "t@example.com"]);
+      git(["config", "user.name", "Test"]);
+
+      const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+      const runClimb = (args: string[], env?: Record<string, string>) =>
+        execFileSync("python3", [climbPy, ...args], {
+          cwd: repoDir,
+          encoding: "utf8",
+          env: { ...process.env, ...env },
+        });
+
+      const valRanMarker = join(work, "val-ran.txt");
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 40, val: 20, sleep: 0.45 }));
+      writeFileSync(
+        join(repoDir, "eval_dev.py"),
+        "import json, time\nd = json.load(open('scores.json'))\ntime.sleep(d.get('sleep', 0))\nprint(d['dev'])\n",
+      );
+      writeFileSync(
+        join(repoDir, "eval_val.py"),
+        `import json, time\nd = json.load(open('scores.json'))\nopen(${JSON.stringify(valRanMarker)}, 'a').write('ran\\n')\ntime.sleep(d.get('sleep', 0))\nprint(d['val'])\n`,
+      );
+      git(["add", "."]);
+      git(["commit", "-q", "-m", "init"]);
+
+      // 1. Parallel dev + val execution (default): two 0.45s splits run concurrently in < 0.85s
+      const t0 = Date.now();
+      runClimb([
+        "init", "fast-par",
+        "--goal", "Verify parallel splits and warnings",
+        "--check", "python3 eval_dev.py",
+        "--val", "python3 eval_val.py",
+        "--select-on", "val",
+        "--direction", "max",
+        "--target", "80",
+      ]);
+      const initElapsed = (Date.now() - t0) / 1000;
+      const initRunLog = readFileSync(join(repoDir, ".hill-climb", "fast-par", "running.log"), "utf8");
+      assert.match(initRunLog, /running in parallel|baselines in parallel/i);
+      assert.ok(initElapsed < 2.5, `expected fast parallel init, got ${initElapsed}s`);
+
+      // Step 1: Val improves (20 -> 50) while Dev regresses (40 -> 25) => triggers SPLIT DIVERGENCE WARNING
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 25, val: 50, sleep: 0.45 }));
+      const tTry = Date.now();
+      const step1Out = runClimb(["try", "Val up dev down"]);
+      const tryElapsed = (Date.now() - tTry) / 1000;
+      assert.match(step1Out, /kept/);
+      assert.match(step1Out, /SPLIT DIVERGENCE WARNING/);
+      const tryRunLog = readFileSync(join(repoDir, ".hill-climb", "fast-par", "running.log"), "utf8");
+      assert.match(tryRunLog, /dev check \+ blind val split running in parallel/);
+      const step1Row = JSON.parse(
+        readFileSync(join(repoDir, ".hill-climb", "fast-par", "log.jsonl"), "utf8").trim().split("\n").pop()!,
+      );
+      assert.ok(step1Row.seconds < 0.85, `parallel try should record wall-clock < 0.85s, got ${step1Row.seconds}s (elapsed ${tryElapsed}s)`);
+
+      // Simulate 3 undone steps with distinct ideas to trigger STALL + Noise tip + Race tip
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 25, val: 40, sleep: 0 }));
+      runClimb(["try", "Alpha parser experiment"]);
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 25, val: 41, sleep: 0 }));
+      runClimb(["try", "Beta crawler timeout"]);
+      // Bump logged durations in log.jsonl so average >= 60s to verify Race tip fires on slow checks
+      const logPath = join(repoDir, ".hill-climb", "fast-par", "log.jsonl");
+      const patchedLines = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((ln) => {
+          const obj = JSON.parse(ln);
+          if (obj.kind === "step") obj.seconds = 120;
+          return JSON.stringify(obj);
+        });
+      writeFileSync(logPath, patchedLines.join("\n") + "\n");
+
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 25, val: 42, sleep: 0 }));
+      const step4Out = runClimb(["try", "Gamma cache eviction"]);
+      assert.match(step4Out, /STALL: 3 steps without gain/);
+      assert.match(step4Out, /climb\.py race start lane-a lane-b lane-c --name fast-par/);
+      assert.match(step4Out, /Race tip: checks average/);
+      assert.match(step4Out, /Noise tip: runs=1 with select_on=val and min_gain=0/);
+
+      // Running check-noise clears Noise tip
+      runClimb(["check-noise", "fast-par", "--runs", "2"]);
+      const statusAfterNoise = runClimb(["status", "fast-par"]);
+      assert.doesNotMatch(statusAfterNoise, /Noise tip:/);
+      assert.match(statusAfterNoise, /SPLIT DIVERGENCE WARNING/);
+
+      // 2. Fail-fast --val skip under --serial-splits + --select-on min
+      git(["switch", "-q", "-"]);
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 50, val: 50, sleep: 0 }));
+      git(["add", "scores.json"]);
+      git(["commit", "-q", "-m", "reset for min-split"]);
+      runClimb([
+        "init", "serial-min",
+        "--goal", "Verify fail-fast val skip",
+        "--check", "python3 eval_dev.py",
+        "--val", "python3 eval_val.py",
+        "--select-on", "min",
+        "--serial-splits",
+        "--direction", "max",
+        "--target", "80",
+      ]);
+      rmSync(valRanMarker, { force: true });
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 30, val: 90, sleep: 0 }));
+      const ffOut = runClimb(["try", "Dev regresses so skip val"]);
+      assert.match(ffOut, /undone/);
+      assert.match(ffOut, /val=skipped/);
+      assert.equal(existsSync(valRanMarker), false, "val command must not execute when fail-fast skipped");
+      const ffRow = JSON.parse(
+        readFileSync(join(repoDir, ".hill-climb", "serial-min", "log.jsonl"), "utf8").trim().split("\n").pop()!,
+      );
+      assert.equal(ffRow.val_skipped, "dev_below_best");
+
+      // 3. race check populates EvalCache so race promote on unchanged HEAD hits cache (zero double-eval!)
+      runClimb(["race", "start", "lane-cache", "--name", "serial-min"]);
+      const raceStatus = JSON.parse(runClimb(["race", "status", "--name", "serial-min", "--json"]));
+      const laneMeta = raceStatus.lanes.find((l: { lane: string }) => l.lane === "lane-cache");
+      writeFileSync(join(laneMeta.worktree, "scores.json"), JSON.stringify({ dev: 65, val: 65, sleep: 0 }));
+      runClimb(["race", "check", "lane-cache", "Cached lane win", "--name", "serial-min"]);
+      rmSync(valRanMarker, { force: true });
+      const promoteOut = runClimb(["race", "promote", "lane-cache", "--name", "serial-min"]);
+      assert.match(promoteOut, /kept/);
+      assert.equal(existsSync(valRanMarker), false, "race promote on unchanged HEAD must hit EvalCache instead of re-running val");
+      const promotedRow = JSON.parse(
+        readFileSync(join(repoDir, ".hill-climb", "serial-min", "log.jsonl"), "utf8").trim().split("\n").pop()!,
+      );
+      assert.equal(promotedRow.from_cache, true);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("100x unlock loop: HILLCLIMB_CASSETTE_DB (stripped on holdout), climb.py diagnose Pareto, --probe-target gate, and race complementarity", () => {
+    const work = mkdtempSync(join(tmpdir(), "hc-unlock-100x-"));
+    try {
+      const repoDir = join(work, "repo");
+      mkdirSync(repoDir, { recursive: true });
+      const git = (args: string[]) =>
+        execFileSync("git", args, { cwd: repoDir, encoding: "utf8" });
+      git(["init", "-q"]);
+      git(["config", "user.email", "t@example.com"]);
+      git(["config", "user.name", "Test"]);
+
+      const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+      const hcParent = join(PLUGIN_ROOT, "assets", "engine");
+      const runClimb = (args: string[]) =>
+        execFileSync("python3", [climbPy, ...args], {
+          cwd: repoDir,
+          encoding: "utf8",
+          env: { ...process.env, PYTHONPATH: hcParent },
+        });
+
+      const holdoutEnvSeen = join(work, "holdout-cassette-env.txt");
+      writeFileSync(
+        join(repoDir, "state.json"),
+        JSON.stringify({ c1: "fail", c2: "fail", c3: "partial", probe_score: 50 }),
+      );
+      writeFileSync(
+        join(repoDir, "eval_dev.py"),
+        [
+          "import json, os",
+          "from hc.cassette import Cassette",
+          "st = json.load(open('state.json'))",
+          "cas = Cassette()",
+          "calls = 0",
+          "def fetch(k):",
+          "    global calls",
+          "    calls += 1",
+          "    return {'ok': True, 'k': k}",
+          "for k in ('c1', 'c2', 'c3'):",
+          "    cas.cached('http', f'https://example.com/{k}', lambda k=k: fetch(k))",
+          "pts = 0.0",
+          "for k, v in (('c1', st['c1']), ('c2', st['c2']), ('c3', st['c3'])):",
+          "    if v == 'pass':",
+          "        print(f'{k}.com: Alice (CEO) <a@{k}.com> [verified]')",
+          "        pts += 1.0",
+          "    elif v == 'partial':",
+          "        print(f'{k}.com: Bob (Owner) <b@{k}.com> [held_catch_all]')",
+          "        pts += 0.6",
+          "    else:",
+          "        print(f'{k}.com: miss (emails=0, pages=0)')",
+          "print(round(100.0 * pts / 3.0, 2))",
+        ].join("\n") + "\n",
+      );
+      writeFileSync(
+        join(repoDir, "eval_holdout.py"),
+        [
+          "import os",
+          `open(${JSON.stringify(holdoutEnvSeen)}, 'w').write(str(os.environ.get('HILLCLIMB_CASSETTE_DB') or 'UNSET'))`,
+          "print(50.0)",
+        ].join("\n") + "\n",
+      );
+      writeFileSync(
+        join(repoDir, "probe.py"),
+        "import json\nprint(json.load(open('state.json'))['probe_score'])\n",
+      );
+      git(["add", "."]);
+      git(["commit", "-q", "-m", "init"]);
+
+      // 1. Init populates cassette on dev and strips HILLCLIMB_CASSETTE_DB on holdout
+      runClimb([
+        "init", "unlock-test",
+        "--goal", "Verify cassette, diagnose, probe-target, and race complementarity",
+        "--check", "python3 eval_dev.py",
+        "--holdout", "python3 eval_holdout.py",
+        "--probe", "python3 probe.py",
+        "--probe-target", "40",
+        "--direction", "max",
+        "--target", "90",
+      ]);
+      assert.equal(readFileSync(holdoutEnvSeen, "utf8").trim(), "UNSET", "holdout must NEVER see HILLCLIMB_CASSETTE_DB");
+
+      const casStats = JSON.parse(runClimb(["cassette", "status", "unlock-test", "--json"]));
+      assert.equal(casStats.exists, true);
+      assert.equal(casStats.entries, 3);
+      assert.equal(casStats.namespaces.http.entries, 3);
+
+      // 2. climb.py diagnose produces Pareto buckets + 2+ orthogonal race lanes
+      const diag = JSON.parse(runClimb(["diagnose", "unlock-test", "--json"]));
+      assert.equal(diag.total_cases, 3);
+      assert.equal(diag.fail_count, 2);
+      assert.equal(diag.partial_count, 1);
+      assert.ok(diag.buckets.length >= 2);
+      assert.ok(diag.lane_suggestions.length >= 2);
+      assert.match(diag.race_cmd, /^climb\.py race start /);
+
+      // 3. --probe-target fails fast when probe score drops below 40
+      writeFileSync(
+        join(repoDir, "state.json"),
+        JSON.stringify({ c1: "pass", c2: "pass", c3: "pass", probe_score: 10 }),
+      );
+      const probeFailOut = runClimb(["try", "Regressed probe should fail fast"]);
+      assert.match(probeFailOut, /undone.*probe score 10 < probe_target 40/);
+
+      // 4. Race complementarity detects unique fixes across lane-a and lane-b
+      runClimb(["race", "start", "lane-a", "lane-b", "--name", "unlock-test"]);
+      const rs0 = JSON.parse(runClimb(["race", "status", "--name", "unlock-test", "--json"]));
+      const wtA = rs0.lanes.find((l: { lane: string }) => l.lane === "lane-a").worktree;
+      const wtB = rs0.lanes.find((l: { lane: string }) => l.lane === "lane-b").worktree;
+      writeFileSync(join(wtA, "state.json"), JSON.stringify({ c1: "pass", c2: "fail", c3: "partial", probe_score: 50 }));
+      writeFileSync(join(wtB, "state.json"), JSON.stringify({ c1: "fail", c2: "pass", c3: "partial", probe_score: 50 }));
+      runClimb(["race", "check", "lane-a", "Fix c1", "--name", "unlock-test"]);
+      runClimb(["race", "check", "lane-b", "Fix c2", "--name", "unlock-test"]);
+      const rs1 = JSON.parse(runClimb(["race", "status", "--name", "unlock-test", "--json"]));
+      assert.deepEqual(rs1.complementarity.lanes["lane-a"].fixed, ["c1.com"]);
+      assert.deepEqual(rs1.complementarity.lanes["lane-b"].fixed, ["c2.com"]);
+      assert.equal(rs1.complementarity.graft_pairs.length, 1);
+      assert.match(rs1.complementarity.graft_pairs[0].command, /climb\.py race graft lane-a lane-b/);
+
+      // Cassette clear works
+      const cleared = JSON.parse(runClimb(["cassette", "clear", "unlock-test", "--json"]));
+      assert.equal(cleared.cleared, 3);
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

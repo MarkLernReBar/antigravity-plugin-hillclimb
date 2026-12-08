@@ -27677,9 +27677,10 @@ var require_dist = __commonJS({
 });
 
 // src/mcp-server.ts
-import { readFileSync as readFileSync8, realpathSync as realpathSync5 } from "node:fs";
-import { dirname as dirname6, join as join9, resolve as resolve8 } from "node:path";
-import { fileURLToPath as fileURLToPath4 } from "node:url";
+import { execFileSync as execFileSync2 } from "node:child_process";
+import { existsSync as existsSync7, readFileSync as readFileSync11, realpathSync as realpathSync5 } from "node:fs";
+import { dirname as dirname6, join as join12, resolve as resolve8 } from "node:path";
+import { fileURLToPath as fileURLToPath5 } from "node:url";
 
 // node_modules/zod/v3/helpers/util.js
 var util;
@@ -40716,17 +40717,23 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
   const holdouts = rows.filter((row) => row.kind === "holdout").map((row) => ({
     score: typeof row.score === "number" ? row.score : 0,
     why: redactSecrets(row.why ?? ""),
-    visible: typeof row.visible === "number" && Number.isFinite(row.visible) ? row.visible : null
+    visible: typeof row.visible === "number" && Number.isFinite(row.visible) ? row.visible : null,
+    holdoutMode: typeof row.holdout_mode === "string" ? row.holdout_mode : null
   }));
   const holdoutTarget = typeof card.holdout_target === "number" && Number.isFinite(card.holdout_target) ? card.holdout_target : null;
+  const hasUnresolvedHoldoutTarget = holdoutTarget === null && typeof card.holdout_target_text === "string" && card.holdout_target_text.trim().length > 0;
   const devTargetReached = card.target !== null && (card.direction === "max" ? card.best.score >= card.target : card.best.score <= card.target);
   let lastHoldoutRowIdx = -1;
   for (let i = 0; i < rows.length; i += 1) {
     if (rows[i]?.kind === "holdout") lastHoldoutRowIdx = i;
   }
-  const keptSinceLastHoldout = lastHoldoutRowIdx < 0 ? kept.length : rows.slice(lastHoldoutRowIdx + 1).filter((row) => row.kind === "step" && row.result === "kept").length;
-  const holdoutTargetMet = holdoutTarget === null ? null : holdouts.length > 0 && keptSinceLastHoldout === 0 && (card.direction === "max" ? holdouts[holdouts.length - 1].score >= holdoutTarget : holdouts[holdouts.length - 1].score <= holdoutTarget);
-  const reached = (card.target !== null || holdoutTarget !== null) && (card.target === null || devTargetReached) && (holdoutTarget === null || holdoutTargetMet === true);
+  const keptSinceLastHoldout = lastHoldoutRowIdx < 0 ? kept.length + rows.filter((row) => row.kind === "relock").length : rows.slice(lastHoldoutRowIdx + 1).filter((row) => row.kind === "step" && row.result === "kept" || row.kind === "relock").length;
+  const relockAfterLastHoldout = lastHoldoutRowIdx >= 0 && rows.slice(lastHoldoutRowIdx + 1).some((row) => row.kind === "relock");
+  const hasHoldoutConfigured = typeof card.holdout === "string" && card.holdout !== "";
+  const holdoutTargetMet = hasUnresolvedHoldoutTarget ? false : holdoutTarget === null ? null : holdouts.length > 0 && keptSinceLastHoldout === 0 && (card.direction === "max" ? holdouts[holdouts.length - 1].score >= holdoutTarget : holdouts[holdouts.length - 1].score <= holdoutTarget);
+  const staleRelockBlocksBar = hasHoldoutConfigured && relockAfterLastHoldout;
+  const staleHoldoutBlocksBar = hasHoldoutConfigured && (holdouts.length === 0 || keptSinceLastHoldout > 0);
+  const reached = !staleRelockBlocksBar && !staleHoldoutBlocksBar && !hasUnresolvedHoldoutTarget && (card.target !== null || holdoutTarget !== null) && (card.target === null || devTargetReached) && (holdoutTarget === null || holdoutTargetMet === true);
   const plateau = sinceGain >= PLATEAU && (lastReview === null || steps.length - lastReview >= PLATEAU);
   const verdict = reached ? "bar-reached" : stuck ? "stuck" : plateau ? "plateau" : "climbing";
   const recent = rows.slice(-recentLimit).map((row) => {
@@ -40768,33 +40775,63 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
   let lowTransferWarning = null;
   let holdoutPlateauWarning = null;
   let gapWideningWarning = null;
-  if (holdouts.length >= 2) {
-    const h0 = holdouts[0].score;
-    const h1 = holdouts[holdouts.length - 1].score;
+  let lastRelockIdx = -1;
+  for (let i = 0; i < rows.length; i += 1) {
+    if (rows[i]?.kind === "relock") lastRelockIdx = i;
+  }
+  const postRelockHoldouts = lastRelockIdx >= 0 ? rows.slice(lastRelockIdx + 1).filter((r2) => r2.kind === "holdout" && typeof r2.score === "number").map((r2) => ({
+    score: r2.score,
+    visible: typeof r2.visible === "number" && Number.isFinite(r2.visible) ? r2.visible : null,
+    why: redactSecrets(r2.why ?? ""),
+    holdoutMode: typeof r2.holdout_mode === "string" ? r2.holdout_mode : null
+  })) : [];
+  const postRelockHasSpan = postRelockHoldouts.length >= 2 && (postRelockHoldouts[0].visible !== null && postRelockHoldouts[postRelockHoldouts.length - 1].visible !== null && Math.abs(postRelockHoldouts[postRelockHoldouts.length - 1].visible - postRelockHoldouts[0].visible) > 1e-9 || Math.abs(postRelockHoldouts[postRelockHoldouts.length - 1].score - postRelockHoldouts[0].score) > 1e-9);
+  const winHoldouts = postRelockHasSpan ? postRelockHoldouts : holdouts;
+  if (winHoldouts.length >= 2) {
+    const h0 = winHoldouts[0].score;
+    const h1 = winHoldouts[winHoldouts.length - 1].score;
     holdoutGain = card.direction === "max" ? h1 - h0 : h0 - h1;
-    const v0 = holdouts[0].visible;
-    const v1 = holdouts[holdouts.length - 1].visible;
+    const v0 = winHoldouts[0].visible;
+    const v1 = winHoldouts[winHoldouts.length - 1].visible;
     const hasWindowVis = v0 !== null && v1 !== null && Math.abs(v1 - v0) > 1e-9;
     const winDevGain = hasWindowVis ? card.direction === "max" ? v1 - v0 : v0 - v1 : devGain;
-    const visDelta = hasWindowVis ? signedFmt(v1 - v0) : signedFmt(card.best.score - card.baseline);
-    if (winDevGain > 1e-9) {
-      transferRatio = Math.round(holdoutGain / winDevGain * 1e3) / 1e3;
+    const visStart = hasWindowVis ? v0 : card.baseline;
+    const visEnd = hasWindowVis ? v1 : card.best.score;
+    const visDelta = signedFmt(visEnd - visStart);
+    const devDirSpan = typeof card.target === "number" ? card.direction === "max" ? card.target - card.baseline : card.baseline - card.target : 0;
+    const hoDirSpan = typeof holdoutTarget === "number" ? card.direction === "max" ? holdoutTarget - h0 : h0 - holdoutTarget : 0;
+    const isTargetNormalized = devDirSpan > 1e-9 && hoDirSpan > 1e-9 && Math.abs(devDirSpan - hoDirSpan) / Math.max(devDirSpan, hoDirSpan) > 0.15;
+    const isIncommensurableHvScalar = !isTargetNormalized && Array.isArray(card.objectives) && card.objectives.length >= 2 && winHoldouts.some((h2) => h2.holdoutMode !== "hypervolume");
+    const v0Base = v0 !== null ? v0 : card.baseline;
+    const isBaselineNormalized = !isTargetNormalized && !isIncommensurableHvScalar && (typeof card.target !== "number" || holdoutTarget === null) && Math.abs(v0Base) > 1e-9 && Math.abs(h0) > 1e-9 && Math.max(Math.abs(v0Base), Math.abs(h0)) > 1 && v0Base * h0 > 0 && Math.max(Math.abs(v0Base), Math.abs(h0)) / Math.min(Math.abs(v0Base), Math.abs(h0)) >= 1.5;
+    const isScaleNormalized = isTargetNormalized || isBaselineNormalized;
+    const devSpan = isTargetNormalized ? devDirSpan : Math.abs(v0Base);
+    const hoSpan = isTargetNormalized ? hoDirSpan : Math.abs(h0);
+    if (winDevGain > 1e-9 && !isIncommensurableHvScalar) {
+      if (isScaleNormalized) {
+        const devProg = winDevGain / devSpan;
+        const hoProg = holdoutGain / hoSpan;
+        transferRatio = devProg > 1e-9 ? Math.round(hoProg / devProg * 1e3) / 1e3 : null;
+      } else {
+        transferRatio = Math.round(holdoutGain / winDevGain * 1e3) / 1e3;
+      }
     }
     const minG = parseMinGain(card.min_gain, card.baseline);
     const targetSpan = typeof card.target === "number" ? Math.abs(card.target - card.baseline) : 0;
-    if (devGain > 1e-9 && holdoutGain <= 1e-9) {
+    if (winDevGain > 1e-9 && holdoutGain <= 1e-9) {
       const status = holdoutGain < -1e-9 ? "regressed" : "stayed flat (zero transfer)";
-      holdoutWarning = `OVERFIT WARNING: visible improved ${number4(card.baseline)} -> ${number4(card.best.score)} (${signedFmt(card.best.score - card.baseline)}) while holdout ${status} ${number4(h0)} -> ${number4(h1)} (${signedFmt(h1 - h0)}). Investigate why gains did not transfer before confirming holdout criteria or merging.`;
-    } else if (holdoutGain > 1e-9 && winDevGain > 1e-9) {
+      holdoutWarning = `OVERFIT WARNING: visible improved ${number4(visStart)} -> ${number4(visEnd)} (${visDelta}) while holdout ${status} ${number4(h0)} -> ${number4(h1)} (${signedFmt(h1 - h0)}). Investigate why gains did not transfer before confirming holdout criteria or merging.`;
+    } else if (holdoutGain > 1e-9 && winDevGain > 1e-9 && !isIncommensurableHvScalar) {
       const floor = minG > 0 || targetSpan > 0 ? Math.max(minG * 2, targetSpan * 0.15) : Math.max(0.02, Math.abs(card.baseline) * 0.03);
-      const rawRatio = holdoutGain / winDevGain;
-      if (winDevGain >= floor && rawRatio < LOW_TRANSFER_RATIO) {
-        const pct = Math.round(rawRatio * 100);
+      const rawRatio = isScaleNormalized ? holdoutGain / hoSpan / (winDevGain / devSpan) : holdoutGain / winDevGain;
+      const roundedRatio = Math.round(rawRatio * 1e3) / 1e3;
+      if (winDevGain >= floor && roundedRatio < LOW_TRANSFER_RATIO) {
+        const pct = Math.round(roundedRatio * 100);
         lowTransferWarning = `LOW TRANSFER WARNING: only ${pct}% of visible gain (${visDelta}) transferred to blind holdout (${signedFmt(h1 - h0)}) \u2014 check for domain/category-specific overfitting or mega-bundled edits before claiming victory.`;
       }
     }
     const normGain = (n2, o) => card.direction === "max" ? n2 - o : o - n2;
-    const pts = holdouts.map((row, idx) => ({
+    const pts = winHoldouts.map((row, idx) => ({
       visible: typeof row.visible === "number" && Number.isFinite(row.visible) ? row.visible : idx === 0 ? card.baseline : card.best.score,
       holdout: row.score
     }));
@@ -40809,7 +40846,7 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
         const afterDev = normGain(lastPt.visible, ep.visible);
         const afterH = normGain(lastPt.holdout, ep.holdout);
         if (earlyH > 1e-9 && afterDev >= satFloor) {
-          const incTr = afterH / afterDev;
+          const incTr = isScaleNormalized ? afterH / hoSpan / (afterDev / devSpan) : isIncommensurableHvScalar ? afterH <= 1e-9 ? 0 : 1 : afterH / afterDev;
           if (incTr < 0.15 && (!bestCand || afterDev > bestCand.afterDev)) {
             bestCand = { i, visible: ep.visible, holdout: ep.holdout, afterDev, incTr };
           }
@@ -40820,12 +40857,22 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
         holdoutPlateauWarning = `HOLDOUT PLATEAU / DEV SATURATION WARNING: after checkpoint #${bestCand.i} (visible ${number4(bestCand.visible)}, holdout ${number4(bestCand.holdout)}), visible climbed ${signedFmt(lastPt.visible - bestCand.visible)} -> ${number4(lastPt.visible)} while blind holdout moved ${signedFmt(lastPt.holdout - bestCand.holdout)} -> ${number4(lastPt.holdout)} (${pct}% incremental transfer). Dev cases appear saturated or boosted by Dev-only heuristics.`;
       }
     }
-    const startGap = card.direction === "max" ? firstPt.visible - firstPt.holdout : firstPt.holdout - firstPt.visible;
-    const currentGap = card.direction === "max" ? lastPt.visible - lastPt.holdout : lastPt.holdout - lastPt.visible;
-    const gapDelta = currentGap - startGap;
-    const scaleRef = Math.max(Math.abs(lastPt.visible), Math.abs(card.baseline), 1e-6);
-    if (currentGap >= Math.max(0.08, scaleRef * 0.1) && gapDelta >= Math.max(0.01, scaleRef * 0.015)) {
-      gapWideningWarning = `DEV-HOLDOUT GAP WIDENING WARNING: visible-vs-holdout gap widened from ${number4(startGap)} -> ${number4(currentGap)} (${signedFmt(gapDelta)} wider; visible ${number4(lastPt.visible)} vs holdout ${number4(lastPt.holdout)}). Stop squeezing the same Dev split \u2014 diagnose baseline Dev privilege or architectural asymmetry.`;
+    if (isScaleNormalized) {
+      const cumDev0 = normGain(firstPt.visible, firstPt.visible) / devSpan;
+      const cumHo0 = normGain(firstPt.holdout, firstPt.holdout) / hoSpan;
+      const startGapN = cumDev0 - cumHo0;
+      const currentGapN = normGain(lastPt.visible, firstPt.visible) / devSpan - normGain(lastPt.holdout, firstPt.holdout) / hoSpan;
+      if (currentGapN >= 0.15 && currentGapN - startGapN >= 0.05) {
+        gapWideningWarning = `DEV-HOLDOUT GAP WIDENING WARNING: scale-normalized visible-vs-holdout gap widened from ${Math.round(startGapN * 100)}% -> ${Math.round(currentGapN * 100)}% (visible ${number4(lastPt.visible)} vs holdout ${number4(lastPt.holdout)}). Stop squeezing the same Dev split \u2014 diagnose baseline Dev privilege or architectural asymmetry.`;
+      }
+    } else if (!isIncommensurableHvScalar) {
+      const startGap = card.direction === "max" ? firstPt.visible - firstPt.holdout : firstPt.holdout - firstPt.visible;
+      const currentGap = card.direction === "max" ? lastPt.visible - lastPt.holdout : lastPt.holdout - lastPt.visible;
+      const gapDelta = currentGap - startGap;
+      const scaleRef = Math.max(Math.abs(lastPt.visible), Math.abs(card.baseline), 1e-6);
+      if (currentGap >= Math.max(0.08, scaleRef * 0.1) && gapDelta >= Math.max(0.01, scaleRef * 0.015)) {
+        gapWideningWarning = `DEV-HOLDOUT GAP WIDENING WARNING: visible-vs-holdout gap widened from ${number4(startGap)} -> ${number4(currentGap)} (${signedFmt(gapDelta)} wider; visible ${number4(lastPt.visible)} vs holdout ${number4(lastPt.holdout)}). Stop squeezing the same Dev split \u2014 diagnose baseline Dev privilege or architectural asymmetry.`;
+      }
     }
   }
   const hasHoldout = typeof card.holdout === "string" && card.holdout !== "";
@@ -40835,7 +40882,7 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
   for (let i = 0; i < rows.length; i += 1) {
     if (rows[i]?.kind === "holdout") lastHoldoutIdx = i;
   }
-  const keptSinceHoldout = rows.slice(lastHoldoutIdx + 1).filter((r2) => r2.kind === "step" && r2.result === "kept").length;
+  const keptSinceHoldout = rows.slice(lastHoldoutIdx + 1).filter((r2) => r2.kind === "step" && r2.result === "kept" || r2.kind === "relock").length;
   const relockCount = rows.filter((r2) => r2.kind === "relock").length;
   const checkpointCadence = holdoutEvery ?? HOLDOUT_CHECKPOINT_KEPT;
   const holdoutCheckpointWarning = hasHoldout && !holdoutOnce && !reached && keptSinceHoldout >= checkpointCadence ? `HOLDOUT CHECKPOINT DUE: ${keptSinceHoldout} kept step(s) since the last blind holdout check. Run: climb.py holdout ${card.name} --why checkpoint  (verifies visible gains actually transfer to unseen cases before investing more steps).` : null;
@@ -40867,6 +40914,7 @@ function summarize(files, recentLimit = 15, now = Date.now()) {
     bestStep: card.best.step,
     target: card.target,
     holdoutTarget,
+    holdoutTargetText: typeof card.holdout_target_text === "string" && card.holdout_target_text.trim() ? card.holdout_target_text.trim() : null,
     holdoutTargetMet,
     devTargetReached,
     selectOn,
@@ -41046,7 +41094,8 @@ function formatSummary(summary) {
     lines.push(`Splits: select_on=${summary.selectOn}${parts.length > 0 ? ` | ${parts.join(", ")}` : ""}`);
   }
   const bar = summary.target === null ? "none" : `${number4(summary.target)}, then ${summary.after}`;
-  const htPart = summary.holdoutTarget !== null ? ` | Holdout bar ${number4(summary.holdoutTarget)}` : "";
+  const htLabel = summary.holdoutTarget !== null ? number4(summary.holdoutTarget) : summary.holdoutTargetText;
+  const htPart = htLabel !== null ? ` | Holdout bar ${htLabel}` : "";
   const budget = summary.maxSteps ? ` of ${summary.maxSteps}` : "";
   lines.push(`Bar ${bar}${htPart}. Steps ${summary.steps}${budget}, kept ${summary.kept}, ${summary.sinceGain} since the last gain.`);
   const limit = summary.maxHours ? ` of ${number4(summary.maxHours)}` : "";
@@ -41087,10 +41136,10 @@ ${summary.notes}`);
   else if (summary.stallWarning) lines.push(summary.stallWarning);
   if (summary.notesWarning) lines.push(summary.notesWarning);
   if (summary.probeWarning) lines.push(summary.probeWarning);
-  if (summary.verdict !== "bar-reached" && summary.devTargetReached && summary.target !== null && summary.holdoutTarget !== null && summary.holdoutTargetMet === false) {
-    const hCur = summary.holdouts.length > 0 ? number4(summary.holdouts[summary.holdouts.length - 1].score) : "not yet run";
+  if (summary.verdict !== "bar-reached" && summary.devTargetReached && summary.target !== null && htLabel !== null && summary.holdoutTargetMet === false) {
+    const hCur = summary.holdouts.length > 0 ? summary.keptSinceHoldout > 0 ? `${number4(summary.holdouts[summary.holdouts.length - 1].score)} (stale: ${summary.keptSinceHoldout} kept step(s) since holdout)` : number4(summary.holdouts[summary.holdouts.length - 1].score) : "not yet run";
     lines.push(
-      `SELECTION BAR REACHED (${number4(summary.best)} meets ${number4(summary.target)}), BUT HOLDOUT TARGET NOT MET (${hCur} vs ${number4(summary.holdoutTarget)}). Keep generalizing.`
+      `SELECTION TARGET MET (${number4(summary.best)} meets ${number4(summary.target)}), BUT HOLDOUT TARGET NOT MET (${hCur} vs ${htLabel}). Keep generalizing.`
     );
   }
   const line = verdictLine(summary);
@@ -41124,12 +41173,21 @@ function formatRig(card) {
   rows.push(["Bar", bar]);
   if (typeof card.holdout_target === "number" && Number.isFinite(card.holdout_target)) {
     rows.push(["HoldoutBar", number4(card.holdout_target)]);
+  } else if (typeof card.holdout_target_text === "string" && card.holdout_target_text.trim() !== "") {
+    rows.push(["HoldoutBar", `${card.holdout_target_text.trim()} (resolves on holdout baseline)`]);
   }
   if (typeof card.val === "string" && card.val.trim() !== "") {
     rows.push(["Val split", `${redactSecrets(card.val)}
 select_on: ${card.select_on ?? "dev"} (blind aggregate-only)`]);
   }
   rows.push(["Mode", card.score_mode ?? "failure-count (legacy card)"]);
+  const hasObjectives = Array.isArray(card.objectives) && card.objectives.length >= 2;
+  if (hasObjectives) {
+    rows.push([
+      "Objectives",
+      card.objectives.map((o) => `${o.name}:${o.direction}`).join(", ") + " (Pareto hypervolume)"
+    ]);
+  }
   if (checks.length === 0) rows.push(["Check", "none recorded"]);
   checks.forEach((command2, index) => {
     const pattern = patterns.length === 1 ? patterns[0] : patterns[index];
@@ -41137,7 +41195,10 @@ select_on: ${card.select_on ?? "dev"} (blind aggregate-only)`]);
 score: ${pattern}` : command2]);
   });
   if (checks.length > 0 && patterns.length === 0) {
-    rows.push(["Score", "the last line of check output must be the number"]);
+    rows.push([
+      "Score",
+      hasObjectives ? `JSON object or key=value lines containing all objectives (${card.objectives.map((o) => o.name).join(", ")}); scored by Pareto hypervolume` : "the last line of check output must be the number"
+    ]);
   }
   if (typeof card.probe === "string" && card.probe !== "") {
     rows.push(["Probe", redactSecrets(card.probe)]);
@@ -41146,6 +41207,16 @@ score: ${pattern}` : command2]);
   if ((card.runs ?? 1) > 1) modifiers.push(`${card.runs} runs, median`);
   if (card.paired) modifiers.push("paired (old and new code in turns)");
   if (card.min_gain !== void 0 && card.min_gain !== null && String(card.min_gain) !== "0") modifiers.push(`min gain ${String(card.min_gain)}`);
+  if (card.auto_min_gain) modifiers.push("auto-min-gain");
+  if (card.stat_test) modifiers.push(`stat-test ${card.stat_test} (alpha=${card.alpha ?? 0.05})`);
+  if (card.race_early_stop) modifiers.push("F-Race early-stop");
+  if (card.prefer_simpler) modifiers.push("prefer-simpler");
+  if (card.holdout_vault || card.holdout_budget) {
+    modifiers.push(`vault isolated${card.holdout_budget ? ` (budget ${card.holdout_budget})` : ""}`);
+  }
+  if (card.thresholdout) {
+    modifiers.push(`Thresholdout (tol=${card.thresholdout_tol ?? 0.02}, noise=${card.thresholdout_noise ?? 0.01})`);
+  }
   if (modifiers.length > 0) rows.push(["Scoring", modifiers.join(", ")]);
   rows.push(["Guards", guards.length > 0 ? guards.join("\n") : "none \u2014 a kept step can break anything the check does not measure"]);
   rows.push([
@@ -41188,6 +41259,9 @@ function isSqliteBusyError(error62) {
   return msg.includes("database is locked") || errstr.includes("database is locked");
 }
 function openDatabase(dataDir = defaultDataDir()) {
+  if (dataDir === ":memory:") {
+    return new DatabaseSync(":memory:");
+  }
   mkdirSync(dataDir, { recursive: true });
   const dbPath = join(dataDir, "hillclimb.db");
   const db = new DatabaseSync(dbPath, { timeout: 5e3 });
@@ -41735,7 +41809,7 @@ ${art.citations.join(" ")}`);
     }
     return null;
   }
-  function resolveProjectId(override, directory) {
+  function resolveProjectId(override, directory, opts) {
     if (override && override.trim() !== "") {
       const found = getProject(override.trim());
       return found ? found.id : override.trim();
@@ -41744,6 +41818,11 @@ ${art.citations.join(" ")}`);
       const abs = resolve(directory.trim());
       const found = getProject(abs);
       if (found) return found.id;
+      if (opts?.readOnly) {
+        const slug2 = basename(abs).toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "project";
+        const taken = /* @__PURE__ */ new Set([...listProjects().map((p2) => p2.id), ...treeProjects()]);
+        return taken.has(slug2) ? `unregistered:${abs}` : slug2;
+      }
       const registered = registerProject({ directory: abs });
       return registered.id;
     }
@@ -42206,9 +42285,12 @@ import { basename as basename3, dirname as dirname4, isAbsolute as isAbsolute2, 
 
 // src/repo-ops.ts
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync as mkdirSync2, readdirSync as readdirSync3, readFileSync as readFileSync3, realpathSync, statSync as statSync2, writeFileSync } from "node:fs";
 import { basename as basename2, dirname as dirname2, join as join3, resolve as resolve2, sep } from "node:path";
 import { homedir as homedir2 } from "node:os";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 
 // src/errors.ts
 var HillClimbError = class extends Error {
@@ -42320,10 +42402,20 @@ function bundledKitFiles() {
   }
   return collect("");
 }
+function bundledCiFiles() {
+  readEngineSource("climb.py");
+  const root = join2(cachedRoot, "..", "ci");
+  try {
+    const entries = readdirSync2(root, { withFileTypes: true });
+    return entries.sort((a, b2) => a.name.localeCompare(b2.name)).filter((entry) => entry.isFile() && !entry.name.startsWith(".") && /\.(mjs|js|yml|yaml)$/.test(entry.name)).map((entry) => ({ path: entry.name, content: readFileSync2(join2(root, entry.name), "utf8") }));
+  } catch {
+    return [];
+  }
+}
 
 // src/repo-ops.ts
 var ENGINE_COMMANDS = [
-  'init <name> --goal "..." --check "<command>" [--val "<blind-val-cmd>" --select-on dev|val|min] [--holdout-target <bar>] [--probe "<fast-cmd>"] [--holdout-every N] --lock <check files>',
+  'init <name> --goal "..." --check "<command>" --direction min|max [--objectives "acc:max,ms:min"] [--val "<blind-val-cmd>" --select-on dev|val|min] [--holdout-target <bar>] [--holdout-vault <dir> --holdout-budget N] [--thresholdout] [--stat-test bootstrap|permutation|mcnemar|wilcoxon] [--race-early-stop] [--prefer-simpler] [--probe "<fast-cmd>"] [--holdout-every N] --lock <check files>',
   'try "<idea>"  [--fix] [--accept-drop] [--probe "<fast-cmd>"] [--guards-first]',
   "status [name]",
   'relock [name] --why "..."',
@@ -42332,12 +42424,26 @@ var ENGINE_COMMANDS = [
   "audit [name] [--strict] [--json]",
   'raise <bar> --why "..."',
   'review "<what you found>"',
-  'budget [name] [--hours N] [--steps N] [--probe "..."] [--holdout-every N] [--holdout-target <bar>] [--race-clone ...] [--off]',
+  'budget [name] [--hours N] [--steps N] [--probe "..."] [--holdout-every N] [--holdout-target <bar>] [--holdout-budget N] [--race-clone ...] [--off]',
   'race start <lane...> [--clone ...] [--exclude "*holdout*"] [--seed-patch ...]',
   'race check <lane> "<idea>"',
+  "race run [lane...] [--all] [--parallel 4] [--asha] [--auto-graft] [--json]",
+  "race graft <lane-a> <lane-b> [--json]",
   "race status [name] [--json]",
   "race promote <lane>",
   "race clean [lane...] [--all]",
+  "archive list|checkout [cell] [--name <climb>]",
+  "pareto list|select [step] [--name <climb>]",
+  "telemetry [name] [--json]",
+  "attest [name] [--out hillclimb-attestation.json] [--json]",
+  'preflight-adversarial --check "<cmd>" --baseline <num> [--direction max|min] [--json]',
+  'check-invariance --cases <file.json> --cmd "<cmd>" [--max-drop 0.1] [--json]',
+  'stress-test --cases <file.json> --cmd "<cmd>" [--max-drop 0.1] [--json]',
+  "discover [--dir <repo>] [--json]",
+  "forge <name> [--kind auto|code|perf|agent|prompt|rag|api|ui] [--dataset <file>] [--apply] [--json]",
+  "next [name] [--json]",
+  "ablate [name] [--apply] [--json]",
+  "cache [status|clear] [--name <climb>] [--json]",
   "drop [name]",
   "list",
   "save [name]",
@@ -42365,7 +42471,7 @@ function resolveRepoDirectory(directory) {
   }
   return target;
 }
-var IGNORED_STATE_DIRS = /* @__PURE__ */ new Set(["engine", "bridge", "node_modules", "venv", "tmp", "cache"]);
+var IGNORED_STATE_DIRS = /* @__PURE__ */ new Set(["engine", "bridge", "regressions", "ci", "node_modules", "venv", "tmp", "cache"]);
 var CACHE_ONLY_EXTS = /\.(?:pyc|pyo|pyd|class|o|so|dylib|swp|swo)$/i;
 function isIgnoredStateDir(name) {
   if (!name || name.startsWith(".") || name.startsWith("__")) return true;
@@ -42442,7 +42548,7 @@ function readClimb(repoPath, wanted) {
   if (names.length === 0) {
     throw new HillClimbError(`no climb in ${stateDir(repoPath)}`, {
       code: "no_climb",
-      hint: `Nothing is initialized here. Start one with: ${climbCommand(repoPath)} init <name> --goal "\u2026" --check "\u2026" --lock <check files>${preparedNote(found.prepared)}`
+      hint: `Nothing is initialized here. Start one with: ${climbCommand(repoPath)} init <name> --goal "\u2026" --check "\u2026" --direction min|max --lock <check files>${preparedNote(found.prepared)}`
     });
   }
   if (names.length > 1) {
@@ -42541,6 +42647,11 @@ function installEngine(repoPath) {
     writeLocalFile(path, kit.content);
     wrote.push(path);
   }
+  for (const ciFile of bundledCiFiles()) {
+    const path = joinPath(repoPath, ".hill-climb", "ci", ciFile.path);
+    writeLocalFile(path, ciFile.content);
+    wrote.push(path);
+  }
   clearScanCache(repoPath);
   return { engine: target, command: climbCommand(repoPath), wrote, exclude, warning };
 }
@@ -42548,10 +42659,11 @@ function formatSetupText(result, repoPath) {
   const lines = [
     `Engine: ${result.engine}`,
     `Benchmark kits: ${joinPath(repoPath, ".hill-climb", "kits")}`,
+    `CI verifier: ${joinPath(repoPath, ".hill-climb", "ci", "verify-attestation.mjs")}`,
     `CLIMB="${result.engine}/climb.py"`,
     "",
     "Next (write the check first, then start the climb in your own shell):",
-    `  ${result.command} init <name> --goal "\u2026" --check "<command>" --lock <check files>`,
+    `  ${result.command} init <name> --goal "\u2026" --check "<command>" --direction min|max --lock <check files>`,
     `  ${result.command} try "<idea>"`,
     `  ${result.command} status`,
     "",
@@ -42588,6 +42700,21 @@ function checkEngineDrift(repoPath) {
         };
       }
     }
+    for (const ciFile of bundledCiFiles()) {
+      const installedCi = readLocalFile(joinPath(stateDir(repoPath), "ci", ciFile.path));
+      if (installedCi.text === null) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/ci/${ciFile.path} is missing compared to the bundled Hill Climb plugin CI helper. Run hillclimb_setup to install it.`
+        };
+      }
+      if (installedCi.text.replace(/\r\n/g, "\n") !== ciFile.content.replace(/\r\n/g, "\n")) {
+        return {
+          status: "diverged",
+          hint: `Note: .hill-climb/ci/${ciFile.path} differs from the bundled Hill Climb plugin CI helper. Run hillclimb_setup to upgrade it.`
+        };
+      }
+    }
     return { status: "current", hint: null };
   } catch {
     return { status: "current", hint: null };
@@ -42611,12 +42738,59 @@ function branchBehindBase(repoPath, branch, base) {
 function getClimbStatus(repoPath, name, last = 15) {
   const state = readState(repoPath, name);
   const summary = summarize(state, last);
-  const text3 = formatSummary(summary);
+  const climbDir = joinPath(stateDir(repoPath), state.name);
+  const paretoFront = readParetoFront(climbDir);
+  const archiveSummary = readArchiveSummary(climbDir, state.card.direction);
+  const telemetrySummary = readTelemetrySummary(climbDir);
+  const vaultStatus = readVaultStatus(
+    state.card,
+    state.rows,
+    climbDir
+  );
+  const attestation = readAttestationSummary(climbDir);
+  const enrichedSummary = {
+    ...summary,
+    objectives: state.card.objectives ?? null,
+    paretoFront,
+    archiveSummary,
+    telemetrySummary,
+    vaultStatus,
+    attestation
+  };
+  const sotaLines = [];
+  if (paretoFront) {
+    sotaLines.push(
+      `Pareto frontier: ${paretoFront.frontier.length} point(s), hypervolume ${number4(paretoFront.hypervolume)} (${paretoFront.objectives.map((o) => `${o.name}:${o.direction}`).join(", ")})`
+    );
+  }
+  if (vaultStatus) {
+    const rem = vaultStatus.budget !== null ? `budget ${vaultStatus.remaining ?? vaultStatus.budget}/${vaultStatus.budget} remaining` : "isolated";
+    sotaLines.push(`Vault: ${rem}${vaultStatus.thresholdout ? " | Thresholdout ON" : ""}`);
+  }
+  if (archiveSummary) {
+    sotaLines.push(`MAP-Elites archive: ${archiveSummary.cellCount} niche(s)`);
+  }
+  if (telemetrySummary) {
+    sotaLines.push(
+      `Telemetry: ${telemetrySummary.totalCases} case(s)${telemetrySummary.flakyCases.length ? `, ${telemetrySummary.flakyCases.length} flaky` : ""}${telemetrySummary.failureClusters.length ? `, ${telemetrySummary.failureClusters.length} failure cluster(s)` : ""}`
+    );
+  }
+  if (attestation) {
+    sotaLines.push(
+      `Attestation: ${attestation.strictAuditClean ? "clean" : "findings"} (${attestation.commitSha ? attestation.commitSha.slice(0, 8) : "unknown"})`
+    );
+  }
+  const baseText = formatSummary(summary);
+  const text3 = sotaLines.length > 0 ? `${baseText}
+${sotaLines.join("\n")}` : baseText;
   const drift = checkEngineDrift(repoPath);
   const behindBase = branchBehindBase(repoPath, state.card.branch, state.card.base);
-  const next = summary.verdict === "bar-reached" ? `
+  const needsFinalHoldout = summary.hasHoldout && (summary.holdouts.length === 0 || summary.keptSinceHoldout > 0);
+  const next = summary.verdict === "bar-reached" ? needsFinalHoldout ? `
 
 Next: run the holdout, then the final review \u2014 ${climbCommand(repoPath)} holdout --why final` : `
+
+Next: run strict audit and final review \u2014 ${climbCommand(repoPath)} audit ${state.name} --strict` : `
 
 Next step in your shell: ${climbCommand(repoPath)} try "<idea>"`;
   const branchNote = behindBase > 0 && state.card.branch && state.card.base ? `
@@ -42624,7 +42798,7 @@ Branch warning: ${state.card.branch} is ${behindBase} commit${behindBase === 1 ?
   const driftNote = drift.status === "diverged" && drift.hint ? `
 ${drift.hint}` : "";
   return {
-    summary,
+    summary: enrichedSummary,
     text: text3,
     textWithNext: `${text3}${next}${branchNote}${driftNote}`,
     directory: repoPath,
@@ -42661,6 +42835,7 @@ ${summary.notes}`);
   const text3 = extras.length > 0 ? `${baseText}
 
 ${extras.join("\n")}` : baseText;
+  const climbDir = joinPath(stateDir(repoPath), state.name);
   return {
     text: text3,
     data: {
@@ -42673,6 +42848,7 @@ ${extras.join("\n")}` : baseText;
       probe: card.probe ? redactSecrets(card.probe) : null,
       score: card.score ?? [],
       direction: card.direction,
+      objectives: card.objectives ?? null,
       target: card.target,
       targetText: card.target_text ?? null,
       holdoutTarget: summary.holdoutTarget,
@@ -42684,6 +42860,16 @@ ${extras.join("\n")}` : baseText;
       paired: card.paired ?? false,
       scoreMode: card.score_mode ?? "failure-count",
       minGain: card.min_gain ?? 0,
+      autoMinGain: Boolean(card.auto_min_gain),
+      statTest: card.stat_test ?? null,
+      alpha: typeof card.alpha === "number" ? card.alpha : null,
+      raceEarlyStop: Boolean(card.race_early_stop),
+      preferSimpler: Boolean(card.prefer_simpler),
+      thresholdout: Boolean(card.thresholdout),
+      thresholdoutTol: typeof card.thresholdout_tol === "number" ? card.thresholdout_tol : null,
+      thresholdoutNoise: typeof card.thresholdout_noise === "number" ? card.thresholdout_noise : null,
+      holdoutVault: card.holdout_vault ?? null,
+      holdoutBudget: typeof card.holdout_budget === "number" ? card.holdout_budget : null,
       timeout: card.timeout ?? null,
       guards: (card.guards ?? []).map(redactSecrets),
       holdout: card.holdout ? redactSecrets(card.holdout) : null,
@@ -42705,7 +42891,16 @@ ${extras.join("\n")}` : baseText;
       notes: summary.notes,
       thrashWarning: summary.thrashWarning,
       stallWarning: summary.stallWarning,
-      notesWarning: summary.notesWarning
+      notesWarning: summary.notesWarning,
+      paretoFront: readParetoFront(climbDir),
+      archiveSummary: readArchiveSummary(climbDir, card.direction),
+      telemetrySummary: readTelemetrySummary(climbDir),
+      vaultStatus: readVaultStatus(
+        card,
+        state.rows,
+        climbDir
+      ),
+      attestation: readAttestationSummary(climbDir)
     }
   };
 }
@@ -42786,7 +42981,8 @@ function readTelemetrySummary(climbDir) {
       if (!t) continue;
       try {
         const obj = JSON.parse(t);
-        const cid = typeof obj.case_id === "string" ? obj.case_id : typeof obj.case === "string" ? obj.case : "";
+        const rawCid = obj.case_id ?? obj.case ?? obj.id;
+        const cid = typeof rawCid === "string" ? rawCid.trim() : typeof rawCid === "number" && Number.isFinite(rawCid) ? String(rawCid) : "";
         if (!cid) continue;
         rows.push({
           step: typeof obj.step === "number" ? obj.step : 0,
@@ -42821,7 +43017,7 @@ function readTelemetrySummary(climbDir) {
     }
     const cCases = /* @__PURE__ */ new Map();
     const cCounts = /* @__PURE__ */ new Map();
-    for (const r2 of rows.filter((x) => x.step === latestStep)) {
+    const addFailure = (r2) => {
       if (!r2.passed || r2.errorClass) {
         const label = r2.errorClass ?? "failed";
         const s2 = cCases.get(label) ?? /* @__PURE__ */ new Set();
@@ -42829,6 +43025,9 @@ function readTelemetrySummary(climbDir) {
         cCases.set(label, s2);
         cCounts.set(label, (cCounts.get(label) ?? 0) + 1);
       }
+    };
+    for (const r2 of rows.filter((x) => x.step === latestStep)) {
+      addFailure(r2);
     }
     const failureClusters = [...cCounts.entries()].sort((a, b2) => b2[1] - a[1] || a[0].localeCompare(b2[0])).slice(0, 8).map(([errorClass, count]) => ({
       errorClass,
@@ -42858,18 +43057,60 @@ function readAttestationSummary(climbDir) {
     return null;
   }
 }
-function readVaultStatus(card, rawRows) {
-  const explicitVault = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0;
+function readVaultStatus(card, rawRows, climbDir) {
+  const explicitPath = typeof card.holdout_vault === "string" && card.holdout_vault.trim().length > 0 ? card.holdout_vault.trim() : null;
   const budget = typeof card.holdout_budget === "number" && Number.isFinite(card.holdout_budget) ? card.holdout_budget : null;
-  const enabled = explicitVault || budget !== null;
+  const enabled = explicitPath !== null || budget !== null;
   const thresholdout = card.thresholdout === true;
   if (!enabled && !thresholdout) return null;
-  let remaining = budget;
-  for (const r2 of rawRows) {
-    if (r2.kind === "holdout" && r2.receipt && typeof r2.receipt === "object") {
-      const rem = r2.receipt.budget_remaining;
-      if (typeof rem === "number" && Number.isFinite(rem)) remaining = rem;
+  let vaultPath = explicitPath;
+  if (!vaultPath && budget !== null && climbDir && typeof card.name === "string" && card.name.trim()) {
+    const repoRoot = dirname2(dirname2(climbDir));
+    const realRoot = safeRealpath(repoRoot) ?? resolve2(repoRoot);
+    const repoHash = createHash("sha256").update(realRoot, "utf8").digest("hex").slice(0, 12);
+    const vaultBase = process.env.HILL_CLIMB_VAULT?.trim() || join3(homedir2(), ".hill-climb-vault");
+    vaultPath = join3(vaultBase, repoHash, card.name.trim());
+  }
+  let queriesUsed = null;
+  if (vaultPath) {
+    try {
+      const st = JSON.parse(readFileSync3(join3(vaultPath, "state.json"), "utf8"));
+      if (typeof st.queries_used === "number" && Number.isFinite(st.queries_used)) {
+        queriesUsed = st.queries_used;
+      }
+    } catch {
     }
+  }
+  let receiptRemaining = null;
+  let maxQueryIdx = 0;
+  let holdoutCount = 0;
+  for (const r2 of rawRows) {
+    if (r2.kind === "holdout") {
+      holdoutCount += 1;
+      if (r2.receipt && typeof r2.receipt === "object") {
+        const rec = r2.receipt;
+        if (typeof rec.query_index === "number" && Number.isFinite(rec.query_index)) {
+          maxQueryIdx = Math.max(maxQueryIdx, rec.query_index);
+        }
+        if (typeof rec.budget_remaining === "number" && Number.isFinite(rec.budget_remaining)) {
+          receiptRemaining = rec.budget_remaining;
+        }
+      }
+    }
+  }
+  let remaining = null;
+  if (budget !== null) {
+    if (queriesUsed !== null) {
+      remaining = Math.max(0, budget - queriesUsed);
+    } else if (maxQueryIdx > 0) {
+      remaining = Math.max(0, budget - maxQueryIdx);
+    } else if (receiptRemaining !== null) {
+      remaining = Math.min(budget, receiptRemaining);
+    } else {
+      remaining = Math.max(0, budget - holdoutCount);
+    }
+  } else {
+    remaining = receiptRemaining;
   }
   return { enabled, budget, remaining, thresholdout };
 }
@@ -43058,10 +43299,204 @@ function conversationIdFromPath(dir) {
   const m2 = /\/\.gemini\/antigravity\/worktrees\/([0-9a-f-]{36})\//i.exec(norm);
   return m2?.[1] ?? null;
 }
-var SCAN_CACHE_TTL_MS = 4e3;
+var SCAN_CACHE_TTL_MS = 6e4;
 var LIVE_RECENCY_MS = 15 * 60 * 1e3;
 var CLIMB_STAT_MEMO_MAX = 500;
 var scanCache = /* @__PURE__ */ new Map();
+function safeStatTag(path) {
+  try {
+    const st = statSync2(path);
+    return `${Math.floor(st.mtimeMs)}:${st.size}`;
+  } catch {
+    return "-";
+  }
+}
+function repoFastFingerprint(repoPath) {
+  const parts = [
+    safeStatTag(join3(repoPath, ".git", "HEAD")),
+    safeStatTag(join3(repoPath, ".git", "worktrees"))
+  ];
+  const base = stateDir(repoPath);
+  if (!existsSync(base)) return parts.join("|");
+  parts.push(safeStatTag(base));
+  try {
+    const entries = readdirSync3(base, { withFileTypes: true }).sort((a, b2) => a.name.localeCompare(b2.name));
+    for (const ent of entries) {
+      if (!ent.isDirectory() || isIgnoredStateDir(ent.name)) continue;
+      const cdir = join3(base, ent.name);
+      parts.push(
+        ent.name,
+        safeStatTag(cdir),
+        safeStatTag(join3(cdir, "card.json")),
+        safeStatTag(join3(cdir, "log.jsonl")),
+        safeStatTag(join3(cdir, "running.json")),
+        safeStatTag(join3(cdir, "pareto.json")),
+        safeStatTag(join3(cdir, "archive.json")),
+        safeStatTag(join3(cdir, "cases.jsonl")),
+        safeStatTag(join3(cdir, "attestation.json")),
+        safeStatTag(join3(cdir, "eval-cache.sqlite")),
+        safeStatTag(join3(cdir, "lanes"))
+      );
+    }
+  } catch {
+    parts.push("err");
+  }
+  return parts.join("|");
+}
+function readEvalCacheStats(climbDir) {
+  const dbPath = joinPath(climbDir, "eval-cache.sqlite");
+  if (!existsSync(dbPath)) return null;
+  let db = null;
+  try {
+    db = new DatabaseSync2(dbPath, { open: true, readOnly: true });
+    const cntRow = db.prepare("SELECT COUNT(*) as c FROM eval_cache").get();
+    const sRow = db.prepare("SELECT hits, misses, seconds_saved FROM cache_stats WHERE id = 1").get();
+    const entries = Number(cntRow?.c ?? 0);
+    const hits = Number(sRow?.hits ?? 0);
+    const misses = Number(sRow?.misses ?? 0);
+    const secondsSaved = Number(Number(sRow?.seconds_saved ?? 0).toFixed(3));
+    const total = hits + misses;
+    return { entries, hits, misses, hitRate: total > 0 ? Number((hits / total).toFixed(4)) : 0, secondsSaved };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+    }
+  }
+}
+function readSliceSummary(climbDir) {
+  const casesPath = joinPath(climbDir, "cases.jsonl");
+  if (!existsSync(casesPath)) return null;
+  try {
+    const raw = readFileSync3(casesPath, "utf8");
+    const rows = [];
+    let latestStep = -1;
+    for (const line of raw.split(/\r?\n/)) {
+      const s2 = line.trim();
+      if (!s2.startsWith("{")) continue;
+      try {
+        const o = JSON.parse(s2);
+        const cid = typeof o.case_id === "string" ? o.case_id : "";
+        if (!cid) continue;
+        const step = typeof o.step === "number" ? o.step : 0;
+        if (step > latestStep) latestStep = step;
+        const sl = String(o.slice ?? o.category ?? o.tag ?? o.domain ?? "").trim();
+        const st = typeof o.stage === "string" && o.stage.trim() ? o.stage.trim() : null;
+        rows.push({ step, caseId: cid, passed: Boolean(o.passed), slice: sl || "default", stage: st });
+      } catch {
+        continue;
+      }
+    }
+    if (latestStep < 0) return null;
+    const latest = rows.filter((r2) => r2.step === latestStep);
+    const bySlice = /* @__PURE__ */ new Map();
+    const stageFails = /* @__PURE__ */ new Map();
+    const totalFailed = /* @__PURE__ */ new Set();
+    for (const r2 of latest) {
+      let m2 = bySlice.get(r2.slice);
+      if (!m2) {
+        m2 = /* @__PURE__ */ new Map();
+        bySlice.set(r2.slice, m2);
+      }
+      const prev = m2.get(r2.caseId);
+      m2.set(r2.caseId, prev === void 0 ? r2.passed : prev && r2.passed);
+      if (!r2.passed) {
+        totalFailed.add(r2.caseId);
+        if (r2.stage) {
+          let sSet = stageFails.get(r2.stage);
+          if (!sSet) {
+            sSet = /* @__PURE__ */ new Set();
+            stageFails.set(r2.stage, sSet);
+          }
+          sSet.add(r2.caseId);
+        }
+      }
+    }
+    const sliceArr = [...bySlice.entries()].map(([slice, cMap]) => {
+      const failedCases = [...cMap.entries()].filter(([, ok]) => !ok).map(([id]) => id).sort();
+      const total = cMap.size;
+      const passRate = total > 0 ? Number(((total - failedCases.length) / total).toFixed(4)) : 1;
+      return { slice, passRate, cases: total, failedCases };
+    });
+    sliceArr.sort((a, b2) => a.passRate - b2.passRate || a.slice.localeCompare(b2.slice));
+    const worstSlice = sliceArr[0] ?? null;
+    const bestRate = sliceArr.reduce((acc, s2) => Math.max(acc, s2.passRate), 0);
+    const sliceGap = worstSlice ? Number((bestRate - worstSlice.passRate).toFixed(4)) : 0;
+    let topStageBottleneck = null;
+    if (stageFails.size > 0 && totalFailed.size > 0) {
+      const sortedStages = [...stageFails.entries()].sort((a, b2) => b2[1].size - a[1].size || a[0].localeCompare(b2[0]));
+      const [stage, set2] = sortedStages[0];
+      topStageBottleneck = { stage, failedCases: set2.size, share: Number((set2.size / totalFailed.size).toFixed(4)) };
+    }
+    if (sliceArr.length <= 1 && !topStageBottleneck && sliceArr[0]?.slice === "default") return null;
+    return { sliceCount: sliceArr.length, worstSlice, sliceGap, topStageBottleneck };
+  } catch {
+    return null;
+  }
+}
+function bundledClimbScript() {
+  const here = dirname2(fileURLToPath3(import.meta.url));
+  for (const cand of [
+    join3(here, "..", "assets", "engine", "climb.py"),
+    join3(here, "assets", "engine", "climb.py"),
+    join3(here, "..", "..", "assets", "engine", "climb.py")
+  ]) {
+    if (existsSync(cand)) return cand;
+  }
+  throw new HillClimbError("Bundled climb.py not found; reinstall the plugin.", { code: "missing_engine" });
+}
+function discoverRepository(repoPath) {
+  const dir = resolveRepoDirectory(repoPath);
+  const script = bundledClimbScript();
+  const out = execFileSync("python3", ["-B", script, "discover", "--dir", dir, "--json"], {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 15e3,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
+  });
+  return JSON.parse(out);
+}
+function forgeRepositoryClimb(repoPath, opts) {
+  const dir = resolveRepoDirectory(repoPath);
+  const name = opts.name.trim();
+  if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) {
+    throw new HillClimbError(`Invalid climb name ${JSON.stringify(opts.name)}; use lowercase letters, digits, and dashes.`, {
+      code: "invalid_climb_name"
+    });
+  }
+  const script = bundledClimbScript();
+  const argv = ["-B", script, "forge", name, "--kind", opts.kind ?? "auto", "--dir", dir, "--json"];
+  if (opts.goal?.trim()) argv.push("--goal", opts.goal.trim());
+  if (opts.dataset?.trim()) argv.push("--dataset", opts.dataset.trim());
+  if (opts.groupKey?.trim()) argv.push("--group-key", opts.groupKey.trim());
+  if (opts.candidate?.trim()) argv.push("--candidate", opts.candidate.trim());
+  if (opts.vault?.trim()) argv.push("--vault", opts.vault.trim());
+  if (opts.apply) argv.push("--apply");
+  const out = execFileSync("python3", argv, {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 2e4,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
+  });
+  clearScanCache(dir);
+  return JSON.parse(out);
+}
+function getClimbCompass(repoPath, name) {
+  const dir = resolveRepoDirectory(repoPath);
+  const script = bundledClimbScript();
+  const argv = ["-B", script, "next"];
+  if (name?.trim()) argv.push(name.trim());
+  argv.push("--json");
+  const out = execFileSync("python3", argv, {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 15e3,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
+  });
+  return JSON.parse(out);
+}
 var climbStatMemo = /* @__PURE__ */ new Map();
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -43143,7 +43578,9 @@ function readRaceLanes(climbDir, card, nowMs) {
       const valScore = typeof raw.val_score === "number" && Number.isFinite(raw.val_score) ? raw.val_score : null;
       const delta = score !== null ? Math.round((score - best) * 1e6) / 1e6 : null;
       const guardsOk = typeof raw.guards_ok === "boolean" ? raw.guards_ok : null;
-      const beatsBest = score !== null && guardsOk !== false && (card.direction === "max" ? score > best + gain : score < best - gain);
+      const isMultiObjectiveDev = Array.isArray(card.objectives) && card.objectives.length >= 2 && (!card.select_on || card.select_on === "dev");
+      const scoreBeats = score !== null && guardsOk !== false && (card.direction === "max" ? score > best + gain : score < best - gain);
+      const beatsBest = isMultiObjectiveDev ? raw.beats_best === true && guardsOk !== false : raw.beats_best !== false && scoreBeats;
       const effectiveStatus = beatsBest && status !== "promoted" && status !== "running" ? "winner" : status;
       out.push({
         lane: laneName,
@@ -43296,13 +43733,14 @@ function scanProjectClimbs(repoPath, opts) {
   const includeNotes = opts?.includeNotes ?? true;
   const cacheKey = `${normalizedMain}|${rowLimit}|${includeNotes ? 1 : 0}`;
   const nowMs = Date.now();
+  const currentFp = bypassCache ? "" : repoFastFingerprint(normalizedMain);
   if (!bypassCache) {
     const cached2 = scanCache.get(cacheKey);
     const cachedHasLiveRun = Boolean(
       cached2?.value.climbs.some((c) => c.running || c.raceLanes?.some((l) => l.status === "running"))
     );
     const effectiveTtl = cachedHasLiveRun ? 1e3 : SCAN_CACHE_TTL_MS;
-    if (cached2 && nowMs - cached2.at < effectiveTtl) {
+    if (cached2 && cached2.fp === currentFp && nowMs - cached2.at < effectiveTtl) {
       return cached2.value;
     }
   }
@@ -43478,7 +43916,31 @@ function scanProjectClimbs(repoPath, opts) {
         deltaSummary: typeof r2.delta_summary === "string" ? redactSecrets(r2.delta_summary) : null,
         skeptic: typeof r2.skeptic === "string" ? redactSecrets(r2.skeptic) : null,
         prevScore: typeof r2.prev_score === "number" && Number.isFinite(r2.prev_score) ? r2.prev_score : null,
-        visible: typeof r2.visible === "number" && Number.isFinite(r2.visible) ? r2.visible : null
+        visible: typeof r2.visible === "number" && Number.isFinite(r2.visible) ? r2.visible : null,
+        statTest: r2.stat_test && typeof r2.stat_test === "object" ? {
+          method: typeof r2.stat_test.method === "string" ? r2.stat_test.method : void 0,
+          pValue: typeof r2.stat_test.p_value === "number" && Number.isFinite(r2.stat_test.p_value) ? r2.stat_test.p_value : null,
+          alpha: typeof r2.stat_test.alpha === "number" && Number.isFinite(r2.stat_test.alpha) ? r2.stat_test.alpha : null,
+          sufficient: typeof r2.stat_test.sufficient === "boolean" ? r2.stat_test.sufficient : void 0,
+          significant: typeof r2.stat_test.significant === "boolean" ? r2.stat_test.significant : void 0,
+          n: typeof r2.stat_test.n === "number" && Number.isFinite(r2.stat_test.n) ? r2.stat_test.n : null,
+          ciLow: typeof r2.stat_test.ci_low === "number" && Number.isFinite(r2.stat_test.ci_low) ? r2.stat_test.ci_low : null,
+          ciHigh: typeof r2.stat_test.ci_high === "number" && Number.isFinite(r2.stat_test.ci_high) ? r2.stat_test.ci_high : null
+        } : null,
+        holdoutMode: typeof r2.holdout_mode === "string" ? r2.holdout_mode : null,
+        earlyStopped: r2.early_stopped === true,
+        runsSaved: typeof r2.runs_saved === "number" && Number.isFinite(r2.runs_saved) ? r2.runs_saved : null,
+        simpler: r2.simpler === true,
+        complexityDelta: r2.complexity_delta && typeof r2.complexity_delta === "object" ? {
+          lines: typeof r2.complexity_delta.lines === "number" ? r2.complexity_delta.lines : 0,
+          regexes: typeof r2.complexity_delta.regexes === "number" ? r2.complexity_delta.regexes : 0
+        } : null,
+        archiveCell: typeof r2.archive_cell === "string" && r2.archive_cell.trim() ? r2.archive_cell.trim() : null,
+        thresholdoutTriggered: typeof r2.thresholdout_triggered === "boolean" ? r2.thresholdout_triggered : null,
+        values: r2.values && typeof r2.values === "object" ? Object.fromEntries(
+          Object.entries(r2.values).filter(([, v2]) => typeof v2 === "number" && Number.isFinite(v2))
+        ) : null,
+        hypervolume: typeof r2.hypervolume === "number" && Number.isFinite(r2.hypervolume) ? r2.hypervolume : null
       }));
       const rawTargetText = card.target_text ?? null;
       const targetTextMatches = rawTargetText !== null && (summary.target === null || Number.isFinite(Number(rawTargetText)) && Math.abs(Number(rawTargetText) - summary.target) < 1e-9);
@@ -43563,8 +44025,16 @@ function scanProjectClimbs(repoPath, opts) {
         paretoFront: readParetoFront(climbDir),
         archiveSummary: readArchiveSummary(climbDir, card.direction),
         telemetrySummary: readTelemetrySummary(climbDir),
-        vaultStatus: readVaultStatus(card, allRows),
+        cacheStats: readEvalCacheStats(climbDir),
+        sliceSummary: readSliceSummary(climbDir),
+        vaultStatus: readVaultStatus(card, allRows, climbDir),
         attestation: readAttestationSummary(climbDir),
+        statTest: typeof card.stat_test === "string" && card.stat_test.trim() ? card.stat_test.trim() : null,
+        alpha: typeof card.alpha === "number" && Number.isFinite(card.alpha) ? card.alpha : null,
+        raceEarlyStop: Boolean(card.race_early_stop),
+        autoMinGain: Boolean(card.auto_min_gain),
+        preferSimpler: Boolean(card.prefer_simpler),
+        objectives: Array.isArray(card.objectives) ? card.objectives : null,
         hasBestOutput,
         hasLastOutput
       });
@@ -43642,15 +44112,15 @@ function scanProjectClimbs(repoPath, opts) {
     climbs,
     warnings
   };
-  scanCache.set(cacheKey, { at: Date.now(), value: result });
+  scanCache.set(cacheKey, { at: Date.now(), fp: currentFp || repoFastFingerprint(normalizedMain), value: result });
   return result;
 }
 
 // src/search-bridge.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 import { readFileSync as readFileSync4, readdirSync as readdirSync4 } from "node:fs";
 import { dirname as dirname3, join as join4, resolve as resolve3 } from "node:path";
-import { fileURLToPath as fileURLToPath3 } from "node:url";
+import { fileURLToPath as fileURLToPath4 } from "node:url";
 var BridgeError = class extends Error {
   code;
   constructor(code, message2) {
@@ -43685,7 +44155,21 @@ function digestFor(outcome2, engine, criterionIds2, rig) {
       preflight: rig.preflight,
       scoreMode: rig.scoreMode,
       paired: rig.paired,
-      hard: rig.hard
+      hard: rig.hard,
+      val: rig.val,
+      selectOn: rig.selectOn,
+      holdoutTarget: rig.holdoutTarget,
+      holdoutVault: rig.holdoutVault,
+      holdoutBudget: rig.holdoutBudget,
+      thresholdout: rig.thresholdout,
+      thresholdoutTol: rig.thresholdoutTol,
+      thresholdoutNoise: rig.thresholdoutNoise,
+      statTest: rig.statTest,
+      alpha: rig.alpha,
+      raceEarlyStop: rig.raceEarlyStop,
+      autoMinGain: rig.autoMinGain,
+      objectives: rig.objectives,
+      preferSimpler: rig.preferSimpler
     } : {
       problemId: rig.problemId,
       metric: rig.metric,
@@ -43696,7 +44180,7 @@ function digestFor(outcome2, engine, criterionIds2, rig) {
       tuneBudget: rig.climber?.tuneBudget
     }
   };
-  return createHash("sha256").update(canonical(body)).digest("hex");
+  return createHash2("sha256").update(canonical(body)).digest("hex");
 }
 function canonical(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
@@ -43729,7 +44213,7 @@ function slug(text3) {
 function climbNameFor(runId) {
   const full = slug(runId);
   if (full.length <= 41) return full;
-  const suffix = createHash("sha256").update(full).digest("hex").slice(0, 8);
+  const suffix = createHash2("sha256").update(full).digest("hex").slice(0, 8);
   const head = full.slice(0, 41 - suffix.length - 1).replace(/-+$/, "");
   return `${head}-${suffix}`;
 }
@@ -43840,6 +44324,9 @@ function recipe(input2) {
     prompt: brief({ workspace, outcome: outcome2, ancestors, rig, binding, track: track2, activation: built.activation, proof: built.proof, markerPath, receiptPath })
   };
 }
+function validateRig(outcome2, rig) {
+  validate2(outcome2, rig);
+}
 function validate2(outcome2, rig) {
   if (outcome2.criteria.length === 0) {
     throw new BridgeError("bad_criterion", `${outcome2.key} has no criteria, so there is nothing to score`);
@@ -43869,6 +44356,59 @@ function validate2(outcome2, rig) {
     }
     if (rig.preflight !== void 0 && rig.preflight.trim() === "") {
       throw new BridgeError("bad_preflight", "rig.preflight must name a command that verifies the check, or be omitted");
+    }
+    const sel = rig.selectOn ?? "dev";
+    if (sel !== "dev" && sel !== "val" && sel !== "min") {
+      throw new BridgeError("bad_select_on", `rig.selectOn must be dev, val, or min, got ${JSON.stringify(rig.selectOn)}`);
+    }
+    if ((sel === "val" || sel === "min") && (!rig.val || rig.val.trim() === "")) {
+      throw new BridgeError("missing_val", `rig.selectOn "${sel}" requires rig.val`);
+    }
+    if (rig.paired && sel !== "dev") {
+      throw new BridgeError("bad_paired", 'rig.paired is only supported with rig.selectOn "dev"');
+    }
+    if (rig.holdoutTarget !== void 0 && !Number.isFinite(rig.holdoutTarget)) {
+      throw new BridgeError("bad_holdout_target", `rig.holdoutTarget must be a finite number, got ${JSON.stringify(rig.holdoutTarget)}`);
+    }
+    if (rig.holdoutBudget !== void 0 && (!Number.isSafeInteger(rig.holdoutBudget) || rig.holdoutBudget < 1 || rig.holdoutBudget > 1e3)) {
+      throw new BridgeError("bad_holdout_budget", `rig.holdoutBudget must be a positive integer between 1 and 1000, got ${JSON.stringify(rig.holdoutBudget)}`);
+    }
+    if (rig.statTest !== void 0 && !["bootstrap", "permutation", "mcnemar", "wilcoxon"].includes(rig.statTest)) {
+      throw new BridgeError("bad_stat_test", `rig.statTest must be bootstrap, permutation, mcnemar, or wilcoxon, got ${JSON.stringify(rig.statTest)}`);
+    }
+    if (rig.alpha !== void 0 && (!Number.isFinite(rig.alpha) || rig.alpha <= 0 || rig.alpha >= 0.5)) {
+      throw new BridgeError("bad_alpha", `rig.alpha must be strictly between 0 and 0.5, got ${JSON.stringify(rig.alpha)}`);
+    }
+    if (rig.thresholdoutTol !== void 0 && (!Number.isFinite(rig.thresholdoutTol) || rig.thresholdoutTol <= 0 || rig.thresholdoutTol > 1e3)) {
+      throw new BridgeError("bad_thresholdout_tol", `rig.thresholdoutTol must be a finite number > 0 and <= 1000, got ${JSON.stringify(rig.thresholdoutTol)}`);
+    }
+    if (rig.thresholdoutNoise !== void 0 && (!Number.isFinite(rig.thresholdoutNoise) || rig.thresholdoutNoise < 0 || rig.thresholdoutNoise > 1e3)) {
+      throw new BridgeError("bad_thresholdout_noise", `rig.thresholdoutNoise must be a finite number between 0 and 1000, got ${JSON.stringify(rig.thresholdoutNoise)}`);
+    }
+    if (rig.name !== void 0 && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(rig.name)) {
+      throw new BridgeError("bad_name", "climb name must be lowercase letters, digits and dashes, at most 41 characters");
+    }
+    if (rig.objectives !== void 0) {
+      const parts = rig.objectives.split(",").map((s2) => s2.trim()).filter(Boolean);
+      const seenObj = /* @__PURE__ */ new Set();
+      for (const part of parts) {
+        const idx = part.indexOf(":");
+        const name = idx > 0 ? part.slice(0, idx).trim() : "";
+        const dir = idx > 0 ? part.slice(idx + 1).trim() : "";
+        if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(name) || dir !== "max" && dir !== "min" || seenObj.has(name)) {
+          throw new BridgeError("bad_objectives", `invalid rig.objectives entry ${JSON.stringify(part)}; expected unique <name>:max|min pairs`);
+        }
+        seenObj.add(name);
+      }
+      if (seenObj.size < 2) {
+        throw new BridgeError("bad_objectives", "rig.objectives requires at least 2 unique <name>:max|min pairs");
+      }
+      if (rig.direction === "min") {
+        throw new BridgeError("bad_direction", 'rig.objectives always maximizes Pareto hypervolume; set rig.direction to "max"');
+      }
+      if (rig.statTest !== void 0) {
+        throw new BridgeError("bad_stat_test", "rig.objectives cannot be combined with single-scalar rig.statTest");
+      }
     }
   } else {
     if (!PROBLEM_ID.test(rig.problemId)) {
@@ -43946,7 +44486,7 @@ function repoRecipe(args) {
     // line (and therefore its stored activation) byte for byte.
     ...rig.scoreMode !== void 0 ? ["--score-mode", rig.scoreMode] : [],
     "--direction",
-    rig.direction,
+    rig.objectives !== void 0 ? "max" : rig.direction,
     "--target",
     shellQuote(String(rig.target)),
     ...rig.guard.flatMap((command2) => ["--guard", shellQuote(command2)]),
@@ -43960,10 +44500,25 @@ function repoRecipe(args) {
     "--after",
     rig.after ?? "stop",
     ...rig.paired === true ? ["--paired"] : [],
-    ...rig.hard === true ? ["--hard"] : []
+    ...rig.hard === true ? ["--hard"] : [],
+    ...rig.val !== void 0 ? ["--val", shellQuote(rig.val)] : [],
+    ...rig.selectOn !== void 0 ? ["--select-on", rig.selectOn] : [],
+    ...rig.holdoutTarget !== void 0 ? ["--holdout-target", shellQuote(String(rig.holdoutTarget))] : [],
+    ...rig.holdoutVault !== void 0 ? ["--holdout-vault", shellQuote(rig.holdoutVault)] : [],
+    ...rig.holdoutBudget !== void 0 ? ["--holdout-budget", String(rig.holdoutBudget)] : [],
+    ...rig.thresholdout === true ? ["--thresholdout"] : [],
+    ...rig.thresholdoutTol !== void 0 ? ["--thresholdout-tol", String(rig.thresholdoutTol)] : [],
+    ...rig.thresholdoutNoise !== void 0 ? ["--thresholdout-noise", String(rig.thresholdoutNoise)] : [],
+    ...rig.statTest !== void 0 ? ["--stat-test", rig.statTest] : [],
+    ...rig.alpha !== void 0 ? ["--alpha", String(rig.alpha)] : [],
+    ...rig.raceEarlyStop === true ? ["--race-early-stop"] : [],
+    ...rig.autoMinGain === true ? ["--auto-min-gain"] : [],
+    ...rig.objectives !== void 0 ? ["--objectives", shellQuote(rig.objectives)] : [],
+    ...rig.preferSimpler === true ? ["--prefer-simpler"] : []
   ].join(" ");
   const runDir = `.hill-climb/${name}`;
-  const verifier = `python3 ${shellQuote(climb)} holdout --why ${shellQuote(`outcome ${outcome2.key} v${outcome2.version}`)}`;
+  const hasVault = Boolean(rig.holdoutVault || rig.holdoutBudget !== void 0);
+  const verifier = `python3 ${shellQuote(climb)} holdout ${shellQuote(name)} --why ${shellQuote(`outcome ${outcome2.key} v${outcome2.version}`)}${hasVault ? " --reuse-verified" : ""}`;
   const activation = [
     "set -eu",
     `# climb.py init for ${binding.id} (${binding.digest.slice(0, 12)})`,
@@ -43978,7 +44533,15 @@ function repoRecipe(args) {
     `  ${init}`,
     "fi"
   ].join("\n");
-  const argv = ["python3", climb, "holdout", "--why", `outcome ${outcome2.key} v${outcome2.version}`];
+  const argv = [
+    "python3",
+    climb,
+    "holdout",
+    name,
+    "--why",
+    `outcome ${outcome2.key} v${outcome2.version}`,
+    ...hasVault ? ["--reuse-verified"] : []
+  ];
   const proof = receiptCommand({
     engine: "repo",
     runId: binding.id,
@@ -44362,15 +44925,19 @@ async function readWith(files, input2) {
     return { live: state.live, receipt: null, runId: marker.runId, reason: state.reason ?? "the engine has recorded no holdout score yet" };
   }
   const target = marker.rig.target;
-  const direction = marker.rig.engine === "repo" ? marker.rig.direction : marker.rig.higherIsBetter ? "max" : "min";
-  const judged = marker.rig.engine === "repo" ? [["visible best", state.live.best], ["holdout", state.holdout]] : [["holdout", state.holdout]];
-  for (const [label, value] of judged) {
-    if (reaches(value, target, marker.rig)) continue;
+  const holdoutTarget = marker.rig.engine === "repo" && marker.rig.holdoutTarget !== void 0 ? marker.rig.holdoutTarget : target;
+  const direction = marker.rig.engine === "repo" ? marker.rig.objectives !== void 0 ? "max" : marker.rig.direction : marker.rig.higherIsBetter ? "max" : "min";
+  const judged = marker.rig.engine === "repo" ? [
+    ["visible best", state.live.best, target],
+    ["holdout", state.holdout, holdoutTarget]
+  ] : [["holdout", state.holdout, holdoutTarget]];
+  for (const [label, value, bar] of judged) {
+    if (reaches(value, bar, marker.rig)) continue;
     return {
       live: state.live,
       receipt: null,
       runId: marker.runId,
-      reason: `${label} ${number4(value ?? Number.NaN)} has not reached the bar ${number4(target)} (${direction})`
+      reason: `${label} ${number4(value ?? Number.NaN)} has not reached the bar ${number4(bar)} (${direction})`
     };
   }
   const lines = parseReceiptLines(await files.read(joinPath(root, receiptPathFor(marker.runId))));
@@ -44463,7 +45030,7 @@ function sameIds(left, right) {
 }
 function reaches(best, target, rig) {
   if (best === null || !Number.isFinite(target)) return false;
-  const higher = rig.engine === "repo" ? rig.direction === "max" : rig.higherIsBetter;
+  const higher = rig.engine === "repo" ? rig.objectives !== void 0 ? true : rig.direction === "max" : rig.higherIsBetter;
   return higher ? best >= target : best <= target;
 }
 function derivedArgv(trusted, input2) {
@@ -44518,9 +45085,11 @@ function receiptText(marker, state, line) {
   const best = state.live.best === null ? "n/a" : number4(state.live.best);
   const visible = state.live.baseline === null ? "" : ` (baseline ${number4(state.live.baseline)})`;
   const target = marker.rig.target;
+  const holdoutBar = marker.rig.engine === "repo" && marker.rig.holdoutTarget !== void 0 ? marker.rig.holdoutTarget : target;
+  const higher = marker.rig.engine === "repo" ? marker.rig.objectives !== void 0 ? true : marker.rig.direction === "max" : marker.rig.higherIsBetter;
   const baseline = state.live.baseline;
-  const outcome2 = baseline === null ? "baseline not recorded, so this proves attainment, not a measured gain" : reaches(baseline, target, marker.rig) ? `baseline ${number4(baseline)} already met the bar ${number4(target)}, so this proves attainment, not a gain` : state.live.best === null ? "no visible best was recorded to compare with the baseline" : (marker.rig.engine === "repo" ? marker.rig.direction === "max" : marker.rig.higherIsBetter) ? visibleComparison(baseline, state.live.best, state.live.best > baseline) : visibleComparison(baseline, state.live.best, state.live.best < baseline);
-  return `holdout ${held} meets the bar ${number4(target)}; visible best ${best}${visible}; ${outcome2} in ${state.identity}`;
+  const outcome2 = baseline === null ? "baseline not recorded, so this proves attainment, not a measured gain" : reaches(baseline, target, marker.rig) ? `baseline ${number4(baseline)} already met the bar ${number4(target)}, so this proves attainment, not a gain` : state.live.best === null ? "no visible best was recorded to compare with the baseline" : higher ? visibleComparison(baseline, state.live.best, state.live.best > baseline) : visibleComparison(baseline, state.live.best, state.live.best < baseline);
+  return `holdout ${held} meets the bar ${number4(holdoutBar)}; visible best ${best}${visible}; ${outcome2} in ${state.identity}`;
 }
 function receiptSource(marker, state, line) {
   const verified = line.at === "" ? "" : ` at ${line.at}`;
@@ -44575,12 +45144,30 @@ async function readRepo(files, root, marker) {
   };
   const identity = `climb ${card.name}${card.best.commit ? `@${card.best.commit.slice(0, 12)}` : ""}${card.branch ? ` (${card.branch})` : ""}, ${keptCount} ${keptCount === 1 ? "step" : "steps"} kept`;
   const lastVisible = finite(lastHoldout?.visible);
-  const reached = lastHoldout !== null && lastVisible !== null && lastVisible === card.best.score;
+  let lastHoldoutIndex = -1;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r2 = rows[i];
+    if (r2 && r2.kind === "holdout" && finite(r2.score) !== null) {
+      lastHoldoutIndex = i;
+      break;
+    }
+  }
+  let editsSinceHoldout = 0;
+  if (lastHoldoutIndex >= 0) {
+    for (let i = lastHoldoutIndex + 1; i < rows.length; i += 1) {
+      const r2 = rows[i];
+      if (r2 && (r2.kind === "step" && r2.result === "kept" || r2.kind === "relock")) {
+        editsSinceHoldout += 1;
+      }
+    }
+  }
+  const relockCount = rows.filter((r2) => r2.kind === "relock").length;
+  const reached = lastHoldout !== null && lastVisible !== null && lastVisible === card.best.score && editsSinceHoldout === 0 && relockCount === 0;
   return {
     live,
     holdout: reached ? finite(lastHoldout.score) : null,
     identity,
-    reason: reached ? null : lastHoldout === null ? "no holdout has been run; run the proof command at the bar" : "the last holdout was measured against an older best; run the proof command again"
+    reason: reached ? null : relockCount > 0 ? `locked check was modified via relock (${relockCount}x) during this dispatched run; re-bind rig or get human approval before confirming` : lastHoldout === null ? "no holdout has been run; run the proof command at the bar" : editsSinceHoldout > 0 ? `the last holdout is stale (${editsSinceHoldout} kept step(s) or relock(s) since holdout); run the proof command again` : "the last holdout was measured against an older best; run the proof command again"
   };
 }
 async function readSearch(files, root, marker) {
@@ -44872,7 +45459,7 @@ function localPort(root = process.cwd()) {
   };
 }
 function assetCandidates() {
-  const here = dirname3(fileURLToPath3(import.meta.url));
+  const here = dirname3(fileURLToPath4(import.meta.url));
   return [join4(here, "..", "assets", "bridge"), join4(here, "assets", "bridge"), join4(here, "..", "..", "assets", "bridge")];
 }
 function receiptScript() {
@@ -44890,6 +45477,31 @@ function receiptScript() {
 var command = external_exports.string().trim().min(1).max(4e3);
 var commands = external_exports.array(command).min(1).max(64);
 var criterionIds = external_exports.array(external_exports.string().trim().min(1).max(96)).min(1).max(50).refine((ids) => new Set(ids).size === ids.length, "criterion ids must be unique");
+var OBJECTIVE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+function parseObjectivesSpec(spec) {
+  const trimmed = spec.trim();
+  if (!trimmed) return "objectives cannot be empty";
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const rawPart of trimmed.split(",")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const colon = part.indexOf(":");
+    if (colon <= 0) return `invalid objective "${part}"; expected "<name>:max" or "<name>:min"`;
+    const name = part.slice(0, colon).trim();
+    const dir = part.slice(colon + 1).trim();
+    if (!OBJECTIVE_NAME_RE.test(name)) return `invalid objective name "${name}"`;
+    if (dir !== "max" && dir !== "min") return `invalid direction "${dir}" for objective "${name}" (expected "max" or "min")`;
+    if (seen.has(name)) return `duplicate objective name "${name}"`;
+    seen.add(name);
+    out.push({ name, direction: dir });
+  }
+  if (out.length < 2) return "objectives requires at least 2 unique <name>:max|min entries";
+  return out;
+}
+var objectivesSpec = external_exports.string().trim().min(3).max(512).refine((val) => typeof parseObjectivesSpec(val) !== "string", {
+  message: "objectives must list at least 2 unique <name>:max|min pairs"
+});
 var repoRigObject = external_exports.object({
   engine: external_exports.literal("repo"),
   check: commands,
@@ -44898,7 +45510,7 @@ var repoRigObject = external_exports.object({
   guard: commands,
   holdout: command,
   lock: commands,
-  name: external_exports.string().trim().min(1).max(96).optional(),
+  name: external_exports.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,40}$/, "climb name must be lowercase letters, digits and dashes, at most 41 characters").optional(),
   score: external_exports.array(command).min(1).max(64).optional(),
   runs: external_exports.number().int().positive().max(1e3).optional(),
   minGain: external_exports.string().trim().min(1).max(64).regex(/^(?:\d+(?:\.\d*)?|\.\d+)%?$/, "Minimum gain must be a nonnegative number or percentage").optional(),
@@ -44909,7 +45521,21 @@ var repoRigObject = external_exports.object({
   criterionIds: criterionIds.optional(),
   scoreMode: external_exports.enum(["numeric", "failure-count"]).optional(),
   paired: external_exports.boolean().optional(),
-  hard: external_exports.boolean().optional()
+  hard: external_exports.boolean().optional(),
+  val: command.optional(),
+  selectOn: external_exports.enum(["dev", "val", "min"]).optional(),
+  holdoutTarget: external_exports.number().finite().optional(),
+  holdoutVault: external_exports.string().trim().min(1).max(1024).optional(),
+  holdoutBudget: external_exports.number().int().positive().max(1e3).optional(),
+  thresholdout: external_exports.boolean().optional(),
+  thresholdoutTol: external_exports.number().positive().max(1e3).optional(),
+  thresholdoutNoise: external_exports.number().nonnegative().max(1e3).optional(),
+  statTest: external_exports.enum(["bootstrap", "permutation", "mcnemar", "wilcoxon"]).optional(),
+  alpha: external_exports.number().gt(0).lt(0.5).optional(),
+  raceEarlyStop: external_exports.boolean().optional(),
+  autoMinGain: external_exports.boolean().optional(),
+  objectives: objectivesSpec.optional(),
+  preferSimpler: external_exports.boolean().optional()
 });
 var searchRigObject = external_exports.object({
   engine: external_exports.literal("search"),
@@ -45054,6 +45680,7 @@ function redactRigForDisplay(rig) {
       check: rig.check.map(redactSecrets),
       guard: rig.guard.map(redactSecrets),
       holdout: redactSecrets(rig.holdout),
+      ...rig.val !== void 0 ? { val: redactSecrets(rig.val) } : {},
       lock: rig.lock.map(redactSecrets),
       ...rig.score !== void 0 ? { score: rig.score.map(redactSecrets) } : {},
       ...rig.preflight !== void 0 ? { preflight: redactSecrets(rig.preflight) } : {},
@@ -45595,6 +46222,11 @@ function createRuntime(repo, overrides = {}) {
       throw new RuntimeError("bad_rig", `That is not a rig the bridge can run: ${detail}`);
     }
     const rig = parsed.data;
+    try {
+      validateRig(outcome2, rig);
+    } catch (error62) {
+      throw new RuntimeError("bad_rig", `That is not a rig the bridge can run: ${message(error62)}`);
+    }
     const body = rig.engine === "repo" && rig.scoreMode === void 0 ? { ...rig, scoreMode: RIG_SCORE_MODE.numeric } : rig;
     const stamp2 = nowIso();
     writeRigStmt.run(projectId, key2, version2, rig.engine, JSON.stringify(body), stamp2, stamp2);
@@ -46303,6 +46935,10 @@ function resolveInside(root, targetPath) {
 function message(error62) {
   return error62 instanceof Error ? error62.message : String(error62);
 }
+
+// src/auto-track.ts
+import { existsSync as existsSync4, readFileSync as readFileSync7 } from "node:fs";
+import { join as join7 } from "node:path";
 
 // src/linter.ts
 var RUBRIC = Object.freeze({
@@ -47155,6 +47791,284 @@ function lintTree(input2, now = /* @__PURE__ */ new Date()) {
   };
 }
 
+// src/telemetry-store.ts
+import { existsSync as existsSync3, readFileSync as readFileSync6 } from "node:fs";
+import { join as join6 } from "node:path";
+function ensureTelemetryTables(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS hc_case_telemetry (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id TEXT NOT NULL,
+      climb_name TEXT NOT NULL,
+      step INTEGER NOT NULL,
+      run_index INTEGER NOT NULL DEFAULT 0,
+      commit_sha TEXT,
+      case_id TEXT NOT NULL,
+      passed INTEGER NOT NULL,
+      score REAL NOT NULL,
+      latency_ms REAL,
+      error_class TEXT,
+      ts REAL,
+      UNIQUE(project_id, climb_name, step, run_index, case_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_hc_case_telemetry_proj_climb
+      ON hc_case_telemetry (project_id, climb_name, step);
+
+    CREATE TABLE IF NOT EXISTS hc_transfer_memory (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id TEXT NOT NULL,
+      climb_name TEXT NOT NULL,
+      step INTEGER NOT NULL,
+      idea TEXT NOT NULL,
+      files_json TEXT NOT NULL,
+      failure_clusters_json TEXT NOT NULL,
+      dev_delta REAL NOT NULL,
+      holdout_delta REAL NOT NULL,
+      transfer_ratio REAL NOT NULL,
+      transferred_well INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(project_id, climb_name, step)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_hc_transfer_memory_proj
+      ON hc_transfer_memory (project_id, transferred_well DESC, transfer_ratio DESC);
+  `);
+}
+function summarizeRows(rows) {
+  const byStepCase = /* @__PURE__ */ new Map();
+  let latestStep = -1;
+  for (const r2 of rows) {
+    if (r2.step > latestStep) latestStep = r2.step;
+    const key2 = `${r2.step}::${r2.caseId}`;
+    const list = byStepCase.get(key2);
+    if (list) list.push(r2);
+    else byStepCase.set(key2, [r2]);
+  }
+  const flakySet = /* @__PURE__ */ new Set();
+  for (const group of byStepCase.values()) {
+    if (group.length < 2) continue;
+    const first = group[0];
+    for (const item of group.slice(1)) {
+      if (item.passed !== first.passed || Math.abs(item.score - first.score) > 1e-9) {
+        flakySet.add(first.caseId);
+        break;
+      }
+    }
+  }
+  const clusterCases = /* @__PURE__ */ new Map();
+  const clusterCounts = /* @__PURE__ */ new Map();
+  const latestRows = latestStep >= 0 ? rows.filter((r2) => r2.step === latestStep) : [];
+  for (const r2 of latestRows) {
+    if (!r2.passed || r2.errorClass) {
+      const label = r2.errorClass ?? "failed";
+      const set2 = clusterCases.get(label) ?? /* @__PURE__ */ new Set();
+      set2.add(r2.caseId);
+      clusterCases.set(label, set2);
+      clusterCounts.set(label, (clusterCounts.get(label) ?? 0) + 1);
+    }
+  }
+  const failureClusters = [...clusterCounts.entries()].sort((a, b2) => b2[1] - a[1] || a[0].localeCompare(b2[0])).map(([errorClass, count]) => ({
+    errorClass,
+    count,
+    cases: [...clusterCases.get(errorClass) ?? []].sort()
+  }));
+  return {
+    flakyCases: [...flakySet].sort(),
+    failureClusters
+  };
+}
+function parseJsonStringArray(raw) {
+  if (typeof raw !== "string") return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+function createTelemetryStore(db) {
+  ensureTelemetryTables(db);
+  const upsertCase = db.prepare(`
+    INSERT INTO hc_case_telemetry (
+      project_id, climb_name, step, run_index, commit_sha, case_id, passed, score, latency_ms, error_class, ts
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(project_id, climb_name, step, run_index, case_id) DO UPDATE SET
+      commit_sha = excluded.commit_sha,
+      passed = excluded.passed,
+      score = excluded.score,
+      latency_ms = excluded.latency_ms,
+      error_class = excluded.error_class,
+      ts = excluded.ts
+  `);
+  const selectCases = db.prepare(`
+    SELECT step, run_index, commit_sha, case_id, passed, score, latency_ms, error_class, ts
+    FROM hc_case_telemetry
+    WHERE project_id = ? AND climb_name = ?
+    ORDER BY step ASC, run_index ASC, case_id ASC
+  `);
+  const upsertTransfer = db.prepare(`
+    INSERT INTO hc_transfer_memory (
+      project_id, climb_name, step, idea, files_json, failure_clusters_json,
+      dev_delta, holdout_delta, transfer_ratio, transferred_well, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(project_id, climb_name, step) DO UPDATE SET
+      idea = excluded.idea,
+      files_json = excluded.files_json,
+      failure_clusters_json = excluded.failure_clusters_json,
+      dev_delta = excluded.dev_delta,
+      holdout_delta = excluded.holdout_delta,
+      transfer_ratio = excluded.transfer_ratio,
+      transferred_well = excluded.transferred_well,
+      created_at = excluded.created_at
+  `);
+  const selectTransferByProject = db.prepare(`
+    SELECT id, project_id, climb_name, step, idea, files_json, failure_clusters_json,
+           dev_delta, holdout_delta, transfer_ratio, transferred_well, created_at
+    FROM hc_transfer_memory
+    WHERE project_id = ?
+    ORDER BY transferred_well DESC, transfer_ratio DESC, holdout_delta DESC, id DESC
+  `);
+  const selectTransferAll = db.prepare(`
+    SELECT id, project_id, climb_name, step, idea, files_json, failure_clusters_json,
+           dev_delta, holdout_delta, transfer_ratio, transferred_well, created_at
+    FROM hc_transfer_memory
+    ORDER BY transferred_well DESC, transfer_ratio DESC, holdout_delta DESC, id DESC
+  `);
+  function queryCaseTelemetry(projectId, climbName) {
+    const rawRows = selectCases.all(projectId, climbName);
+    const cases = rawRows.map((r2) => ({
+      step: Number(r2.step ?? 0),
+      runIndex: Number(r2.run_index ?? 0),
+      commitSha: typeof r2.commit_sha === "string" ? r2.commit_sha : null,
+      caseId: String(r2.case_id ?? ""),
+      passed: Number(r2.passed ?? 0) !== 0,
+      score: Number(r2.score ?? 0),
+      latencyMs: typeof r2.latency_ms === "number" && Number.isFinite(r2.latency_ms) ? r2.latency_ms : null,
+      errorClass: typeof r2.error_class === "string" && r2.error_class.length > 0 ? r2.error_class : null,
+      ts: typeof r2.ts === "number" && Number.isFinite(r2.ts) ? r2.ts : null
+    }));
+    const { flakyCases, failureClusters } = summarizeRows(cases);
+    return { cases, flakyCases, failureClusters };
+  }
+  const deleteCasesForClimb = db.prepare(`
+    DELETE FROM hc_case_telemetry WHERE project_id = ? AND climb_name = ?
+  `);
+  function syncClimbTelemetry(projectId, repoDir, climbName) {
+    const casesPath = join6(repoDir, ".hill-climb", climbName, "cases.jsonl");
+    let casesIngested = 0;
+    db.exec("BEGIN");
+    try {
+      deleteCasesForClimb.run(projectId, climbName);
+      if (existsSync3(casesPath)) {
+        const lines = readFileSync6(casesPath, "utf8").split(/\r?\n/);
+        for (const rawLine of lines) {
+          const trimmed = rawLine.trim();
+          if (!trimmed) continue;
+          let obj;
+          try {
+            obj = JSON.parse(trimmed);
+          } catch {
+            continue;
+          }
+          const rawCid = obj.case_id ?? obj.case ?? obj.id;
+          const caseId = typeof rawCid === "string" ? rawCid.trim() : typeof rawCid === "number" && Number.isFinite(rawCid) ? String(rawCid) : "";
+          if (!caseId) continue;
+          const step = typeof obj.step === "number" && Number.isFinite(obj.step) ? Math.trunc(obj.step) : 0;
+          const runIndex = typeof obj.run === "number" && Number.isFinite(obj.run) ? Math.trunc(obj.run) : 0;
+          const commitSha = typeof obj.commit === "string" ? obj.commit : null;
+          const passed = obj.passed === true || obj.passed === 1 ? 1 : 0;
+          const score = typeof obj.score === "number" && Number.isFinite(obj.score) ? obj.score : passed;
+          const latencyMs = typeof obj.latency_ms === "number" && Number.isFinite(obj.latency_ms) ? obj.latency_ms : null;
+          const errorClass = typeof obj.error_class === "string" && obj.error_class.trim().length > 0 ? obj.error_class.trim() : null;
+          const ts = typeof obj.ts === "number" && Number.isFinite(obj.ts) ? obj.ts : null;
+          upsertCase.run(projectId, climbName, step, runIndex, commitSha, caseId, passed, score, latencyMs, errorClass, ts);
+          casesIngested += 1;
+        }
+      }
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+    const q = queryCaseTelemetry(projectId, climbName);
+    return {
+      casesIngested,
+      flakyCases: q.flakyCases,
+      failureClusters: q.failureClusters
+    };
+  }
+  function recordTransferEntry(projectId, entry) {
+    const transferredWell = typeof entry.transferredWell === "boolean" ? entry.transferredWell : entry.transferRatio >= 0.3 && entry.holdoutDelta > 0;
+    const createdAt = (/* @__PURE__ */ new Date()).toISOString();
+    upsertTransfer.run(
+      projectId,
+      entry.climbName,
+      Math.trunc(entry.step),
+      entry.idea,
+      JSON.stringify(entry.files ?? []),
+      JSON.stringify(entry.failureClusters ?? []),
+      entry.devDelta,
+      entry.holdoutDelta,
+      entry.transferRatio,
+      transferredWell ? 1 : 0,
+      createdAt
+    );
+    const row = db.prepare(
+      "SELECT id, project_id, climb_name, step, idea, files_json, failure_clusters_json, dev_delta, holdout_delta, transfer_ratio, transferred_well, created_at FROM hc_transfer_memory WHERE project_id = ? AND climb_name = ? AND step = ?"
+    ).get(projectId, entry.climbName, Math.trunc(entry.step));
+    return {
+      id: Number(row.id),
+      projectId: String(row.project_id),
+      climbName: String(row.climb_name),
+      step: Number(row.step),
+      idea: String(row.idea),
+      files: parseJsonStringArray(row.files_json),
+      failureClusters: parseJsonStringArray(row.failure_clusters_json),
+      devDelta: Number(row.dev_delta),
+      holdoutDelta: Number(row.holdout_delta),
+      transferRatio: Number(row.transfer_ratio),
+      transferredWell: Number(row.transferred_well) !== 0,
+      createdAt: String(row.created_at)
+    };
+  }
+  function queryTransferMemory(projectId, query) {
+    const rawRows = projectId === "*" ? selectTransferAll.all() : selectTransferByProject.all(projectId);
+    const all = rawRows.map((row) => ({
+      id: Number(row.id),
+      projectId: String(row.project_id),
+      climbName: String(row.climb_name),
+      step: Number(row.step),
+      idea: String(row.idea),
+      files: parseJsonStringArray(row.files_json),
+      failureClusters: parseJsonStringArray(row.failure_clusters_json),
+      devDelta: Number(row.dev_delta),
+      holdoutDelta: Number(row.holdout_delta),
+      transferRatio: Number(row.transfer_ratio),
+      transferredWell: Number(row.transferred_well) !== 0,
+      createdAt: String(row.created_at)
+    }));
+    const needle = (query ?? "").trim().toLowerCase();
+    if (!needle) return all;
+    const terms = needle.split(/\s+/).filter(Boolean);
+    return all.filter((item) => {
+      const haystack = [
+        item.climbName,
+        item.idea,
+        ...item.files,
+        ...item.failureClusters
+      ].join(" ").toLowerCase();
+      return terms.every((t) => haystack.includes(t));
+    });
+  }
+  return {
+    syncClimbTelemetry,
+    queryCaseTelemetry,
+    recordTransferEntry,
+    queryTransferMemory
+  };
+}
+
 // src/auto-track.ts
 function climbStartedKey(climb) {
   return typeof climb.started === "number" && Number.isFinite(climb.started) ? String(climb.started) : null;
@@ -47283,6 +48197,10 @@ function climbMeetsTargetWithGain(climb) {
   if (climb.status !== "active" || climb.verdict !== "bar-reached") return false;
   if (climb.health?.overfitWarning || climb.health?.lowTransferWarning) return false;
   if (climb.health?.holdoutPlateauWarning || climb.health?.gapWideningWarning) return false;
+  if (climb.holdout) {
+    const hasHoldoutRow = climb.rows.some((r2) => r2.kind === "holdout" && r2.score !== null);
+    if (!hasHoldoutRow || (climb.keptSinceHoldout ?? 0) > 0) return false;
+  }
   if (climb.best === null) return false;
   const targetMet = climb.target === null ? true : climb.direction === "min" ? climb.best <= climb.target : climb.best >= climb.target;
   if (!targetMet) return false;
@@ -47381,6 +48299,7 @@ function climbToLiveData(climb) {
 }
 function createAutoTracker(repo) {
   const db = repo.db;
+  const telemetryStore = createTelemetryStore(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS hc_settings (
       project_id TEXT PRIMARY KEY,
@@ -47829,7 +48748,172 @@ function createAutoTracker(repo) {
       return applyTrackClimbInTx(tree, projectId, climb, autoCreated, linkedOutcomeToClimbId, now, nowMs, warnings);
     });
   }
+  function syncTelemetryAndMemory(projectId, climbs) {
+    for (const climb of climbs) {
+      if (climb.status !== "active") continue;
+      let clusters = [];
+      let caseRows = [];
+      try {
+        const synced = telemetryStore.syncClimbTelemetry(projectId, climb.directory, climb.name);
+        clusters = synced.failureClusters.map((c) => c.errorClass);
+        caseRows = telemetryStore.queryCaseTelemetry(projectId, climb.name).cases;
+      } catch {
+      }
+      let fullRows = climb.rows;
+      try {
+        const logPath = join7(climb.directory, ".hill-climb", climb.name, "log.jsonl");
+        if (existsSync4(logPath)) {
+          const parsed = [];
+          for (const line of readFileSync7(logPath, "utf8").split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              const obj = JSON.parse(trimmed);
+              parsed.push({
+                kind: String(obj.kind ?? ""),
+                step: typeof obj.step === "number" ? obj.step : null,
+                result: typeof obj.result === "string" ? obj.result : null,
+                score: typeof obj.score === "number" && Number.isFinite(obj.score) ? obj.score : null,
+                visible: typeof obj.visible === "number" && Number.isFinite(obj.visible) ? obj.visible : null,
+                idea: typeof obj.idea === "string" ? obj.idea : null,
+                why: typeof obj.why === "string" ? obj.why : null,
+                files: Array.isArray(obj.files) ? obj.files.filter((f2) => typeof f2 === "string") : [],
+                holdoutMode: typeof obj.holdout_mode === "string" ? obj.holdout_mode : null,
+                values: obj.values && typeof obj.values === "object" ? obj.values : null
+              });
+            } catch {
+            }
+          }
+          if (parsed.length > 0) fullRows = parsed;
+        }
+      } catch {
+      }
+      const holdoutIndices = [];
+      for (let i = 0; i < fullRows.length; i += 1) {
+        const r2 = fullRows[i];
+        if (r2 && r2.kind === "holdout" && typeof r2.score === "number" && Number.isFinite(r2.score)) {
+          holdoutIndices.push(i);
+        }
+      }
+      if (holdoutIndices.length < 2) continue;
+      const isMin = climb.direction === "min";
+      const gainOf = (next, prev) => isMin ? prev - next : next - prev;
+      const visibleAtOrBefore = (rowIdx, fallback) => {
+        const row = fullRows[rowIdx];
+        if (row && typeof row.visible === "number" && Number.isFinite(row.visible)) return row.visible;
+        for (let k2 = rowIdx - 1; k2 >= 0; k2 -= 1) {
+          const prev = fullRows[k2];
+          if (!prev) continue;
+          if ((prev.kind === "baseline" || prev.kind === "relock" || prev.kind === "step" && prev.result === "kept") && typeof prev.score === "number" && Number.isFinite(prev.score)) {
+            return prev.score;
+          }
+        }
+        return fallback;
+      };
+      const segments = [];
+      let curSeg = [];
+      for (const idx of holdoutIndices) {
+        if (curSeg.length > 0) {
+          const prevIdx = curSeg[curSeg.length - 1];
+          if (fullRows.slice(prevIdx + 1, idx).some((r2) => r2.kind === "relock")) {
+            segments.push(curSeg);
+            curSeg = [];
+          }
+        }
+        curSeg.push(idx);
+      }
+      if (curSeg.length > 0) segments.push(curSeg);
+      for (const seg of segments) {
+        if (seg.length < 2) continue;
+        const firstIdx = seg[0];
+        const firstHoRow = fullRows[firstIdx];
+        const hBase = firstHoRow.score;
+        const vBase = visibleAtOrBefore(firstIdx, typeof climb.baseline === "number" ? climb.baseline : null);
+        let devSpan = null;
+        let hoSpan = null;
+        if (vBase !== null && typeof climb.target === "number" && typeof climb.holdoutTarget === "number") {
+          const dSpan = gainOf(climb.target, vBase);
+          const hSpan = gainOf(climb.holdoutTarget, hBase);
+          if (dSpan > 1e-9 && hSpan > 1e-9 && Math.abs(dSpan - hSpan) / Math.max(dSpan, hSpan) > 0.15) {
+            devSpan = dSpan;
+            hoSpan = hSpan;
+          }
+        } else if ((climb.target === null || climb.holdoutTarget === null) && vBase !== null && Math.abs(vBase) > 1e-9 && Math.abs(hBase) > 1e-9 && Math.max(Math.abs(vBase), Math.abs(hBase)) > 1 && vBase * hBase > 0 && Math.max(Math.abs(vBase), Math.abs(hBase)) / Math.min(Math.abs(vBase), Math.abs(hBase)) >= 1.5) {
+          devSpan = Math.abs(vBase);
+          hoSpan = Math.abs(hBase);
+        }
+        const isIncommensurableMo = Boolean(climb.objectives && climb.objectives.length > 0) && devSpan === null && seg.some((idx) => {
+          const hr = fullRows[idx];
+          return hr?.holdoutMode !== "hypervolume" && !hr?.values;
+        });
+        if (isIncommensurableMo) continue;
+        for (let h2 = 1; h2 < seg.length; h2 += 1) {
+          const prevIdx = seg[h2 - 1];
+          const curIdx = seg[h2];
+          const windowRows = fullRows.slice(prevIdx + 1, curIdx);
+          const prevHo = fullRows[prevIdx];
+          const curHo = fullRows[curIdx];
+          const h0 = prevHo.score;
+          const h1 = curHo.score;
+          const hoDelta = Number(gainOf(h1, h0).toFixed(6));
+          const v0 = visibleAtOrBefore(prevIdx, typeof climb.baseline === "number" ? climb.baseline : null);
+          const v1 = visibleAtOrBefore(curIdx, typeof climb.best === "number" ? climb.best : null);
+          const devDelta = v0 !== null && v1 !== null ? Number(gainOf(v1, v0).toFixed(6)) : 0;
+          if (Math.abs(devDelta) <= 1e-9 && Math.abs(hoDelta) <= 1e-9) continue;
+          const keptInWindow = windowRows.filter((r2) => r2.kind === "step" && r2.result === "kept");
+          if (keptInWindow.length === 0) continue;
+          const rep = keptInWindow[keptInWindow.length - 1];
+          const stepNum = rep.step ?? h2;
+          const idea = keptInWindow.length > 1 ? keptInWindow.map((r2) => r2.idea ?? `step ${r2.step ?? "?"}`).join(" + ").slice(0, 240) : rep.idea ?? curHo.why ?? `checkpoint ${h2}`;
+          const files = [...new Set(keptInWindow.flatMap((r2) => r2.files ?? []))];
+          let ratio;
+          if (devDelta > 1e-9) {
+            if (devSpan !== null && hoSpan !== null) {
+              const devProg = devDelta / devSpan;
+              const hoProg = hoDelta / hoSpan;
+              ratio = devProg > 1e-9 ? Number((hoProg / devProg).toFixed(3)) : 0;
+            } else {
+              ratio = Number((hoDelta / devDelta).toFixed(3));
+            }
+          } else {
+            ratio = hoDelta > 0 ? 1 : 0;
+          }
+          const prevKeptStep = (() => {
+            for (let k2 = prevIdx; k2 >= 0; k2 -= 1) {
+              const r2 = fullRows[k2];
+              if (r2 && r2.kind === "step" && r2.result === "kept" && typeof r2.step === "number") return r2.step;
+            }
+            return 0;
+          })();
+          const windowClusters = (() => {
+            const set2 = /* @__PURE__ */ new Set();
+            for (const cr of caseRows) {
+              if (cr.step >= prevKeptStep && cr.step <= stepNum && (!cr.passed || cr.errorClass)) {
+                set2.add(cr.errorClass ?? "failed");
+              }
+            }
+            if (set2.size > 0) return [...set2].sort();
+            return clusters;
+          })();
+          try {
+            telemetryStore.recordTransferEntry(projectId, {
+              climbName: climb.name,
+              step: stepNum,
+              idea,
+              files,
+              failureClusters: windowClusters,
+              devDelta,
+              holdoutDelta: hoDelta,
+              transferRatio: ratio
+            });
+          } catch {
+          }
+        }
+      }
+    }
+  }
   function syncScannedClimbs(projectId, scanned) {
+    syncTelemetryAndMemory(projectId, scanned.climbs);
     const autoTrackClimbs = isAutoTrackEnabled(projectId);
     const warnings = [...scanned.warnings ?? []];
     const nowMs = Date.now();
@@ -47996,6 +49080,7 @@ function createAutoTracker(repo) {
     setAutoTrackEnabled,
     trackClimb,
     syncScannedClimbs,
+    syncTelemetryAndMemory,
     liveForOutcome,
     linkedClimbForOutcome
   };
@@ -48003,7 +49088,7 @@ function createAutoTracker(repo) {
 
 // src/mirror.ts
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
-import { basename as basename4, dirname as dirname5, join as join6 } from "node:path";
+import { basename as basename4, dirname as dirname5, join as join8 } from "node:path";
 function safeFileSlug(name) {
   return name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "item";
 }
@@ -48112,16 +49197,16 @@ async function writeMirror(directory, tree, opts) {
     "",
     ...tree.ranked.map((r2) => "- [" + r2.key + "](outcomes/" + r2.key + ".md) \xB7 " + r2.signal)
   ]);
-  const root = join6(directory.replace(/\/$/, ""), ".hillclimb");
+  const root = join8(directory.replace(/\/$/, ""), ".hillclimb");
   for (const [name, content] of entries) {
-    const fullPath = join6(root, name);
+    const fullPath = join8(root, name);
     await mkdir(dirname5(fullPath), { recursive: true });
     await writeFile(fullPath, content, "utf8");
   }
   let pruned = 0;
   for (const subdir of ["outcomes", "plans", "goals", "flows", "reports", "climbs"]) {
     const expected = expectedByDir.get(subdir);
-    const dirPath = join6(root, subdir);
+    const dirPath = join8(root, subdir);
     let dirEntries;
     try {
       dirEntries = await readdir(dirPath, { withFileTypes: true });
@@ -48131,7 +49216,7 @@ async function writeMirror(directory, tree, opts) {
     }
     for (const entry of dirEntries) {
       if (!expected.has(entry.name)) {
-        await rm(join6(dirPath, entry.name), { recursive: true, force: true });
+        await rm(join8(dirPath, entry.name), { recursive: true, force: true });
         pruned += 1;
       }
     }
@@ -48140,7 +49225,7 @@ async function writeMirror(directory, tree, opts) {
 }
 
 // src/ci-ingest.ts
-import { readFileSync as readFileSync6 } from "node:fs";
+import { readFileSync as readFileSync8 } from "node:fs";
 import { isAbsolute as isAbsolute3, resolve as resolve5 } from "node:path";
 import {
   buildEvidence,
@@ -48421,7 +49506,7 @@ function frozenBreaches(tree, frozenAt, keys) {
 function readReportText(file2, directory) {
   const full = isAbsolute3(file2) ? file2 : resolve5(directory ?? process.cwd(), file2);
   try {
-    return readFileSync6(full, "utf8");
+    return readFileSync8(full, "utf8");
   } catch (error62) {
     throw new HillClimbError(`cannot read ${full}: ${error62.message}`, {
       code: "report_unreadable"
@@ -48610,11 +49695,209 @@ function postTestEvidenceBundle(repo, options) {
   };
 }
 
+// src/production-feedback.ts
+import { existsSync as existsSync5, mkdirSync as mkdirSync4, readFileSync as readFileSync9, rmSync, writeFileSync as writeFileSync3 } from "node:fs";
+import { join as join9 } from "node:path";
+var REGRESSION_RUNNER_SCRIPT = `#!/usr/bin/env python3
+"""Auto-generated zero-dep Hill Climb production regression guard runner."""
+from __future__ import annotations
+import argparse, json, subprocess, sys
+from pathlib import Path
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Verify all recorded Hill Climb production regression fixtures.")
+    p.add_argument("--outcome", help="Optional outcome key filter")
+    p.add_argument("--cmd", help="Optional command receiving fixture JSON on stdin; must exit 0 to pass")
+    args = p.parse_args()
+    base = Path(__file__).resolve().parent
+    fixtures = sorted(base.rglob("*.json"))
+    if args.outcome:
+        fixtures = [f for f in fixtures if f.parent.name == args.outcome]
+    if not fixtures:
+        print("No regression fixtures found.")
+        return 0
+    failed = 0
+    for fp in fixtures:
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"FAIL {fp.name}: invalid JSON ({exc})", file=sys.stderr)
+            failed += 1
+            continue
+        if doc.get("schema") != "hc-regression-fixture/1" or not doc.get("traceId"):
+            print(f"FAIL {fp.name}: malformed regression fixture schema", file=sys.stderr)
+            failed += 1
+            continue
+        if args.cmd:
+            proc = subprocess.run(args.cmd, shell=True, input=json.dumps(doc), text=True, capture_output=True, timeout=60)
+            if proc.returncode != 0:
+                print(f"FAIL {fp.relative_to(base)}: command exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}", file=sys.stderr)
+                failed += 1
+    if failed:
+        print(f"Regressions failed: {failed}/{len(fixtures)}", file=sys.stderr)
+        return 1
+    print(f"Regressions verified: {len(fixtures)}/{len(fixtures)}")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+var SENSITIVE_KEY_RE = /(?:^|[-_])(?:token|jwt|secret|password|passwd|passphrase|credential|cookie|bearer|auth|authorization|session|signature|sig|private)(?:[-_]|$)|(?:api|access|refresh|client|signing|encryption|private|secret)[-_]?key|(?:session|auth)[-_]?(?:id|header)/i;
+function isSensitiveKey(key2) {
+  const snake = key2.replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2").replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  return SENSITIVE_KEY_RE.test(snake);
+}
+var SECRET_VALUE_PATTERNS = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+  /\b([a-z][a-z0-9+.-]*:\/\/)[^/\s@]*:[^/\s@]+@/gi,
+  /\b(?:sk|rk)[-_](?:proj[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{8,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{12,}\b/g,
+  /\bglpat-[A-Za-z0-9_-]{12,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi
+];
+function redactStringValue(text3) {
+  let out = redactSecrets(text3);
+  for (const re of SECRET_VALUE_PATTERNS) {
+    out = out.replace(re, (_match, proto) => typeof proto === "string" ? `${proto}[REDACTED]@` : "[REDACTED]");
+  }
+  return out;
+}
+function deepRedact(value, depth = 0) {
+  if (depth > 16) return "[TRUNCATED]";
+  if (typeof value === "string") return redactStringValue(value);
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => deepRedact(item, depth + 1));
+  const out = {};
+  for (const [k2, v2] of Object.entries(value)) {
+    if (isSensitiveKey(k2)) {
+      out[k2] = "[REDACTED]";
+    } else {
+      out[k2] = deepRedact(v2, depth + 1);
+    }
+  }
+  return out;
+}
+function safeSegment(raw, fallback) {
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+|[._]+$/g, "");
+  return cleaned.length > 0 ? cleaned.slice(0, 80) : fallback;
+}
+function ingestProductionFailure(repo, failure2) {
+  const projectInfo = repo.getProject(failure2.project);
+  const projectDir = projectInfo?.directory ?? failure2.directory ?? null;
+  if (!projectDir) {
+    throw new Error(`Project ${failure2.project} has no registered repository directory`);
+  }
+  const track2 = failure2.track ?? "main";
+  const snapBefore = repo.view(failure2.project, track2);
+  const outcomeNode = snapBefore.outcomes.find((item) => item.key === failure2.outcomeKey);
+  if (!outcomeNode) {
+    throw new Error(`Outcome ${failure2.outcomeKey} not found in project ${failure2.project}`);
+  }
+  const version2 = outcomeNode.version;
+  const knownCriteria = new Set(outcomeNode.criteria.map((c) => c.id));
+  const criterionIds2 = failure2.criterionIds && failure2.criterionIds.length > 0 ? failure2.criterionIds : outcomeNode.criteria.map((c) => c.id);
+  const unknownCriteria = criterionIds2.filter((id) => !knownCriteria.has(id));
+  if (unknownCriteria.length > 0) {
+    throw new Error(`criterion ${unknownCriteria.join(", ")} is not in ${failure2.outcomeKey} v${version2}`);
+  }
+  const treeNow = repo.read(failure2.project);
+  if (!treeNow.tracks.some((t) => t.name === track2)) {
+    throw new Error(`unknown track ${track2}`);
+  }
+  const safeOutcome = safeSegment(failure2.outcomeKey, "outcome");
+  const safeTrace = safeSegment(failure2.traceId, "trace");
+  const regressionsDir = join9(projectDir, ".hill-climb", "regressions", safeOutcome);
+  mkdirSync4(regressionsDir, { recursive: true });
+  const fixturePath = join9(regressionsDir, `${safeTrace}.json`);
+  const existedBefore = existsSync5(fixturePath);
+  const previousContent = existedBefore ? readFileSync9(fixturePath, "utf8") : null;
+  const fixturePayload = {
+    schema: "hc-regression-fixture/1",
+    project: failure2.project,
+    outcomeKey: failure2.outcomeKey,
+    criterionIds: criterionIds2,
+    traceId: safeTrace,
+    severity: failure2.severity ?? "error",
+    source: redactStringValue(failure2.source ?? "production"),
+    title: redactStringValue(failure2.title),
+    input: deepRedact(failure2.input),
+    expectedBehavior: redactStringValue(failure2.expectedBehavior),
+    actualError: redactStringValue(failure2.actualError),
+    recordedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  writeFileSync3(fixturePath, JSON.stringify(fixturePayload, null, 2) + "\n", { encoding: "utf8", mode: 384 });
+  const relFixture = `.hill-climb/regressions/${safeOutcome}/${safeTrace}.json`;
+  const evidenceText = [
+    `[${fixturePayload.severity.toUpperCase()}] ${fixturePayload.title}`,
+    `trace=${safeTrace}`,
+    `expected=${fixturePayload.expectedBehavior}`,
+    `actual=${fixturePayload.actualError}`,
+    `fixture: ${relFixture}`
+  ].join(" | ");
+  try {
+    repo.act(
+      failure2.project,
+      {
+        op: "add_evidence",
+        key: failure2.outcomeKey,
+        version: version2,
+        kind: "denies",
+        criterionIds: criterionIds2,
+        track: track2,
+        source: fixturePayload.source,
+        text: evidenceText,
+        attachments: [
+          {
+            label: `Regression fixture (${safeTrace})`,
+            path: relFixture,
+            mimeType: "application/json"
+          }
+        ]
+      },
+      { actor: failure2.actor ?? "production-feedback", via: "hook" }
+    );
+  } catch (err) {
+    try {
+      if (existedBefore && previousContent !== null) {
+        writeFileSync3(fixturePath, previousContent, { encoding: "utf8", mode: 384 });
+      } else if (!existedBefore) {
+        rmSync(fixturePath, { force: true });
+      }
+    } catch {
+    }
+    throw err;
+  }
+  const snapAfter = repo.view(failure2.project, track2);
+  const updated = snapAfter.ranked.find((item) => item.key === failure2.outcomeKey);
+  const outcomeSignal2 = updated?.signal ?? "broken";
+  const outcomeEvidence = snapAfter.evidence.filter((e) => e.key === failure2.outcomeKey);
+  const latestEvidence = outcomeEvidence[outcomeEvidence.length - 1];
+  const evidenceId = latestEvidence?.id ?? `ev-${safeTrace}`;
+  const runnerPath = join9(projectDir, ".hill-climb", "regressions", "run_regressions.py");
+  try {
+    writeFileSync3(runnerPath, REGRESSION_RUNNER_SCRIPT, { encoding: "utf8", mode: 493 });
+  } catch {
+  }
+  const suggestedGuardCommand = `python3 -B .hill-climb/regressions/run_regressions.py --outcome ${safeOutcome}`;
+  return {
+    fixturePath,
+    evidenceId,
+    outcomeSignal: outcomeSignal2,
+    suggestedGuardCommand,
+    regressionRunnerPath: runnerPath
+  };
+}
+
 // src/studies.ts
 import { realpathSync as realpathSync3 } from "node:fs";
 import { readFile, readdir as readdir2, stat } from "node:fs/promises";
 import { posix } from "node:path";
-var join7 = posix.join;
+var join10 = posix.join;
 var resolve6 = posix.resolve;
 var isAbsolute4 = posix.isAbsolute;
 var STUDY_PREVIEW_SCHEMA = "hillclimb.study.preview.v1";
@@ -49246,10 +50529,10 @@ function buildStudyPreview(options) {
       dryRun: `cd ${quote(base)} && hillclimb experiment run ${quote(specArg)} --dry-run`,
       run: `cd ${quote(base)} && hillclimb experiment run ${quote(specArg)}`,
       report: `cd ${quote(base)} && hillclimb experiment report ${quote(spec.name)} --json > ${quote(
-        join7(base, `${spec.name}-report.json`)
+        join10(base, `${spec.name}-report.json`)
       )}`,
       reportImport: `hillclimb study-report --dir ${quote(base)} --artifact ${quote(
-        join7(base, `${spec.name}-report.json`)
+        join10(base, `${spec.name}-report.json`)
       )}`,
       verifyNoise: `cd ${quote(base)} && hillclimb verify ${quote(spec.problems[0] ?? "<problem>")} --repeat 5`
     }
@@ -49330,7 +50613,7 @@ async function buildStudyReport(options) {
       hint: options.study !== null && options.study !== void 0 ? `No search is tagged study=${JSON.stringify(options.study)}. Drop --study or check the run's search.yaml.` : "Searches need `study:` and `experiment:` tags; `hillclimb experiment run` writes them."
     });
   }
-  const summaries = summarizeRows(rows, {
+  const summaries = summarizeRows2(rows, {
     control: options.control ?? controlFromSpecs(specByRun, rows),
     noiseFloor: noiseFloorFor(rows, specByRun, hillclimbDir, options.noiseFloor ?? null),
     problemFilter: options.problem ?? null,
@@ -49593,7 +50876,7 @@ function comparisonLine(comparison) {
   text3 += `; wins ${comparison.wins}, loses ${comparison.losses}, ties ${comparison.ties}`;
   return text3;
 }
-function summarizeRows(rows, options = {}) {
+function summarizeRows2(rows, options = {}) {
   const floorFor = (problemId) => {
     if (typeof options.noiseFloor === "number") return options.noiseFloor;
     if (isRecord(options.noiseFloor)) return options.noiseFloor[problemId] ?? null;
@@ -49750,7 +51033,7 @@ async function collectRows(io, root, runs, filter, truncated) {
   const runIds = [];
   const specByRun = /* @__PURE__ */ new Map();
   for (const runDir of runs) {
-    const runText = await readStrictText(io, join7(runDir, "run.yaml"), "run record");
+    const runText = await readStrictText(io, join10(runDir, "run.yaml"), "run record");
     if (runText === null) continue;
     const run = asRecord(parseYamlSubset(runText));
     const runId = typeof run.run_id === "string" ? run.run_id : basename5(runDir);
@@ -49760,27 +51043,27 @@ async function collectRows(io, root, runs, filter, truncated) {
     const spec = await loadSpecForRun(io, run, hillclimbDir, root);
     specByRun.set(runId, spec);
     if (spec !== null) studies.push(spec.name);
-    const searchesDir = join7(runDir, "searches");
+    const searchesDir = join10(runDir, "searches");
     const searches = await io.listDir(searchesDir);
     if (searches.truncated) truncated.add(`listing:${searchesDir}`);
     for (const entry of searches.entries) {
       if (entry.kind !== "directory") continue;
-      const searchDir = join7(searchesDir, entry.name);
-      const metaText = await readStrictText(io, join7(searchDir, "search.yaml"), "search record");
+      const searchDir = join10(searchesDir, entry.name);
+      const metaText = await readStrictText(io, join10(searchDir, "search.yaml"), "search record");
       if (metaText === null) continue;
       const meta3 = asRecord(parseYamlSubset(metaText));
       const study = typeof meta3.study === "string" ? meta3.study : "";
       const experiment = typeof meta3.experiment === "string" ? meta3.experiment : "";
       if (study === "" || experiment === "") continue;
       if (filter.study !== null && study !== filter.study) continue;
-      const status = await readJsonObject(io, join7(searchDir, "status.json"));
+      const status = await readJsonObject(io, join10(searchDir, "status.json"));
       const state = status !== null && typeof status.state === "string" ? status.state : "unknown";
       if (state === "running") continue;
       const selected = status !== null && isRecord(status.selected) ? status.selected : null;
       const holdout = selected === null ? null : numberOrNull(selected.holdout_score);
       const val = selected === null ? null : numberOrNull(selected.val_score);
-      const journal = await readJournal(io, join7(searchDir, "journal.jsonl"));
-      if (journal.truncated) truncated.add(join7(searchDir, "journal.jsonl"));
+      const journal = await readJournal(io, join10(searchDir, "journal.jsonl"));
+      if (journal.truncated) truncated.add(join10(searchDir, "journal.jsonl"));
       const candidates2 = [...journal.candidates.values()];
       const scored = candidates2.filter((candidate) => candidateValScore(candidate) !== null);
       const higher = meta3.higher_is_better !== false;
@@ -49820,20 +51103,20 @@ async function collectRows(io, root, runs, filter, truncated) {
   return { rows, studies, runIds, specByRun, hillclimbDir: runs[0] === void 0 ? "" : resolveRunHillclimbDir(runs[0]) };
 }
 async function findRunDirs(io, root, truncated) {
-  if (await readText(io, join7(root, "run.yaml")) !== null) return [root];
-  const runsListing = await io.listDir(join7(root, "runs"));
-  if (runsListing.truncated) truncated.add(`listing:${join7(root, "runs")}`);
+  if (await readText(io, join10(root, "run.yaml")) !== null) return [root];
+  const runsListing = await io.listDir(join10(root, "runs"));
+  if (runsListing.truncated) truncated.add(`listing:${join10(root, "runs")}`);
   const runsChildren = runsListing.entries.filter((entry) => entry.kind === "directory");
   if (runsChildren.length > 0) {
-    return runsChildren.map((entry) => join7(root, "runs", entry.name)).sort();
+    return runsChildren.map((entry) => join10(root, "runs", entry.name)).sort();
   }
   const directListing = await io.listDir(root);
   if (directListing.truncated) truncated.add(`listing:${root}`);
   const direct = directListing.entries.filter((entry) => entry.kind === "directory");
   const valid = [];
   for (const entry of direct) {
-    const dir = join7(root, entry.name);
-    if (await readText(io, join7(dir, "run.yaml")) !== null) valid.push(dir);
+    const dir = join10(root, entry.name);
+    if (await readText(io, join10(dir, "run.yaml")) !== null) valid.push(dir);
   }
   return valid.sort();
 }
@@ -50165,7 +51448,7 @@ async function resolveStudySpec(io, root, target) {
       hint: `Looked under ${root}: ${candidates2.filter((candidate) => isWithin(root, candidate)).join(", ")}.`
     });
   }
-  const experimentsDir = join7(root, "experiments");
+  const experimentsDir = join10(root, "experiments");
   const listing = await io.listDir(experimentsDir);
   if (listing.truncated) {
     throw new HillClimbError(`the host capped the listing of ${experimentsDir}`, {
@@ -50173,12 +51456,12 @@ async function resolveStudySpec(io, root, target) {
       hint: "Name the spec explicitly, e.g. `hillclimb study-preview self-study`."
     });
   }
-  const specs = listing.entries.filter((entry) => entry.kind === "file" && /\.ya?ml$/.test(entry.name)).map((entry) => join7(experimentsDir, entry.name)).sort();
+  const specs = listing.entries.filter((entry) => entry.kind === "file" && /\.ya?ml$/.test(entry.name)).map((entry) => join10(experimentsDir, entry.name)).sort();
   if (specs.length === 1) return specs[0];
   if (specs.length === 0) {
     throw new HillClimbError(`no study spec under ${experimentsDir}`, {
       code: "spec_not_found",
-      hint: `Create ${join7(experimentsDir, "self-study.yaml")} or pass a spec path. See skills/hill-climb/references/studies.md.`
+      hint: `Create ${join10(experimentsDir, "self-study.yaml")} or pass a spec path. See skills/hill-climb/references/studies.md.`
     });
   }
   throw new HillClimbError(`name the study spec: ${experimentsDir} has ${specs.length}`, {
@@ -50295,7 +51578,8 @@ function inferVia(source, explicitVia) {
   return "mcp";
 }
 function computeInsights(repo, projectId, opts) {
-  const days = Math.min(Math.max(Math.floor(opts?.days ?? 30), 1), 365);
+  const rawDays = typeof opts?.days === "number" && Number.isFinite(opts.days) ? opts.days : 30;
+  const days = Math.min(Math.max(Math.floor(rawDays), 1), 365);
   const track2 = opts?.track ?? "main";
   const now = /* @__PURE__ */ new Date();
   const cutoffMs = now.getTime() - days * 864e5;
@@ -50416,18 +51700,19 @@ function computeInsights(repo, projectId, opts) {
     keptSteps += c.kept;
     let lastDevScore = c.baseline;
     for (const row of c.rows) {
-      if (row.kind === "step" && row.result === "kept" && typeof row.score === "number") {
+      if ((row.kind === "relock" || row.kind === "step" && row.result === "kept") && typeof row.score === "number") {
         lastDevScore = row.score;
       } else if (row.kind === "step" && row.result !== "kept" && (row.result && /guard/i.test(row.result) || row.why && /guard/i.test(row.why))) {
         guardRegressionsCaught += 1;
       } else if (row.kind === "holdout" && typeof row.score === "number") {
         holdoutChecksRun += 1;
-        if (typeof lastDevScore === "number") {
-          const gap = Number(Math.abs(lastDevScore - row.score).toFixed(4));
+        const devAtHoldout = typeof row.visible === "number" ? row.visible : lastDevScore;
+        if (typeof devAtHoldout === "number") {
+          const gap = Number(Math.abs(devAtHoldout - row.score).toFixed(4));
           if (!largestHoldoutGap || gap > largestHoldoutGap.gap) {
             largestHoldoutGap = {
               climb: c.name,
-              devScore: lastDevScore,
+              devScore: devAtHoldout,
               holdoutScore: row.score,
               gap
             };
@@ -50440,6 +51725,13 @@ function computeInsights(repo, projectId, opts) {
   const keepRatePct = totalSteps > 0 ? Number((keptSteps / totalSteps * 100).toFixed(1)) : null;
   const verifiedTotal = bySignal.verified + bySignal.recheck;
   const verifiedRatePct = snap.outcomes.length > 0 ? Number((verifiedTotal / snap.outcomes.length * 100).toFixed(1)) : 0;
+  const transferMemory = (() => {
+    try {
+      return createTelemetryStore(repo.db).queryTransferMemory(projectId, opts?.memoryQuery);
+    } catch {
+      return [];
+    }
+  })();
   return {
     projectId,
     track: track2,
@@ -50471,7 +51763,8 @@ function computeInsights(repo, projectId, opts) {
       guardRegressionsCaught,
       holdoutChecksRun,
       largestHoldoutGap
-    }
+    },
+    transferMemory
   };
 }
 
@@ -50528,8 +51821,12 @@ function generateArtifactFromTemplate(repo, projectId, opts) {
   const citations = /* @__PURE__ */ new Set();
   const lines = [];
   const tplMeta = ARTIFACT_TEMPLATES.find((t) => t.id === opts.template);
-  const folder = opts.folder?.trim() || tplMeta?.folder || "General";
-  const title = opts.title?.trim() || `${tplMeta?.title ?? opts.template} \u2014 ${projName} (${today})`;
+  if (!tplMeta) {
+    const allowed = ARTIFACT_TEMPLATES.map((t) => t.id).join(", ");
+    throw new Error(`Unknown artifact template "${String(opts.template)}"; choose from: ${allowed}`);
+  }
+  const folder = opts.folder?.trim() || tplMeta.folder || "General";
+  const title = opts.title?.trim() || `${tplMeta.title} \u2014 ${projName} (${today})`;
   lines.push(`# ${title}`);
   lines.push("");
   lines.push(`- **Project:** ${projName} (\`${projectId}\`)`);
@@ -51346,7 +52643,7 @@ async function postWebhookWithRetry(hook, payload) {
   const body = JSON.stringify(payload);
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": "antigravity-plugin-hillclimb/0.5.0",
+    "User-Agent": "antigravity-plugin-hillclimb/0.14.0",
     "X-Hillclimb-Event": payload.event
   };
   if (hook.secret) {
@@ -51536,8 +52833,8 @@ Resume work on outcome ${payload.key} in ${dir ?? "this project"}.`
 }
 
 // src/design-kit.ts
-import { existsSync as existsSync3, readdirSync as readdirSync5, readFileSync as readFileSync7, realpathSync as realpathSync4, statSync as statSync3 } from "node:fs";
-import { basename as basename6, extname, isAbsolute as isAbsolute5, join as join8, relative as relative2, resolve as resolve7 } from "node:path";
+import { existsSync as existsSync6, readdirSync as readdirSync5, readFileSync as readFileSync10, realpathSync as realpathSync4, statSync as statSync3 } from "node:fs";
+import { basename as basename6, extname, isAbsolute as isAbsolute5, join as join11, relative as relative2, resolve as resolve7 } from "node:path";
 var SKIP_DIRS = /* @__PURE__ */ new Set([
   "node_modules",
   ".git",
@@ -51592,7 +52889,7 @@ function walkFiles(root, maxFiles, maxDepth, filter) {
     for (const ent of entries) {
       if (out.length >= maxFiles) break;
       if (ent.name.startsWith(".") && ent.name !== ".storybook") continue;
-      const full = join8(cur.dir, ent.name);
+      const full = join11(cur.dir, ent.name);
       if (ent.isDirectory()) {
         if (SKIP_DIRS.has(ent.name)) continue;
         if (cur.depth < maxDepth) stack.push({ dir: full, depth: cur.depth + 1 });
@@ -51607,9 +52904,9 @@ function walkFiles(root, maxFiles, maxDepth, filter) {
 function parseComponentFile(repoDir, relPath) {
   let content;
   try {
-    const st = statSync3(join8(repoDir, relPath));
+    const st = statSync3(join11(repoDir, relPath));
     if (st.size > 2e5) return null;
-    content = readFileSync7(join8(repoDir, relPath), "utf8");
+    content = readFileSync10(join11(repoDir, relPath), "utf8");
   } catch {
     return null;
   }
@@ -51654,9 +52951,9 @@ function extractCssTokens(repoDir, stylesheets) {
     if (Object.keys(tokens).length >= maxTokens) break;
     let css;
     try {
-      const st = statSync3(join8(repoDir, rel));
+      const st = statSync3(join11(repoDir, rel));
       if (st.size > 3e5) continue;
-      css = readFileSync7(join8(repoDir, rel), "utf8");
+      css = readFileSync10(join11(repoDir, rel), "utf8");
     } catch {
       continue;
     }
@@ -51674,10 +52971,10 @@ function scanDesignKit(repoDir, opts) {
   const root = realpathSync4(repoDir);
   const designDocs = [];
   for (const candidate of ["DESIGN.md", "design.md", "docs/DESIGN.md", "docs/design-system.md", "tokens.json"]) {
-    const full = join8(root, candidate);
-    if (existsSync3(full)) {
+    const full = join11(root, candidate);
+    if (existsSync6(full)) {
       try {
-        const raw = readFileSync7(full, "utf8");
+        const raw = readFileSync10(full, "utf8");
         designDocs.push({
           path: candidate,
           excerpt: raw.length > 2400 ? `${raw.slice(0, 2400)}
@@ -51687,7 +52984,7 @@ function scanDesignKit(repoDir, opts) {
       }
     }
   }
-  const tailwindDetected = existsSync3(join8(root, "tailwind.config.js")) || existsSync3(join8(root, "tailwind.config.ts")) || existsSync3(join8(root, "tailwind.config.mjs")) || existsSync3(join8(root, "tailwind.config.cjs"));
+  const tailwindDetected = existsSync6(join11(root, "tailwind.config.js")) || existsSync6(join11(root, "tailwind.config.ts")) || existsSync6(join11(root, "tailwind.config.mjs")) || existsSync6(join11(root, "tailwind.config.cjs"));
   const stylesheets = walkFiles(root, 40, 4, (rel, name) => {
     const ext = extname(name).toLowerCase();
     if (!STYLE_EXTS.has(ext)) return false;
@@ -51704,10 +53001,10 @@ ${tokenEntries.map(([k2, v2]) => `  ${k2}: ${v2};`).join("\n")}
 }` : "";
   const candidateFiles = /* @__PURE__ */ new Set();
   for (const hint of COMPONENT_DIR_HINTS) {
-    const dir = join8(root, hint);
-    if (!existsSync3(dir)) continue;
+    const dir = join11(root, hint);
+    if (!existsSync6(dir)) continue;
     for (const rel of walkFiles(dir, 120, 4, (_r, name) => COMPONENT_EXTS.has(extname(name).toLowerCase()))) {
-      candidateFiles.add(join8(hint, rel).replace(/\\/g, "/"));
+      candidateFiles.add(join11(hint, rel).replace(/\\/g, "/"));
     }
   }
   if (candidateFiles.size === 0) {
@@ -51732,9 +53029,9 @@ ${tokenEntries.map(([k2, v2]) => `  ${k2}: ${v2};`).join("\n")}
   let componentSnippet = null;
   if (opts?.readComponent) {
     const resolvedPath = resolveSafeWorkspacePath(root, opts.readComponent);
-    if (resolvedPath && existsSync3(resolvedPath)) {
+    if (resolvedPath && existsSync6(resolvedPath)) {
       try {
-        const raw = readFileSync7(resolvedPath, "utf8");
+        const raw = readFileSync10(resolvedPath, "utf8");
         const maxChars = 6e3;
         componentSnippet = {
           path: relative2(root, resolvedPath).replace(/\\/g, "/"),
@@ -51762,7 +53059,7 @@ function resolveSafeWorkspacePath(repoDir, inputPath) {
     const root = realpathSync4(repoDir);
     const cleaned = inputPath.trim().replace(/^file:\/\//, "");
     const target = isAbsolute5(cleaned) ? resolve7(cleaned) : resolve7(root, cleaned);
-    const realTarget = existsSync3(target) ? realpathSync4(target) : target;
+    const realTarget = existsSync6(target) ? realpathSync4(target) : target;
     const rel = relative2(root, realTarget);
     if (rel.startsWith("..") || isAbsolute5(rel)) return null;
     return realTarget;
@@ -51776,14 +53073,14 @@ function readWorkspaceImageDataUri(repoDir, imagePath) {
   if (trimmed.startsWith("data:image/")) return trimmed;
   if (!repoDir) return null;
   const resolved = resolveSafeWorkspacePath(repoDir, trimmed);
-  if (!resolved || !existsSync3(resolved)) return null;
+  if (!resolved || !existsSync6(resolved)) return null;
   const ext = extname(resolved).toLowerCase();
   const mime = IMAGE_MIMES[ext];
   if (!mime) return null;
   try {
     const st = statSync3(resolved);
     if (!st.isFile() || st.size > MAX_IMAGE_BYTES) return null;
-    const buf = readFileSync7(resolved);
+    const buf = readFileSync10(resolved);
     return `data:${mime};base64,${buf.toString("base64")}`;
   } catch {
     return null;
@@ -51842,15 +53139,15 @@ function parseDataDirArg(argv) {
 }
 function resolveAppHtml() {
   const envPath = process.env.HILLCLIMB_APP_HTML;
-  const here = dirname6(fileURLToPath4(import.meta.url));
+  const here = dirname6(fileURLToPath5(import.meta.url));
   const candidates2 = [
     ...envPath ? [envPath] : [],
-    join9(here, "app.html"),
-    join9(here, "..", "dist", "app.html")
+    join12(here, "app.html"),
+    join12(here, "..", "dist", "app.html")
   ];
   for (const path of candidates2) {
     try {
-      return readFileSync8(path, "utf8");
+      return readFileSync11(path, "utf8");
     } catch {
       continue;
     }
@@ -51992,7 +53289,7 @@ function createHillClimbServer(repo, runtime) {
     return projects[0]?.id ?? repo.resolveProjectId();
   };
   const server = new McpServer(
-    { name: "hillclimb", version: "0.13.0" },
+    { name: "hillclimb", version: "0.14.0" },
     {
       capabilities: {
         tools: {},
@@ -52001,6 +53298,129 @@ function createHillClimbServer(repo, runtime) {
     }
   );
   const INLINE_DECISION_META = { ui: { resourceUri: APP_URI } };
+  const ANNOT_READ = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false
+  };
+  const ANNOT_WRITE_IDEM = {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false
+  };
+  const ANNOT_WRITE_ADD = {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false
+  };
+  const ANNOT_WRITE_DESTRUCTIVE = {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false
+  };
+  const ANNOT_WRITE_DEST_IDEM = {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: true,
+    openWorldHint: false
+  };
+  const ANNOT_WRITE_OPEN = {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true
+  };
+  const slimZod = (schema, depth = 0) => {
+    const def = schema._zod?.def;
+    if (!def) return schema;
+    switch (def.type) {
+      case "default":
+      case "optional":
+        return slimZod(def.innerType, depth).optional();
+      case "nullable":
+        return slimZod(def.innerType, depth).nullable();
+      case "string":
+        return external_exports.string();
+      case "number":
+        return external_exports.number();
+      case "boolean":
+        return external_exports.boolean();
+      case "enum": {
+        const entries = def.entries;
+        const vals = entries ? Object.values(entries) : [];
+        return vals.length > 0 ? external_exports.enum(vals) : schema;
+      }
+      case "array":
+        return external_exports.array(slimZod(def.element, depth));
+      case "object": {
+        if (depth >= 1) return external_exports.unknown();
+        const rawShape2 = typeof def.shape === "function" ? def.shape() : def.shape;
+        if (!rawShape2) return external_exports.unknown();
+        const next = {};
+        for (const [k2, v2] of Object.entries(rawShape2)) next[k2] = slimZod(v2, depth + 1);
+        return external_exports.object(next);
+      }
+      case "record":
+      case "union":
+        return external_exports.unknown();
+      default:
+        return schema;
+    }
+  };
+  const slimShape = (shape) => {
+    const out = {};
+    for (const [k2, v2] of Object.entries(shape)) out[k2] = slimZod(v2, 0);
+    return out;
+  };
+  const APP_INPUT = external_exports.looseObject({});
+  const registerModelTool = (name, config2, handler) => {
+    const strict = external_exports.object(config2.inputSchema);
+    server.registerTool(
+      name,
+      { ...config2, inputSchema: slimShape(config2.inputSchema) },
+      async (raw) => {
+        try {
+          return await handler(strict.parse(raw ?? {}));
+        } catch (error62) {
+          return errorResult(error62);
+        }
+      }
+    );
+  };
+  const registerInlineAppTool = (name, config2, handler) => {
+    const strict = external_exports.object(config2.inputSchema);
+    K3(
+      server,
+      name,
+      { ...config2, inputSchema: slimShape(config2.inputSchema) },
+      async (raw) => {
+        try {
+          return await handler(strict.parse(raw ?? {}));
+        } catch (error62) {
+          return errorResult(error62);
+        }
+      }
+    );
+  };
+  const registerUiAppTool = (name, config2, handler) => {
+    const strict = external_exports.object(config2.inputSchema);
+    K3(
+      server,
+      name,
+      { description: "UI", annotations: config2.annotations, inputSchema: APP_INPUT, _meta: config2._meta },
+      async (raw) => {
+        try {
+          return await handler(strict.parse(raw ?? {}));
+        } catch (error62) {
+          return errorResult(error62);
+        }
+      }
+    );
+  };
   N3(
     server,
     "Hill Climb Workspace",
@@ -52021,12 +53441,12 @@ function createHillClimbServer(repo, runtime) {
       ]
     })
   );
-  K3(
-    server,
+  registerInlineAppTool(
     "hillclimb_open",
     {
+      annotations: ANNOT_WRITE_IDEM,
       title: "Hill Climb",
-      description: "Open Hill Climb UI (outcomes, climbs, decisions, flows, roadmap, reports).",
+      description: "Open UI.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         page: external_exports.enum(["tree", "climbs", "inbox", "roadmap", "flows", "insights", "reports"]).optional(),
@@ -52048,7 +53468,7 @@ function createHillClimbServer(repo, runtime) {
         const projects = repo.listProjects();
         const chosen = args.projectId ? repo.resolveProjectId(args.projectId) : pickDefaultProject(projects);
         const track2 = args.track ?? "main";
-        const repoClimbs = scanAndSync(chosen, { rowLimit: 120, includeNotes: args.page === "climbs" });
+        const repoClimbs = scanAndSync(chosen, { force: true, rowLimit: 120, includeNotes: args.page === "climbs" });
         const tree = repo.view(chosen, track2);
         const inboxCount = repo.inboxCountTotal();
         const defaultPage = args.page ?? (tree.outcomes.length === 0 && repoClimbs.climbs.length > 0 ? "climbs" : "tree");
@@ -52073,11 +53493,11 @@ function createHillClimbServer(repo, runtime) {
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_setup",
     {
-      title: "Install engine",
-      description: "Install climb.py, judge.py, and 6 kits into .hill-climb/.",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Install engine/kits.",
       inputSchema: {
         directory: external_exports.string().min(1).max(1024).optional()
       }
@@ -52092,11 +53512,11 @@ function createHillClimbServer(repo, runtime) {
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_status",
     {
-      title: "Climb status",
-      description: "Read climb score, bar, trail, and verdict without running checks.",
+      annotations: ANNOT_READ,
+      description: "Climb score/verdict.",
       inputSchema: {
         name: external_exports.string().min(1).max(64).optional(),
         directory: external_exports.string().min(1).max(1024).optional(),
@@ -52158,11 +53578,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_card",
     {
-      title: "Climb card",
-      description: "Read climb rig from card.json (check, guards, holdout, locked paths).",
+      annotations: ANNOT_READ,
+      description: "Climb card/notes.",
       inputSchema: {
         name: external_exports.string().min(1).max(64).optional(),
         directory: external_exports.string().min(1).max(1024).optional()
@@ -52178,11 +53598,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_list",
     {
-      title: "List climbs",
-      description: "List climbs across repo and linked worktrees.",
+      annotations: ANNOT_READ,
+      description: "List climbs.",
       inputSchema: {
         directory: external_exports.string().min(1).max(1024).optional(),
         includeWorktrees: external_exports.boolean().default(true),
@@ -52214,11 +53634,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_log",
     {
-      title: "Climb log/notes",
-      description: "Read log.jsonl, notes.md, or verdict for a repo climb.",
+      annotations: ANNOT_READ,
+      description: "Climb log rows.",
       inputSchema: {
         mode: external_exports.enum(["log", "notes", "verdict"]).default("log"),
         name: external_exports.string().min(1).max(64).optional(),
@@ -52238,11 +53658,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_projects",
     {
-      title: "Projects",
-      description: "List or register Hill Climb projects.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "List/add projects.",
       inputSchema: {
         registerDirectory: external_exports.string().optional(),
         id: external_exports.string().optional(),
@@ -52261,11 +53681,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_tree",
     {
-      title: "Contract tree",
-      description: "Read ranked outcomes, next work, and inbox (or one outcome via `key`).",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Read/sync tree.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52352,11 +53772,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_next_outcomes",
     {
-      title: "Next outcomes",
-      description: "Rank-ordered `next` queue (unblocked, unclaimed, active) plus inbox counts.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Rank outcomes.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52424,11 +53844,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_outcome",
     {
-      title: "Outcome",
-      description: "Read one outcome: contract, signal, claim, plan, evidence, comments, flows.",
+      annotations: ANNOT_READ,
+      description: "Read outcome.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52443,7 +53863,7 @@ ${drift.hint}` : "";
     },
     async (input2) => {
       try {
-        const pid = repo.resolveProjectId(input2.projectId, input2.directory);
+        const pid = repo.resolveProjectId(input2.projectId, input2.directory, { readOnly: true });
         const trackName = input2.track ?? "main";
         const tree = repo.read(pid);
         const outcome2 = outcomeOf2(tree, input2.key);
@@ -52456,7 +53876,8 @@ ${drift.hint}` : "";
           criterionIds: row.criterionIds,
           source: row.source,
           created: row.created,
-          text: bound2(row.text, MAX_EVIDENCE_TEXT2)
+          text: bound2(row.text, MAX_EVIDENCE_TEXT2),
+          ...row.attachments && row.attachments.length > 0 ? { attachments: row.attachments } : {}
         }));
         const comments = tree.comments.filter((row) => row.key === input2.key).map((row) => ({
           id: row.id,
@@ -52587,11 +54008,11 @@ ${drift.hint}` : "";
     }
     return void 0;
   }
-  server.registerTool(
+  registerModelTool(
     "hillclimb_act",
     {
-      title: "Act",
-      description: "Apply tree action(s) (`op` JSON). Decisions require human UI confirmation.",
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
+      description: "Apply actions.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52659,11 +54080,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerInlineAppTool(
     "hillclimb_propose_change",
     {
-      description: "Propose a contract edit (or new outcome via `goalKey`) inline for human approval.",
+      annotations: ANNOT_WRITE_ADD,
+      description: "Propose edit.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52744,11 +54165,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_lint_tree",
     {
-      title: "Lint tree",
-      description: "Run 22-rule contract writing linter (read-only).",
+      annotations: ANNOT_READ,
+      description: "Lint tree.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52759,7 +54180,7 @@ ${drift.hint}` : "";
     },
     async (input2) => {
       try {
-        const pid = repo.resolveProjectId(input2.projectId, input2.directory);
+        const pid = repo.resolveProjectId(input2.projectId, input2.directory, { readOnly: true });
         const tree = repo.read(pid);
         const outcomes = input2.key === void 0 ? tree.outcomes : [outcomeOf2(tree, input2.key)];
         const version2 = outcomes.reduce(
@@ -52798,11 +54219,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_claim",
     {
-      title: "Claim lease",
-      description: "Take a time-boxed outcome lease.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Claim outcome.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52825,11 +54246,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_release",
     {
-      title: "Release outcome lease",
-      description: "Release this session's lease on an outcome.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Release claim.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52870,11 +54291,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_plan_write",
     {
-      title: "Write or revise outcome plan",
-      description: "Write v1 or append a revised implementation plan for an outcome.",
+      annotations: ANNOT_WRITE_ADD,
+      description: "Write plan.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52910,12 +54331,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerInlineAppTool(
     "hillclimb_comment",
     {
-      title: "Comment/question",
-      description: "Post a comment or inline multiple-choice question, or record an answer.",
+      annotations: ANNOT_WRITE_ADD,
+      description: "Post comment.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -52995,11 +54415,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_inbox",
     {
-      title: "Inbox",
-      description: "Read pending contract/flow proposals and open questions.",
+      annotations: ANNOT_READ,
+      description: "Pending inbox.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53010,7 +54430,7 @@ ${drift.hint}` : "";
     },
     async (input2) => {
       try {
-        const pid = repo.resolveProjectId(input2.projectId, input2.directory);
+        const pid = repo.resolveProjectId(input2.projectId, input2.directory, { readOnly: true });
         const snapshot2 = repo.view(pid, "main");
         const inScope = (wanted) => input2.key === void 0 || wanted === input2.key;
         const changes = snapshot2.changes.filter((change2) => change2.state === "pending" && inScope(change2.key)).map((change2) => {
@@ -53061,11 +54481,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_add_evidence",
     {
-      title: "Add evidence",
-      description: "Record version-scoped `confirms`, `denies`, or `note` evidence on an outcome.",
+      annotations: ANNOT_WRITE_ADD,
+      description: "Add evidence.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53144,11 +54564,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_set_status",
     {
-      title: "Set status",
-      description: "Record `verified` (citing confirming evidenceIds) or `broken` (writes `denies`).",
+      annotations: ANNOT_WRITE_ADD,
+      description: "Set status.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53248,11 +54668,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_sync",
     {
-      title: "Sync mirror",
-      description: "Export read-only `.hillclimb/` Markdown/JSON mirror.",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Sync mirror.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional()
@@ -53275,11 +54695,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_rig",
     {
-      title: "Verifier rig",
-      description: "Read or save version-bound `repo` or `search` verifier rig.",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Read/save rig.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53293,6 +54713,12 @@ ${drift.hint}` : "";
         const pid = repo.resolveProjectId(projectId, directory);
         if (rig) {
           const parsedRig = rigSchema.parse(rig);
+          if (parsedRig.engine !== engine) {
+            throw new HillClimbError(
+              `rig.engine (${parsedRig.engine}) does not match engine (${engine})`,
+              { code: "engine_mismatch" }
+            );
+          }
           const outcome2 = outcomeOf2(repo.read(pid), key2);
           const saved = runtime.saveRig(pid, key2, outcome2.version, parsedRig);
           return jsonResult({ projectId: pid, key: key2, saved, rig: runtime.getRig(pid, key2, engine) });
@@ -53303,11 +54729,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search_start",
     {
-      title: "Start climb",
-      description: "Dispatch a repo climb or evolutionary search worker for an outcome.",
+      annotations: ANNOT_WRITE_OPEN,
+      description: "Start search.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53334,11 +54760,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search_status",
     {
-      title: "Live search status",
-      description: "Read live climb/search score, steps, MAP-Elites cells, and worker status.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Search status.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53379,11 +54805,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search_summit",
     {
-      title: "Verify summit",
-      description: "Reconcile runs, verify receipt against contract, and confirm evidence.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Reconcile run.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53442,11 +54868,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_ingest_junit",
     {
-      title: "Ingest CI report",
-      description: "Parse JUnit/JSON/text report for outcome tags (dry-run by default; apply=true writes).",
+      annotations: ANNOT_WRITE_ADD,
+      description: "Ingest JUnit.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53481,15 +54907,15 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_post_test_evidence",
     {
-      title: "Apply CI evidence bundle",
-      description: "Validate and dry-run or atomically apply a `ci-evidence.json` bundle produced by `assets/ci/hillclimb-evidence.mjs`.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Post CI bundle.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
-        bundle: external_exports.string().describe("Path to ci-evidence.json"),
+        bundle: external_exports.string(),
         track: external_exports.string().optional(),
         limit: external_exports.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT),
         apply: external_exports.boolean().default(false)
@@ -53512,11 +54938,57 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
+    "hillclimb_ingest_failure",
+    {
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
+      description: "Ingest failure.",
+      inputSchema: {
+        projectId: external_exports.string().optional(),
+        directory: external_exports.string().optional(),
+        outcomeKey: external_exports.string(),
+        criterionIds: external_exports.array(external_exports.string()).optional(),
+        traceId: external_exports.string(),
+        title: external_exports.string(),
+        expectedBehavior: external_exports.string(),
+        actualError: external_exports.string(),
+        input: external_exports.unknown().optional(),
+        severity: external_exports.enum(["critical", "error", "warning"]).optional(),
+        source: external_exports.string().optional(),
+        track: external_exports.string().optional()
+      }
+    },
+    async (input2) => {
+      try {
+        const pid = repo.resolveProjectId(input2.projectId, input2.directory);
+        const res = ingestProductionFailure(repo, {
+          project: pid,
+          directory: input2.directory,
+          outcomeKey: input2.outcomeKey,
+          criterionIds: input2.criterionIds,
+          traceId: input2.traceId,
+          title: input2.title,
+          expectedBehavior: input2.expectedBehavior,
+          actualError: input2.actualError,
+          input: input2.input ?? {},
+          severity: input2.severity,
+          source: input2.source,
+          track: input2.track
+        });
+        return jsonResult(
+          res,
+          `Ingested failure ${input2.traceId} -> ${res.fixturePath} (denies ${input2.outcomeKey}).`
+        );
+      } catch (error62) {
+        return errorResult(error62);
+      }
+    }
+  );
+  registerModelTool(
     "hillclimb_study_preview",
     {
-      title: "Study preview",
-      description: "Expand study spec job matrix and equal-budget allocation without running searches.",
+      annotations: ANNOT_READ,
+      description: "Preview study.",
       inputSchema: {
         spec: external_exports.string().optional(),
         directory: external_exports.string().optional(),
@@ -53544,11 +55016,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_study_report",
     {
-      title: "Study report",
-      description: "Read or reconstruct matched-repeats equal-budget study comparison.",
+      annotations: ANNOT_READ,
+      description: "Study report.",
       inputSchema: {
         directory: external_exports.string().optional(),
         artifact: external_exports.string().optional(),
@@ -53576,11 +55048,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_search",
     {
-      title: "Search",
-      description: "FTS5 search across goals, outcomes, plans, evidence, comments, flows, climbs.",
+      annotations: ANNOT_READ,
+      description: "Search data.",
       inputSchema: {
         query: external_exports.string().trim().min(1),
         projectId: external_exports.string().optional(),
@@ -53591,7 +55063,7 @@ ${drift.hint}` : "";
     },
     async ({ query, projectId, directory, types, limit }) => {
       try {
-        const pid = projectId || directory ? repo.resolveProjectId(projectId, directory) : null;
+        const pid = projectId || directory ? repo.resolveProjectId(projectId, directory, { readOnly: true }) : null;
         const hits = searchWithClimbs(pid, query, { types, limit });
         const summary = hits.length === 0 ? `No matches for "${query}".` : hits.map((h2) => `[${h2.entityType}] ${h2.entityId} \u2014 ${h2.title}: ${h2.snippet}`).join("\n");
         return jsonResult({ query, projectId: pid, count: hits.length, hits }, summary);
@@ -53600,36 +55072,63 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_insights",
     {
-      title: "Insights",
-      description: "Daily verifications, streak, provenance, and climb keep-rate/holdout analytics.",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Read insights.",
       inputSchema: {
         projectId: external_exports.string().optional(),
         directory: external_exports.string().optional(),
         days: external_exports.number().int().min(1).max(365).default(30),
-        track: external_exports.string().optional()
+        track: external_exports.string().optional(),
+        memoryQuery: external_exports.string().optional()
       }
     },
-    async ({ projectId, directory, days, track: track2 }) => {
+    async ({ projectId, directory, days, track: track2, memoryQuery }) => {
       try {
         const pid = repo.resolveProjectId(projectId, directory);
-        const dir = repo.getProject(pid)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 50, includeNotes: false }) : null;
-        const insights = computeInsights(repo, pid, { days, track: track2 ?? "main", scannedClimbs: scanned });
-        const summary = `Insights (${pid}, ${days}d): ${insights.totals.verifiedRatePct}% verified (${insights.totals.bySignal.verified}/${insights.totals.outcomes}), streak ${insights.streakDays}d, climbs ${insights.climbs.keptSteps}/${insights.climbs.totalSteps} kept (${insights.climbs.holdoutChecksRun} holdouts).`;
-        return jsonResult(insights, summary);
+        const projDir = repo.getProject(pid)?.directory ?? null;
+        let scanned = projDir ? scanAndSync(pid, { force: true }) : null;
+        if (!scanned && directory) {
+          const fallbackDir = resolve8(directory);
+          const rawScanned = scanProjectClimbs(fallbackDir, { force: true, rowLimit: 120, includeNotes: false });
+          autoTracker.syncTelemetryAndMemory(pid, rawScanned.climbs);
+          scanned = { ...rawScanned, autoTrackClimbs: false, climbs: rawScanned.climbs.map((c) => ({ ...c, outcomeKey: null })) };
+        }
+        const insights = computeInsights(repo, pid, {
+          days,
+          track: track2 ?? "main",
+          scannedClimbs: scanned,
+          memoryQuery
+        });
+        const memEntries = insights.transferMemory ?? [];
+        const memNote = memEntries.length > 0 ? `, ${memEntries.length} transfer memory entr${memEntries.length === 1 ? "y" : "ies"}` : "";
+        const summaryLines = [
+          `Insights (${pid}, ${days}d): ${insights.totals.verifiedRatePct}% verified (${insights.totals.bySignal.verified}/${insights.totals.outcomes}), streak ${insights.streakDays}d, climbs ${insights.climbs.keptSteps}/${insights.climbs.totalSteps} kept (${insights.climbs.holdoutChecksRun} holdouts${memNote}).`
+        ];
+        if (memEntries.length > 0) {
+          summaryLines.push("Transfer memory:");
+          for (const entry of memEntries.slice(0, 10)) {
+            const verdict = entry.transferredWell ? "GOOD" : "OVERFIT";
+            const dStr = entry.devDelta >= 0 ? `+${entry.devDelta}` : String(entry.devDelta);
+            const hStr = entry.holdoutDelta >= 0 ? `+${entry.holdoutDelta}` : String(entry.holdoutDelta);
+            summaryLines.push(
+              `  - ${entry.climbName} #${entry.step} [${verdict} ${Math.round(entry.transferRatio * 100)}%] dev ${dStr}, holdout ${hStr}: ${entry.idea}`
+            );
+          }
+        }
+        return jsonResult(insights, summaryLines.join("\n"));
       } catch (error62) {
         return errorResult(error62);
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_artifact",
     {
-      title: "Artifacts & export",
-      description: "List, get, save, generate from template, delete, or export HTML/Markdown snapshots.",
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
+      description: "Artifacts.",
       inputSchema: {
         mode: external_exports.enum(["list", "get", "save", "generate", "export", "delete"]).default("list"),
         projectId: external_exports.string().optional(),
@@ -53708,11 +55207,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  server.registerTool(
+  registerModelTool(
     "hillclimb_import",
     {
-      title: "Import blueprints/MD",
-      description: "List blueprints or preview/import a blueprint or Markdown spec with 22-rule lint.",
+      annotations: ANNOT_WRITE_ADD,
+      description: "Import goals.",
       inputSchema: {
         mode: external_exports.enum(["blueprints", "blueprint", "markdown"]).default("blueprints"),
         projectId: external_exports.string().optional(),
@@ -53774,11 +55273,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerInlineAppTool(
     "hillclimb_design",
     {
-      description: "UI kit scan (`kit`), inline mockup (`propose`), flows (`inspect`/`resolve_pin`), or `sync_filmstrip`.",
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
+      description: "Design/filmstrip.",
       inputSchema: {
         mode: external_exports.enum(["kit", "propose", "inspect", "resolve_pin", "sync_filmstrip"]).default("kit"),
         projectId: external_exports.string().optional(),
@@ -53975,7 +55474,7 @@ ${drift.hint}` : "";
             if (targetReal !== baseReal && !targetReal.startsWith(`${baseReal}/`)) {
               throw new Error(`Path escapes workspace root: ${relPath}`);
             }
-            const parsed = JSON.parse(readFileSync8(targetReal, "utf8"));
+            const parsed = JSON.parse(readFileSync11(targetReal, "utf8"));
             if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
               throw new Error(`${relPath} must contain a JSON object.`);
             }
@@ -54185,7 +55684,7 @@ ${drift.hint}` : "";
   K3(
     server,
     "app_projects",
-    { description: "UI projects", _meta: APP_ONLY },
+    { description: "Projects", annotations: ANNOT_READ, _meta: APP_ONLY },
     async () => {
       try {
         const projects = repo.listProjects();
@@ -54199,11 +55698,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_register_project",
     {
-      description: "UI register",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Register",
       inputSchema: {
         id: external_exports.string().optional(),
         name: external_exports.string().optional(),
@@ -54220,11 +55719,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_tree",
     {
-      description: "UI tree",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Tree",
       inputSchema: { projectId: external_exports.string(), track: external_exports.string().optional(), force: external_exports.boolean().optional() },
       _meta: APP_ONLY
     },
@@ -54250,11 +55749,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_repo_climbs",
     {
-      description: "UI climbs",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Climbs",
       inputSchema: {
         projectId: external_exports.string(),
         force: external_exports.boolean().optional(),
@@ -54279,11 +55778,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_set_auto_track",
     {
-      description: "UI auto-track",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Auto-track",
       inputSchema: { projectId: external_exports.string(), enabled: external_exports.boolean(), track: external_exports.string().optional() },
       _meta: APP_ONLY
     },
@@ -54302,11 +55801,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_track_climb",
     {
-      description: "UI track climb",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Track",
       inputSchema: { projectId: external_exports.string(), climbId: external_exports.string(), track: external_exports.string().optional() },
       _meta: APP_ONLY
     },
@@ -54331,11 +55830,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_act",
     {
-      description: "UI act",
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
+      description: "Act",
       inputSchema: {
         projectId: external_exports.string(),
         action: external_exports.record(external_exports.string(), external_exports.unknown()),
@@ -54362,11 +55861,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_preview",
     {
-      description: "UI preview",
+      annotations: ANNOT_READ,
+      description: "Preview",
       inputSchema: { projectId: external_exports.string(), name: external_exports.string(), keys: external_exports.array(external_exports.string()) },
       _meta: APP_ONLY
     },
@@ -54388,11 +55887,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_get_rig",
     {
-      description: "UI rig",
+      annotations: ANNOT_READ,
+      description: "Rig",
       inputSchema: { projectId: external_exports.string(), key: external_exports.string(), engine: external_exports.enum(["repo", "search"]) },
       _meta: APP_ONLY
     },
@@ -54405,11 +55904,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_save_rig",
     {
-      description: "UI save rig",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Save rig",
       inputSchema: {
         projectId: external_exports.string(),
         key: external_exports.string(),
@@ -54428,11 +55927,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_dispatch",
     {
-      description: "UI dispatch",
+      annotations: ANNOT_WRITE_OPEN,
+      description: "Dispatch",
       inputSchema: {
         projectId: external_exports.string(),
         key: external_exports.string(),
@@ -54451,11 +55950,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_attach_worker",
     {
-      description: "UI attach worker",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Attach",
       inputSchema: { runId: external_exports.string(), conversationId: external_exports.string() },
       _meta: APP_ONLY
     },
@@ -54468,11 +55967,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_live",
     {
-      description: "UI live",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Live",
       inputSchema: { projectId: external_exports.string(), key: external_exports.string(), track: external_exports.string().default("main") },
       _meta: APP_ONLY
     },
@@ -54492,11 +55991,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_reconcile",
     {
-      description: "UI reconcile",
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Reconcile",
       inputSchema: { projectId: external_exports.string().optional() },
       _meta: APP_ONLY
     },
@@ -54512,11 +56011,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_sync",
     {
-      description: "UI sync",
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Sync",
       inputSchema: { projectId: external_exports.string() },
       _meta: APP_ONLY
     },
@@ -54534,11 +56033,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_lint",
     {
-      description: "UI lint",
+      annotations: ANNOT_READ,
+      description: "Lint",
       inputSchema: { projectId: external_exports.string() },
       _meta: APP_ONLY
     },
@@ -54554,11 +56053,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_search",
     {
-      description: "UI search",
+      annotations: ANNOT_READ,
+      description: "Search",
       inputSchema: { projectId: external_exports.string().optional(), query: external_exports.string(), limit: external_exports.number().optional() },
       _meta: APP_ONLY
     },
@@ -54571,30 +56070,40 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_insights",
     {
-      description: "UI insights",
-      inputSchema: { projectId: external_exports.string(), days: external_exports.number().optional(), track: external_exports.string().optional() },
+      annotations: ANNOT_WRITE_IDEM,
+      description: "Insights",
+      inputSchema: {
+        projectId: external_exports.string(),
+        days: external_exports.number().optional(),
+        track: external_exports.string().optional(),
+        memoryQuery: external_exports.string().optional()
+      },
       _meta: APP_ONLY
     },
-    async ({ projectId, days, track: track2 }) => {
+    async ({ projectId, days, track: track2, memoryQuery }) => {
       try {
         const dir = repo.getProject(projectId)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir, { rowLimit: 50, includeNotes: false }) : null;
-        const insights = computeInsights(repo, projectId, { days: days ?? 30, track: track2 ?? "main", scannedClimbs: scanned });
+        const scanned = dir ? scanAndSync(projectId, { force: true }) : null;
+        const insights = computeInsights(repo, projectId, {
+          days: days ?? 30,
+          track: track2 ?? "main",
+          scannedClimbs: scanned,
+          memoryQuery
+        });
         return appJsonResult(insights, `Insights ${projectId}`);
       } catch (error62) {
         return errorResult(error62);
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_artifacts",
     {
-      description: "UI artifacts",
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
+      description: "Artifacts",
       inputSchema: {
         projectId: external_exports.string(),
         mode: external_exports.enum(["list", "save", "generate", "export", "delete"]),
@@ -54652,11 +56161,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_views_scopes",
     {
-      description: "UI settings",
+      annotations: ANNOT_WRITE_DESTRUCTIVE,
+      description: "Settings",
       inputSchema: {
         projectId: external_exports.string(),
         mode: external_exports.enum(["list", "save_view", "delete_view", "save_scope", "delete_scope", "set_setting", "save_hook", "delete_hook"]),
@@ -54715,11 +56224,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_import",
     {
-      description: "UI import",
+      annotations: ANNOT_WRITE_ADD,
+      description: "Import",
       inputSchema: {
         projectId: external_exports.string(),
         mode: external_exports.enum(["blueprints", "preview", "apply"]),
@@ -54768,11 +56277,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_decision_state",
     {
-      description: "UI state",
+      annotations: ANNOT_READ,
+      description: "Decision",
       inputSchema: {
         projectId: external_exports.string(),
         kind: external_exports.enum(["change", "question", "flow_proposal", "flow_inspect"]),
@@ -54820,11 +56329,11 @@ ${drift.hint}` : "";
       }
     }
   );
-  K3(
-    server,
+  registerUiAppTool(
     "app_read_image",
     {
-      description: "UI image",
+      annotations: ANNOT_READ,
+      description: "Image",
       inputSchema: {
         projectId: external_exports.string(),
         path: external_exports.string()
@@ -54841,14 +56350,267 @@ ${drift.hint}` : "";
       }
     }
   );
+  registerModelTool(
+    "hillclimb_next",
+    {
+      annotations: ANNOT_READ,
+      description: "Next compass.",
+      inputSchema: {
+        name: external_exports.string().optional(),
+        directory: external_exports.string().optional(),
+        projectId: external_exports.string().optional()
+      }
+    },
+    async ({ name, directory, projectId }) => {
+      try {
+        const pid = projectId || directory ? repo.resolveProjectId(projectId, directory, { readOnly: true }) : null;
+        const projDir = pid ? repo.getProject(pid)?.directory ?? null : null;
+        const dir = resolveRepoDirectory(directory ?? projDir ?? void 0);
+        const compass = getClimbCompass(dir, name);
+        let matchedMemory = [];
+        try {
+          if (pid && repo.getProject(pid)) {
+            const store = createTelemetryStore(repo.db);
+            const q = compass.top_failure_clusters[0]?.error_class ?? compass.worst_slice?.slice ?? void 0;
+            matchedMemory = store.queryTransferMemory(pid, q).slice(0, 4).map((m2) => ({
+              climbName: m2.climbName,
+              step: m2.step,
+              idea: m2.idea,
+              transferRatio: m2.transferRatio,
+              transferredWell: m2.transferredWell
+            }));
+          }
+        } catch {
+        }
+        const payload = { directory: dir, ...compass, matchedMemory };
+        const lines = [
+          `Compass [${compass.name}] ${compass.phase.toUpperCase()} -> ${compass.action}`,
+          compass.headline,
+          `Next: ${compass.next_command}`
+        ];
+        if (matchedMemory.length > 0) {
+          lines.push(
+            `Memory: ${matchedMemory.map((m2) => `${m2.climbName}#${m2.step}[${m2.transferredWell ? "GOOD" : "OVERFIT"} ${Math.round(m2.transferRatio * 100)}%] ${m2.idea}`).join(" | ")}`
+          );
+        }
+        return jsonResult(payload, lines.join("\n"));
+      } catch (error62) {
+        return errorResult(error62);
+      }
+    }
+  );
+  registerModelTool(
+    "hillclimb_forge",
+    {
+      annotations: ANNOT_WRITE_DEST_IDEM,
+      description: "Discover/forge.",
+      inputSchema: {
+        mode: external_exports.enum(["discover", "forge"]).default("discover"),
+        projectId: external_exports.string().optional(),
+        name: external_exports.string().optional(),
+        kind: external_exports.enum(["auto", "code", "perf", "agent", "prompt", "rag", "api", "ui"]).optional(),
+        goal: external_exports.string().optional(),
+        dataset: external_exports.string().optional(),
+        groupKey: external_exports.string().optional(),
+        candidate: external_exports.string().optional(),
+        vault: external_exports.string().optional(),
+        apply: external_exports.boolean().optional(),
+        directory: external_exports.string().optional()
+      }
+    },
+    async ({ mode, projectId, name, kind, goal: goal2, dataset, groupKey, candidate, vault, apply, directory }) => {
+      try {
+        const projDir = projectId ? repo.getProject(projectId)?.directory ?? null : null;
+        const dir = resolveRepoDirectory(directory ?? projDir ?? void 0);
+        if (mode === "discover") {
+          const info = discoverRepository(dir);
+          const summary2 = `Discovered ${info.languages.join(", ")} (${info.guards.length} guard(s), ${info.datasets.length} dataset(s), ${info.blueprints.length} blueprint(s); recommended: ${info.recommended_kind}).`;
+          return jsonResult(info, summary2);
+        }
+        const climbName = (name ?? "climb-1").trim();
+        const forged = forgeRepositoryClimb(dir, {
+          name: climbName,
+          kind,
+          goal: goal2,
+          dataset,
+          groupKey,
+          candidate,
+          vault,
+          apply: Boolean(apply)
+        });
+        const sc = forged.split_counts;
+        const summary = `${forged.applied ? "Forged" : "Preview"} ${forged.name} (${forged.title}): dev=${sc.dev}/val=${sc.val}/holdout=${sc.holdout}, leaked_groups=${sc.leaked_groups}. Init: ${forged.init_command}`;
+        return jsonResult(forged, summary);
+      } catch (error62) {
+        return errorResult(error62);
+      }
+    }
+  );
+  registerUiAppTool(
+    "app_climb_steer",
+    {
+      annotations: ANNOT_WRITE_OPEN,
+      description: "Steer",
+      inputSchema: {
+        projectId: external_exports.string(),
+        climbName: external_exports.string().optional(),
+        action: external_exports.enum([
+          "pareto_select",
+          "archive_checkout",
+          "race_graft",
+          "race_promote",
+          "race_run",
+          "ablate",
+          "attest",
+          "verify_invariants",
+          "preflight_adversarial",
+          "check_invariance"
+        ]),
+        target: external_exports.string().optional(),
+        secondary: external_exports.string().optional(),
+        directory: external_exports.string().optional()
+      },
+      _meta: APP_ONLY
+    },
+    async ({ projectId, climbName, action, target, secondary, directory }) => {
+      try {
+        const name = (climbName ?? "").trim();
+        if (action !== "verify_invariants" && action !== "check_invariance" && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) {
+          throw new Error(`Invalid climb name: ${climbName ?? ""}`);
+        }
+        const projDir = repo.getProject(projectId)?.directory ?? null;
+        if (!projDir) throw new Error(`Project ${projectId} has no registered repository directory.`);
+        const normDir = (p2) => {
+          const abs = resolve8(p2);
+          try {
+            return realpathSync5(abs);
+          } catch {
+            return abs;
+          }
+        };
+        const scanned = scanProjectClimbs(projDir, { force: true });
+        const allowedDirs = /* @__PURE__ */ new Set([normDir(projDir), ...scanned.climbs.map((c) => normDir(c.directory))]);
+        const targetDir = directory ? normDir(directory) : normDir(projDir);
+        if (!allowedDirs.has(targetDir)) {
+          throw new Error("Target directory is outside this project's linked checkouts.");
+        }
+        const safeToken = (val, label) => {
+          const s2 = (val ?? "").trim();
+          if (!s2 || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/.test(s2)) {
+            throw new Error(`Invalid ${label}: ${val ?? ""}`);
+          }
+          return s2;
+        };
+        const climbScript = existsSync7(engineFile(targetDir, "climb.py")) ? engineFile(targetDir, "climb.py") : resolve8(dirname6(fileURLToPath5(import.meta.url)), "..", "assets", "engine", "climb.py");
+        const invScript = existsSync7(joinPath(engineDir(targetDir), "hc", "invariants.py")) ? joinPath(engineDir(targetDir), "hc", "invariants.py") : resolve8(dirname6(fileURLToPath5(import.meta.url)), "..", "assets", "engine", "hc", "invariants.py");
+        let argv;
+        if (action === "pareto_select") {
+          argv = ["-B", climbScript, "pareto", "select", safeToken(target, "frontier step"), "--name", name];
+        } else if (action === "archive_checkout") {
+          argv = ["-B", climbScript, "archive", "checkout", safeToken(target, "archive cell"), "--name", name];
+        } else if (action === "race_graft") {
+          argv = ["-B", climbScript, "race", "graft", safeToken(target, "lane A"), safeToken(secondary, "lane B"), "--name", name, "--json"];
+        } else if (action === "race_promote") {
+          argv = ["-B", climbScript, "race", "promote", safeToken(target, "lane"), "--name", name];
+        } else if (action === "race_run") {
+          argv = ["-B", climbScript, "race", "run", "--all", "--auto-graft", "--name", name, "--json"];
+        } else if (action === "ablate") {
+          argv = ["-B", climbScript, "ablate", name, ...target === "apply" ? ["--apply"] : [], "--json"];
+        } else if (action === "attest") {
+          argv = ["-B", climbScript, "attest", name, "--json"];
+        } else if (action === "preflight_adversarial") {
+          argv = ["-B", climbScript, "preflight-adversarial", "--name", name, "--json"];
+        } else if (action === "check_invariance") {
+          const casesRel = (target ?? "").trim();
+          const candCmd = (secondary ?? "").trim();
+          if (!casesRel || !candCmd) {
+            throw new Error("check_invariance requires target (cases JSON path) and secondary (candidate cmd).");
+          }
+          const resolvedCases = normDir(resolve8(targetDir, casesRel));
+          if (resolvedCases !== targetDir && !resolvedCases.startsWith(targetDir + "/")) {
+            throw new Error("Cases path must remain inside the target repository.");
+          }
+          argv = ["-B", climbScript, "check-invariance", "--cases", resolvedCases, "--cmd", candCmd, "--json"];
+        } else {
+          argv = ["-B", invScript, "--verify", "--live-conformance", "--json"];
+        }
+        let out = "";
+        let okExec = true;
+        try {
+          out = execFileSync2("python3", argv, {
+            cwd: targetDir,
+            encoding: "utf8",
+            timeout: 6e4,
+            env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
+          }).trim();
+        } catch (execErr) {
+          const errStdout = execErr && typeof execErr === "object" && "stdout" in execErr && typeof execErr.stdout === "string" ? execErr.stdout.trim() : "";
+          if ((action === "preflight_adversarial" || action === "check_invariance" || action === "verify_invariants") && errStdout.startsWith("{")) {
+            out = errStdout;
+            okExec = false;
+          } else {
+            throw execErr;
+          }
+        }
+        clearScanCache(projDir);
+        const repoClimbs = scanAndSync(projectId, { force: true });
+        let summaryLine = out.split(/\r?\n/).find((l) => l.trim().length > 0) ?? `${action} completed`;
+        if (action === "race_graft" || action === "race_run" || action === "ablate" || action === "attest" || action === "verify_invariants" || action === "preflight_adversarial" || action === "check_invariance") {
+          try {
+            const parsed = JSON.parse(out);
+            if (action === "race_graft") {
+              const lane = String(parsed.lane ?? "graft");
+              const score = parsed.score !== void 0 ? String(parsed.score) : "n/a";
+              const beats = parsed.beats_best === true ? "beats best" : "checked";
+              summaryLine = `Grafted ${lane}: score ${score} (${beats})`;
+            } else if (action === "race_run") {
+              const lanes = Array.isArray(parsed.lanes) ? parsed.lanes : [];
+              const winners = lanes.filter((l) => l.beats_best === true).length;
+              summaryLine = `Scored ${lanes.length} lane(s) in ${String(parsed.wall_seconds ?? "?")}s (${winners} winner${winners === 1 ? "" : "s"})`;
+            } else if (action === "ablate") {
+              const prunable = Array.isArray(parsed.prunable_files) ? parsed.prunable_files : [];
+              summaryLine = prunable.length > 0 ? `Ablation found ${prunable.length} prunable bloat file(s) (${String(parsed.total_prunable_lines ?? 0)}L)${parsed.applied ? " \u2014 reverted in tree" : ""}` : `Ablation clean: 0 bloat files across ${String(parsed.files_tested ?? 0)} tested`;
+            } else if (action === "attest") {
+              const sha = typeof parsed.commit_sha === "string" ? parsed.commit_sha.slice(0, 7) : "?";
+              const clean = parsed.strict_audit_clean === true ? "clean" : `findings=${String(parsed.audit_findings_count ?? "?")}`;
+              summaryLine = `Signed attestation (${sha}, ${clean})`;
+            } else if (action === "preflight_adversarial") {
+              const hardened = parsed.hardened === true;
+              const exploits = Array.isArray(parsed.exploits_found) ? parsed.exploits_found.length : 0;
+              okExec = hardened;
+              summaryLine = hardened ? `Adversarial preflight HARDENED (${String(parsed.probes_run ?? 6)} probes)` : `Adversarial preflight VULNERABLE (${exploits} exploit(s))`;
+            } else if (action === "check_invariance") {
+              const inv = parsed.invariant === true;
+              okExec = inv;
+              summaryLine = `Metamorphic invariance ${inv ? "INVARIANT" : "BRITTLE"} (base=${String(parsed.base_accuracy ?? "?")}, pert=${String(parsed.perturbed_accuracy ?? "?")})`;
+            } else {
+              const ok = parsed.verified === true;
+              okExec = ok;
+              const states = String(parsed.states_explored ?? "?");
+              const live = parsed.live_conformance;
+              const liveText = live ? `, live ${live.passed ? "passed" : "FAILED"} (${live.checks_run ?? 0} checks)` : "";
+              summaryLine = `Invariants ${ok ? "verified" : "FAILED"} (${states} BFS states${liveText})`;
+            }
+          } catch {
+          }
+        }
+        return appJsonResult(
+          { ok: okExec, action, message: summaryLine.slice(0, 240), output: out.slice(0, 8e3), repoClimbs },
+          `${action}: ${summaryLine.slice(0, 160)}`
+        );
+      } catch (error62) {
+        return errorResult(error62);
+      }
+    }
+  );
   return server;
 }
 function isMainEntrypoint(metaUrl) {
   if (!process.argv[1]) return false;
   try {
-    return realpathSync5(fileURLToPath4(metaUrl)) === realpathSync5(process.argv[1]);
+    return realpathSync5(fileURLToPath5(metaUrl)) === realpathSync5(process.argv[1]);
   } catch {
-    return resolve8(fileURLToPath4(metaUrl)) === resolve8(process.argv[1]);
+    return resolve8(fileURLToPath5(metaUrl)) === resolve8(process.argv[1]);
   }
 }
 var isEntrypoint = isMainEntrypoint(import.meta.url);

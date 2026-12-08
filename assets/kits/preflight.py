@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preflight for the five Hill Climb starter kits.
+"""Preflight for the six Hill Climb starter kits.
 
 The packaged kit is a labelled example. A real project supplies its own
 ``--data`` directory containing ``kit.json`` plus its manifest, baseline and
@@ -167,7 +167,7 @@ def substitute(
     holdout: Path | None = None,
 ) -> str:
     value = placeholder if candidate is None else shlex.quote(candidate)
-    text = template.replace("{kit}", str(kit["_kit_dir"]))
+    text = template.replace("{kit}", shlex.quote(str(kit["_kit_dir"])))
     text = text.replace("{manifest}", shlex.quote(str(manifest)))
     text = text.replace("{holdout}", shlex.quote(str(holdout)) if holdout else "<holdout>")
     text = text.replace("{candidate}", value)
@@ -189,7 +189,7 @@ def commands_for(kit: dict, args: argparse.Namespace) -> dict:
             kit["holdout"], kit, manifest, getattr(args, "holdout_candidate", None), "<holdout candidate>", holdout
         )
     climb = getattr(args, "climb", None) or str((kit["_kit_dir"] / ".." / ".." / "engine" / "climb.py").resolve())
-    init_command = " ".join(
+    init_command = shlex.join(
         [
             "python3",
             str((kit["_kit_dir"] / ".." / "preflight.py").resolve()),
@@ -307,6 +307,10 @@ def run_preflight(kit: dict, args: argparse.Namespace) -> dict:
     try:
         manifest_doc = kitcore.load_json(manifest)
         kitcore.require(isinstance(manifest_doc, dict), "manifest must be a JSON object", EXIT_INVALID)
+        if holdout is not None and holdout.is_file():
+            holdout_doc = kitcore.load_json(holdout)
+            kitcore.require(isinstance(holdout_doc, dict), "holdout manifest must be a JSON object", EXIT_INVALID)
+            kitcore._require_disjoint(kit["id"], manifest_doc, holdout_doc)
         baseline_fixture = fixture_path(kit, kit["baseline"]["fixture"])
         rows = rows_for(baseline_fixture, args.candidate, args.timeout, args.cwd)
         result = score_rows(kit, manifest, rows)
@@ -448,7 +452,7 @@ def run_final(kit: dict, args: argparse.Namespace) -> dict:
         payload["errors"].append("final guards failed: " + json.dumps(failed_guards))
         payload["code"] = EXIT_BASELINE
         return payload
-    if "expected" in kit["finalBaseline"] and not numbers_equal(result["score"], kit["finalBaseline"]["expected"]):
+    if args.candidate is None and args.results is None and "expected" in kit["finalBaseline"] and not numbers_equal(result["score"], kit["finalBaseline"]["expected"]):
         payload["errors"].append(
             f"final score {result['score']} does not match declared {kit['finalBaseline']['expected']}"
         )
@@ -503,7 +507,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Preflight and command builder for Hill Climb starter kits.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    listing = sub.add_parser("list", help="list the five starter kits")
+    listing = sub.add_parser("list", help="list the six starter kits")
     listing.add_argument("--json", action="store_true")
 
     commands = sub.add_parser("commands", help="emit score, guard, holdout and init commands")

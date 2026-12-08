@@ -13,7 +13,7 @@ from hc import stats as hc_stats
 _CASES_FILE = "cases.jsonl"
 
 
-def parse_case_records(output_text: str) -> list[dict[str, Any]]:
+def parse_case_records(output_text: str, direction: str = "max") -> list[dict[str, Any]]:
     """Parse structured JSONL per-case rows (or key=value fallback) from check stdout."""
     records: list[dict[str, Any]] = []
     seen_json_ids: set[str] = set()
@@ -27,7 +27,11 @@ def parse_case_records(output_text: str) -> list[dict[str, Any]]:
             continue
         if not isinstance(obj, dict):
             continue
-        cid = obj.get("case_id") if obj.get("case_id") is not None else obj.get("case")
+        cid = None
+        for key in ("case_id", "case", "id"):
+            if obj.get(key) is not None:
+                cid = obj.get(key)
+                break
         if cid is None:
             continue
         case_id = str(cid).strip()
@@ -38,7 +42,7 @@ def parse_case_records(output_text: str) -> list[dict[str, Any]]:
         if isinstance(raw_passed, bool):
             passed = raw_passed
         elif not isinstance(raw_score, bool) and isinstance(raw_score, (int, float)) and math.isfinite(float(raw_score)):
-            passed = float(raw_score) > 0
+            passed = (float(raw_score) <= 0) if direction == "min" else (float(raw_score) > 0)
         else:
             passed = False
         if not isinstance(raw_score, bool) and isinstance(raw_score, (int, float)) and math.isfinite(float(raw_score)):
@@ -53,21 +57,38 @@ def parse_case_records(output_text: str) -> list[dict[str, Any]]:
         )
         raw_err = obj.get("error_class")
         error_class = str(raw_err).strip() if raw_err is not None and str(raw_err).strip() else None
+        raw_slice = obj.get("slice") or obj.get("category") or obj.get("tag") or obj.get("domain")
+        slice_val = str(raw_slice).strip() if raw_slice is not None and str(raw_slice).strip() else None
+        raw_stage = obj.get("stage") or obj.get("failure_stage")
+        stage_val = str(raw_stage).strip() if raw_stage is not None and str(raw_stage).strip() else None
+        raw_cost = obj.get("cost_usd")
+        cost_usd = (
+            float(raw_cost)
+            if not isinstance(raw_cost, bool) and isinstance(raw_cost, (int, float)) and math.isfinite(float(raw_cost))
+            else None
+        )
         seen_json_ids.add(case_id)
-        records.append({
+        rec_out: dict[str, Any] = {
             "case_id": case_id,
             "passed": passed,
             "score": score,
             "latency_ms": latency_ms,
             "error_class": error_class,
-        })
+        }
+        if slice_val is not None:
+            rec_out["slice"] = slice_val
+        if stage_val is not None:
+            rec_out["stage"] = stage_val
+        if cost_usd is not None:
+            rec_out["cost_usd"] = cost_usd
+        records.append(rec_out)
 
     if not records:
         kv = hc_stats.parse_case_scores(output_text or "")
         for case_id, val in kv.items():
             records.append({
                 "case_id": case_id,
-                "passed": val > 0,
+                "passed": (val <= 0) if direction == "min" else (val > 0),
                 "score": float(val),
                 "latency_ms": None,
                 "error_class": None,
@@ -82,6 +103,7 @@ def record_run_outputs(
     step: int,
     commit: str | None = None,
     lane: str | None = None,
+    direction: str = "max",
 ) -> int:
     """Append structured per-case rows from each check attempt into target_dir/cases.jsonl."""
     if not run_outputs:
@@ -89,7 +111,7 @@ def record_run_outputs(
     rows_to_write: list[str] = []
     now = time.time()
     for run_idx, text in enumerate(run_outputs):
-        parsed = parse_case_records(text)
+        parsed = parse_case_records(text, direction=direction)
         for rec in parsed:
             row = {
                 "step": int(step),
@@ -103,6 +125,12 @@ def record_run_outputs(
                 "error_class": rec["error_class"],
                 "ts": now,
             }
+            if rec.get("slice") is not None:
+                row["slice"] = rec["slice"]
+            if rec.get("stage") is not None:
+                row["stage"] = rec["stage"]
+            if rec.get("cost_usd") is not None:
+                row["cost_usd"] = rec["cost_usd"]
             rows_to_write.append(json.dumps(row))
     if not rows_to_write:
         return 0
@@ -168,7 +196,7 @@ def analyze_telemetry(folder: Path) -> dict[str, Any]:
         if len(passed_vals) > 1 or (max(scores) - min(scores) > 1e-9):
             flaky_set.add(cid)
 
-    # Failure clusters from latest step (plus all historical explicit error_classes if latest passed all).
+    # Failure clusters reflect active failures on the latest step (do not resurrect already-fixed clusters).
     cluster_cases: dict[str, set[str]] = defaultdict(set)
     cluster_counts: dict[str, int] = defaultdict(int)
     latest_rows = [r for r in rows if int(r.get("step", 0)) == latest_step] if latest_step >= 0 else []
@@ -179,13 +207,6 @@ def analyze_telemetry(folder: Path) -> dict[str, Any]:
             label = str(err) if err else "failed"
             cluster_cases[label].add(str(r["case_id"]))
             cluster_counts[label] += 1
-    if not cluster_counts:
-        for r in rows:
-            err = r.get("error_class")
-            if err:
-                label = str(err)
-                cluster_cases[label].add(str(r["case_id"]))
-                cluster_counts[label] += 1
 
     failure_clusters = [
         {"error_class": k, "count": cluster_counts[k], "cases": sorted(cluster_cases[k])}

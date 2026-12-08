@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -25,7 +25,9 @@ import { kitById, RigEditor } from "./ui/RigEditor.js";
 import { TreeView } from "./ui/TreeView.js";
 import { OutcomeDrawer } from "./ui/OutcomeDrawer.js";
 import { Portfolio, type PromotionPreviewRow } from "./ui/Portfolio.js";
-import { RepoClimbsView, type RepoClimbsPayload } from "./ui/RepoClimbsView.js";
+import { RepoClimbsView, type ClimbSteerRequest, type RepoClimbsPayload } from "./ui/RepoClimbsView.js";
+import { CommandPalette, type CommandItem } from "./ui/CommandPalette.js";
+import type { ClimbCompassResult, ForgeClimbResult, RepoDiscoveryResult } from "./repo-ops.js";
 import { InsightsView } from "./ui/InsightsView.js";
 import { ReportsView } from "./ui/ReportsView.js";
 import { InlineDecisionCard, type InlineDecisionPayload } from "./ui/InlineDecisionCard.js";
@@ -299,7 +301,10 @@ function HillClimbApp() {
 
   const [lintReport, setLintReport] = useState<LintReport | null>(null);
 
-  // Cmd+K Command & Search Palette
+  // Cmd+K Instant Command Palette & FTS5 Search Modal
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [selectedClimbId, setSelectedClimbId] = useState<string | null>(null);
+  const [forgeNonce, setForgeNonce] = useState(0);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHitDto[]>([]);
@@ -481,6 +486,79 @@ function HillClimbApp() {
     [project, track, callTool],
   );
 
+  const handleSteerClimb = useCallback(
+    async (req: ClimbSteerRequest): Promise<{ ok: boolean; message: string }> => {
+      if (!project) return { ok: false, message: "Select a project first." };
+      try {
+        const res = await callTool<{
+          ok: boolean;
+          action: string;
+          message: string;
+          repoClimbs?: RepoClimbsPayload;
+        }>("app_climb_steer", {
+          projectId: project,
+          climbName: req.climbName,
+          action: req.action,
+          target: req.target,
+          secondary: req.secondary,
+          directory: req.directory,
+        });
+        if (res.repoClimbs) setRepoClimbs(res.repoClimbs);
+        const msg = res.message || `${req.action} completed.`;
+        setNotice(msg);
+        return { ok: Boolean(res.ok), message: msg };
+      } catch (e) {
+        const msg = `${req.action} failed: ${errMsg(e)}`;
+        setNotice(msg);
+        return { ok: false, message: msg };
+      }
+    },
+    [project, callTool],
+  );
+
+  const handleDiscover = useCallback(async (): Promise<RepoDiscoveryResult> => {
+    if (!project) throw new Error("Select a project first.");
+    return callTool<RepoDiscoveryResult>("hillclimb_forge", {
+      projectId: project,
+      mode: "discover",
+    });
+  }, [project, callTool]);
+
+  const handleForge = useCallback(
+    async (opts: {
+      name: string;
+      kind: "auto" | "code" | "perf" | "agent" | "prompt" | "rag" | "api" | "ui";
+      goal?: string;
+      dataset?: string;
+      candidate?: string;
+      apply?: boolean;
+    }): Promise<ForgeClimbResult> => {
+      if (!project) throw new Error("Select a project first.");
+      const forged = await callTool<ForgeClimbResult>("hillclimb_forge", {
+        projectId: project,
+        mode: "forge",
+        ...opts,
+      });
+      if (opts.apply) {
+        setNotice(`Forged 3-split climb "${forged.name}" with isolated 0700 holdout vault.`);
+      }
+      return forged;
+    },
+    [project, callTool],
+  );
+
+  const handleLoadCompass = useCallback(
+    async (climbName: string, directory?: string): Promise<ClimbCompassResult> => {
+      if (!project) throw new Error("Select a project first.");
+      return callTool<ClimbCompassResult>("hillclimb_next", {
+        projectId: project,
+        name: climbName,
+        directory,
+      });
+    },
+    [project, callTool],
+  );
+
   const handleOpenOutcomeFromClimb = useCallback((outcomeKey: string) => {
     setPage("tree");
     setSelected(outcomeKey);
@@ -564,9 +642,11 @@ function HillClimbApp() {
   );
 
   const loadInsights = useCallback(
-    async (days: number): Promise<InsightsDto> => {
+    async (days: number, memoryQuery?: string): Promise<InsightsDto> => {
       if (!project) throw new Error("Select a project first.");
-      return callTool<InsightsDto>("app_insights", { projectId: project, days, track });
+      const args: Record<string, unknown> = { projectId: project, days, track };
+      if (memoryQuery && memoryQuery.trim()) args.memoryQuery = memoryQuery.trim();
+      return callTool<InsightsDto>("app_insights", args);
     },
     [project, track, callTool],
   );
@@ -581,7 +661,7 @@ function HillClimbApp() {
 
   // Connect once using the MCP Apps SDK
   useEffect(() => {
-    const app = new App({ name: "Hill Climb", version: "0.13.0" }, {});
+    const app = new App({ name: "Hill Climb", version: "0.14.0" }, {});
     appRef.current = app;
 
     const applyThemeFromContext = (ctx: ReturnType<App["getHostContext"]>) => {
@@ -725,18 +805,60 @@ function HillClimbApp() {
     };
   }, [connected, project, track, page, inlineDecision, expectInline, loadTree, pollRepoClimbs, repoClimbs]);
 
-  // Global Cmd+K / Ctrl+K shortcut
+  // Global Cmd+K / Ctrl+K command palette + fast single-key shortcuts
   useEffect(() => {
+    const isEditable = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+    };
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         closePopovers();
-        setSearchOpen((open) => !open);
+        setSearchOpen(false);
+        setPaletteOpen((open) => !open);
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isEditable(e.target)) return;
+      if (paletteOpen || searchOpen || importOpen || settingsOpen || addProjectOpen || confirmDecision || editor || lintReport) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === "/") {
+        e.preventDefault();
+        closePopovers();
+        setSearchOpen(true);
+      } else if (key === "g") {
+        e.preventDefault();
+        setPage("tree");
+      } else if (key === "c") {
+        e.preventDefault();
+        setSelected(null);
+        setPage("climbs");
+      } else if (key === "i") {
+        e.preventDefault();
+        setSelected(null);
+        setPage("inbox");
+      } else if (key === "f") {
+        e.preventDefault();
+        setSelected(null);
+        setPage("flows");
+      } else if (key === "n") {
+        e.preventDefault();
+        setSelected(null);
+        setPage("climbs");
+        setForgeNonce((n) => n + 1);
+      } else if (key === "r" && project) {
+        e.preventDefault();
+        if (page === "climbs") void loadRepoClimbs(project);
+        else void loadTree(project, track);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [paletteOpen, searchOpen, importOpen, settingsOpen, addProjectOpen, confirmDecision, editor, lintReport, project, page, track, loadRepoClimbs, loadTree]);
 
   // Debounced FTS5 search
   useEffect(() => {
@@ -1198,6 +1320,168 @@ function HillClimbApp() {
     [currentProjectDirectory],
   );
 
+  const commandItems = useMemo<CommandItem[]>(() => {
+    const items: CommandItem[] = [
+      {
+        id: "nav-tree",
+        group: "Navigate",
+        label: "Goals & Outcomes",
+        detail: "Ranked contract tree and verification state",
+        shortcut: "g",
+        onSelect: () => setPage("tree"),
+      },
+      {
+        id: "nav-climbs",
+        group: "Navigate",
+        label: "Active Climbs",
+        detail: "Mission Compass, 3-split trajectories & parallel race lanes",
+        shortcut: "c",
+        onSelect: () => {
+          setSelected(null);
+          setPage("climbs");
+        },
+      },
+      {
+        id: "nav-inbox",
+        group: "Navigate",
+        label: "Decisions Inbox",
+        detail: `${tree?.inbox ?? 0} pending human decision(s)`,
+        shortcut: "i",
+        onSelect: () => {
+          setSelected(null);
+          setPage("inbox");
+        },
+      },
+      {
+        id: "nav-flows",
+        group: "Navigate",
+        label: "Design Flows",
+        detail: "Interactive UI proposals, filmstrips & visual pins",
+        shortcut: "f",
+        onSelect: () => {
+          setSelected(null);
+          setPage("flows");
+        },
+      },
+      ...SECONDARY_PAGES.map((sp) => ({
+        id: `nav-${sp.id}`,
+        group: "Navigate" as const,
+        label: sp.label,
+        detail: sp.desc,
+        onSelect: () => setPage(sp.id),
+      })),
+      {
+        id: "act-forge",
+        group: "Actions",
+        label: "New climb (Mission Forge)",
+        detail: "Auto-detect repo stack and forge a locked 3-split harness + 0700 vault",
+        shortcut: "n",
+        keywords: "discover forge scaffold wizard init",
+        onSelect: () => {
+          setSelected(null);
+          setPage("climbs");
+          setForgeNonce((n) => n + 1);
+        },
+      },
+      {
+        id: "act-search",
+        group: "Actions",
+        label: "Full-text database search…",
+        detail: "Search across goals, outcomes, plans, evidence, comments & reports",
+        shortcut: "/",
+        keywords: "fts find query",
+        onSelect: () => setSearchOpen(true),
+      },
+      {
+        id: "act-refresh",
+        group: "Actions",
+        label: "Refresh repository climbs & tree",
+        detail: "Force fresh stat-fingerprinted scan",
+        shortcut: "r",
+        onSelect: () => {
+          if (project) {
+            void loadRepoClimbs(project);
+            void loadTree(project, track);
+          }
+        },
+      },
+      {
+        id: "act-import",
+        group: "Actions",
+        label: "Import template or Markdown…",
+        detail: "Seed goals from blueprints or pasted acceptance bullets",
+        onSelect: () => void openImportModal(),
+      },
+      {
+        id: "act-lint",
+        group: "Actions",
+        label: "Check contract quality",
+        detail: "Run the 22-rule writing linter",
+        onSelect: () => void handleLint(),
+      },
+      {
+        id: "act-sync",
+        group: "Actions",
+        label: "Sync .hillclimb/ folder",
+        detail: "Write readable Markdown mirror",
+        onSelect: () => void handleSync(),
+      },
+      {
+        id: "act-reconcile",
+        group: "Actions",
+        label: "Check for finished runs",
+        detail: "Collect receipts from active workers",
+        onSelect: () => void handleReconcile(),
+      },
+      {
+        id: "act-settings",
+        group: "Actions",
+        label: "Project settings & hooks…",
+        detail: "Configure auto-sync, notifications & event webhooks",
+        onSelect: () => void openSettingsModal(),
+      },
+      {
+        id: "act-link-repo",
+        group: "Actions",
+        label: "Link another repository…",
+        detail: "Connect a local git checkout",
+        onSelect: () => setAddProjectOpen(true),
+      },
+    ];
+
+    for (const c of repoClimbs?.climbs ?? []) {
+      items.push({
+        id: `climb-${c.id}`,
+        group: "Climbs",
+        label: c.name,
+        detail: `${c.verdict} · ${c.branch ?? c.workerLabel}${c.best !== null ? ` · best ${c.best}` : ""}`,
+        keywords: `${c.goal ?? ""} ${c.branch ?? ""}`,
+        onSelect: () => {
+          setSelected(null);
+          setSelectedClimbId(c.id);
+          setPage("climbs");
+        },
+      });
+    }
+
+    for (const o of (tree?.outcomes ?? []).slice(0, 40)) {
+      const avail = o.availability ?? "active";
+      items.push({
+        id: `out-${o.key}`,
+        group: "Outcomes",
+        label: `${o.key}: ${o.title}`,
+        detail: `${avail} · ${o.goalKey} · v${o.version}`,
+        keywords: o.story,
+        onSelect: () => {
+          setPage("tree");
+          setSelected(o.key);
+        },
+      });
+    }
+
+    return items;
+  }, [tree, repoClimbs, project, track, loadRepoClimbs, loadTree, openImportModal, openSettingsModal]);
+
   const activeSecondary = SECONDARY_PAGES.find((p) => p.id === page) ?? null;
   const currentInboxCount = tree?.inbox ?? 0;
   const otherPendingProjects = projects
@@ -1279,17 +1563,18 @@ function HillClimbApp() {
           <button
             type="button"
             className="hill-cmd-trigger"
-            title="Search or run a command (⌘K)"
+            title="Command palette (⌘K) · Full-text search (/)"
             onClick={() => {
               closePopovers();
-              setSearchOpen(true);
+              setSearchOpen(false);
+              setPaletteOpen(true);
             }}
           >
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <circle cx="7" cy="7" r="4.8" stroke="currentColor" strokeWidth="1.5" />
               <path d="M10.8 10.8L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
-            <span className="hill-cmd-text">Search</span>
+            <span className="hill-cmd-text">Commands</span>
             <kbd className="hill-kbd">⌘K</kbd>
           </button>
 
@@ -1585,6 +1870,12 @@ function HillClimbApp() {
                 attachedContextId={attachedContext?.id ?? null}
                 onAttachContext={canAttachContext ? handleAttachContext : undefined}
                 onOpenFile={handleOpenFile}
+                onSteerClimb={handleSteerClimb}
+                onDiscover={handleDiscover}
+                onForge={handleForge}
+                onLoadCompass={handleLoadCompass}
+                initialSelectedClimbId={selectedClimbId}
+                openForgeNonce={forgeNonce}
               />
             ) : page === "insights" ? (
               <InsightsView
@@ -1658,9 +1949,15 @@ function HillClimbApp() {
         )}
       </div>
 
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        items={commandItems}
+      />
+
       <NativeModal
         open={searchOpen}
-        title="Search & quick actions"
+        title="Full-text search (/)"
         onClose={() => setSearchOpen(false)}
       >
         <input

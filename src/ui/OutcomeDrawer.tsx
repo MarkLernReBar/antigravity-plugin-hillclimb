@@ -1097,10 +1097,13 @@ const TABS: Array<{ id: DrawerTab; label: string }> = [
 ]
 
 function extractLocalPath(raw: string): string | null {
-  const match = raw.match(/(?:^|[\s(:`])((?:\/|[A-Za-z0-9._-]+\/)[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?)?)/)
+  const cleaned = raw.replace(/\b[A-Za-z][A-Za-z0-9+.-]*:\/\/\S+/g, ' ')
+  const match = cleaned.match(
+    /(?:^|[\s(\[`'"=])((?:[A-Za-z]:[\\/]|\/|[A-Za-z0-9._-]+\/)[A-Za-z0-9._\\/-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?)?)/,
+  )
   if (!match?.[1]) return null
   const candidate = match[1]
-  if (/^https?:\/\//i.test(candidate)) return null
+  if (candidate.startsWith('//')) return null
   return candidate
 }
 
@@ -2124,7 +2127,8 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
                         {(() => {
                           if (!onOpenFile) return null
                           const detected = extractLocalPath(row.source) ?? extractLocalPath(row.text)
-                          if (!detected || (!detected.startsWith('/') && !projectDirectory)) return null
+                          const isAbs = detected ? detected.startsWith('/') || /^[A-Za-z]:[\\/]/.test(detected) : false
+                          if (!detected || (!isAbs && !projectDirectory)) return null
                           return (
                             <>
                               {' · '}
@@ -2133,7 +2137,7 @@ export function OutcomeDrawer(props: ViewProps): JSX.Element | null {
                                 className="hc-link hc-file-link"
                                 onClick={() => void onOpenFile(detected, projectDirectory)}
                               >
-                                Open {detected.split('/').pop()} ↗
+                                Open {detected.split(/[/\\]/).pop()} ↗
                               </button>
                             </>
                           )

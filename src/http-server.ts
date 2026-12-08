@@ -2,8 +2,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Repository } from "./repository.js";
 import { actionSchema, type Action } from "./actions.js";
-import { scanProjectClimbs } from "./repo-ops.js";
+import { discoverRepository, forgeRepositoryClimb, getClimbCompass, scanProjectClimbs } from "./repo-ops.js";
 import { computeInsights } from "./insights.js";
+import { createAutoTracker } from "./auto-track.js";
+import { createTelemetryStore } from "./telemetry-store.js";
 import { exportShareableReport, generateArtifactFromTemplate, type ArtifactTemplateId } from "./artifacts.js";
 import { ingestAlert } from "./hooks.js";
 import { ingestProductionFailure } from "./production-feedback.js";
@@ -129,11 +131,36 @@ export function startLoopbackServer(
       }
 
       if (method === "GET" && resource === "insights") {
-        const days = Number(url.searchParams.get("days") ?? "30");
+        const rawDays = url.searchParams.get("days");
+        let days = 30;
+        if (rawDays !== null) {
+          const parsedDays = Number(rawDays);
+          if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 365) {
+            sendJson(res, 400, { error: "invalid_days", message: "days must be an integer between 1 and 365" });
+            return;
+          }
+          days = parsedDays;
+        }
         const track = url.searchParams.get("track") ?? "main";
+        const memoryQuery = url.searchParams.get("memoryQuery") ?? url.searchParams.get("q") ?? undefined;
         const dir = repo.getProject(projectId)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir) : null;
-        sendJson(res, 200, computeInsights(repo, projectId, { days, track, scannedClimbs: scanned }));
+        const scanned = dir ? scanProjectClimbs(dir, { bypassCache: true }) : null;
+        if (scanned) {
+          createAutoTracker(repo).syncTelemetryAndMemory(projectId, scanned.climbs);
+        }
+        sendJson(res, 200, computeInsights(repo, projectId, { days, track, scannedClimbs: scanned, memoryQuery }));
+        return;
+      }
+
+      if (method === "GET" && resource === "memory") {
+        const q = url.searchParams.get("q") ?? url.searchParams.get("query") ?? undefined;
+        const dir = repo.getProject(projectId)?.directory ?? null;
+        if (dir) {
+          const scanned = scanProjectClimbs(dir, { rowLimit: 200, includeNotes: false, bypassCache: true });
+          createAutoTracker(repo).syncTelemetryAndMemory(projectId, scanned.climbs);
+        }
+        const entries = createTelemetryStore(repo.db).queryTransferMemory(projectId, q);
+        sendJson(res, 200, { projectId, query: q ?? null, entries });
         return;
       }
 
@@ -147,17 +174,21 @@ export function startLoopbackServer(
         const body = await readJsonBody(req);
         if (typeof body.template === "string") {
           const dir = repo.getProject(projectId)?.directory ?? null;
-          const scanned = dir ? scanProjectClimbs(dir) : null;
-          const gen = generateArtifactFromTemplate(repo, projectId, {
-            template: body.template as ArtifactTemplateId,
-            title: typeof body.title === "string" ? body.title : undefined,
-            folder: typeof body.folder === "string" ? body.folder : undefined,
-            releaseName: typeof body.releaseName === "string" ? body.releaseName : undefined,
-            scannedClimbs: scanned,
-            actor: "rest-api",
-            save: true,
-          });
-          sendJson(res, 201, { artifact: gen.saved });
+          const scanned = dir ? scanProjectClimbs(dir, { bypassCache: true }) : null;
+          try {
+            const gen = generateArtifactFromTemplate(repo, projectId, {
+              template: body.template as ArtifactTemplateId,
+              title: typeof body.title === "string" ? body.title : undefined,
+              folder: typeof body.folder === "string" ? body.folder : undefined,
+              releaseName: typeof body.releaseName === "string" ? body.releaseName : undefined,
+              scannedClimbs: scanned,
+              actor: "rest-api",
+              save: true,
+            });
+            sendJson(res, 201, { artifact: gen.saved });
+          } catch (err) {
+            sendJson(res, 400, { error: "invalid_template", message: err instanceof Error ? err.message : String(err) });
+          }
           return;
         }
         const saved = repo.saveArtifact(projectId, {
@@ -177,7 +208,7 @@ export function startLoopbackServer(
       if (method === "GET" && resource === "export") {
         const format = url.searchParams.get("format") === "markdown" ? "markdown" : "html";
         const dir = repo.getProject(projectId)?.directory ?? null;
-        const scanned = dir ? scanProjectClimbs(dir) : null;
+        const scanned = dir ? scanProjectClimbs(dir, { bypassCache: true }) : null;
         const out = exportShareableReport(repo, projectId, {
           format,
           track: url.searchParams.get("track") ?? "main",
@@ -217,6 +248,7 @@ export function startLoopbackServer(
         const body = await readJsonBody(req);
         const result = ingestProductionFailure(repo, {
           project: projectId,
+          directory: typeof body.directory === "string" ? body.directory : undefined,
           outcomeKey: String(body.outcomeKey ?? body.key ?? ""),
           criterionIds: Array.isArray(body.criterionIds) ? body.criterionIds.map(String) : undefined,
           traceId: String(body.traceId ?? `trace-${Date.now()}`),
@@ -231,6 +263,48 @@ export function startLoopbackServer(
           source: String(body.source ?? "rest:prod"),
           track: typeof body.track === "string" ? body.track : "main",
           actor: "rest-failure",
+        });
+        sendJson(res, 201, result);
+        return;
+      }
+
+      if (method === "GET" && resource === "discover") {
+        const proj = repo.getProject(projectId);
+        if (!proj?.directory) {
+          sendJson(res, 400, { error: `Project ${projectId} has no registered directory` });
+          return;
+        }
+        sendJson(res, 200, discoverRepository(proj.directory));
+        return;
+      }
+
+      if (method === "GET" && resource === "compass") {
+        const proj = repo.getProject(projectId);
+        if (!proj?.directory) {
+          sendJson(res, 400, { error: `Project ${projectId} has no registered directory` });
+          return;
+        }
+        const name = url.searchParams.get("name") ?? undefined;
+        sendJson(res, 200, getClimbCompass(proj.directory, name));
+        return;
+      }
+
+      if (method === "POST" && resource === "forge") {
+        const proj = repo.getProject(projectId);
+        if (!proj?.directory) {
+          sendJson(res, 400, { error: `Project ${projectId} has no registered directory` });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = forgeRepositoryClimb(proj.directory, {
+          name: String(body.name ?? "climb-1"),
+          kind: typeof body.kind === "string" ? (body.kind as "auto" | "code" | "perf" | "agent" | "prompt" | "rag" | "api" | "ui") : "auto",
+          goal: typeof body.goal === "string" ? body.goal : undefined,
+          dataset: typeof body.dataset === "string" ? body.dataset : undefined,
+          groupKey: typeof body.groupKey === "string" ? body.groupKey : undefined,
+          candidate: typeof body.candidate === "string" ? body.candidate : undefined,
+          vault: typeof body.vault === "string" ? body.vault : undefined,
+          apply: Boolean(body.apply),
         });
         sendJson(res, 201, result);
         return;

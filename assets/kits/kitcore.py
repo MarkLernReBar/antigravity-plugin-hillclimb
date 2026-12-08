@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared scoring core for the five Hill Climb starter kits.
+"""Shared scoring core for the six Hill Climb starter kits.
 
 Standard library only. No model, network, or third-party dependency.
 
@@ -35,7 +35,7 @@ EXIT_INVALID = 2
 EXIT_CANDIDATE = 3
 EXIT_USAGE = 4
 
-KIT_IDS = ("correctness", "latency-cost", "retrieval", "agent-outcomes", "tuning")
+KIT_IDS = ("correctness", "latency-cost", "retrieval", "agent-outcomes", "tuning", "flow-ux")
 
 
 class Invalid(Exception):
@@ -64,7 +64,14 @@ def load_json(path: str | Path) -> object:
 
 
 def load_rows(path: str | Path) -> list[dict]:
-    text = Path(path).read_text(encoding="utf-8")
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise Invalid(f"missing file: {path}")
+    except UnicodeDecodeError as error:
+        raise Invalid(f"invalid UTF-8 in {path}: {error}")
+    except OSError as error:
+        raise Invalid(f"cannot read {path}: {error}")
     return parse_rows_text(text, source=str(path))
 
 
@@ -929,6 +936,10 @@ def _tuning_score(manifest: dict, rows: list[dict], holdout: dict | None = None)
         "allowance": manifest["allowance"],
         "selected_validation": float(match["validation"]),
         "selected_is_best": match is best,
+        "trials": [
+            {"id": str(t["trial"]), "validation": float(t["validation"]), "selected": t is match}
+            for t in trials
+        ],
         "unit": manifest.get("unit", "objective"),
         "warnings": sample_warnings(manifest),
     }
@@ -977,6 +988,10 @@ def _tuning_final(manifest: dict, rows: list[dict], holdout: dict) -> dict:
         "allowance": manifest["allowance"],
         "selected_validation": float(match["validation"]),
         "selected_is_best": match is best,
+        "trials": [
+            {"id": str(t["trial"]), "validation": float(t["validation"]), "selected": t is match}
+            for t in trials
+        ],
         "unit": manifest.get("unit", "objective"),
         "holdout": {identifier: float(value) for identifier, value in results.items()},
         "warnings": sample_warnings(manifest),
@@ -1110,7 +1125,8 @@ def _flow_ux_score(manifest: dict, rows: list[dict], _holdout: dict | None = Non
         optimal = _nonneg_int(spec.get("optimal_steps", 1), f"manifest flow {fid}: optimal_steps")
         require(optimal >= 1, f"manifest flow {fid}: optimal_steps must be >= 1")
         steps = _nonneg_int(row.get("steps"), f"flow {fid}: steps")
-        require(steps >= 1, f"flow {fid}: steps must be >= 1")
+        if completed:
+            require(steps >= 1, f"flow {fid}: steps must be >= 1")
         backtracks = _nonneg_int(row.get("backtracks", 0), f"flow {fid}: backtracks")
         dead_ends = _nonneg_int(row.get("dead_ends", 0), f"flow {fid}: dead_ends")
         dead_air_s = _nonneg_float(row.get("dead_air_s", 0.0), f"flow {fid}: dead_air_s")
@@ -1125,14 +1141,8 @@ def _flow_ux_score(manifest: dict, rows: list[dict], _holdout: dict | None = Non
         require(isinstance(frames, list), f"flow {fid}: frames must be a list")
 
         visual_score: float | None = None
-        if row.get("visual_score") is not None:
-            raw_vs = row["visual_score"]
-            require(
-                is_finite_number(raw_vs) and 0.0 <= float(raw_vs) <= 10.0,
-                f"flow {fid}: visual_score must be finite in [0, 10]",
-            )
-            visual_score = float(raw_vs)
-        elif row.get("visual_axes") is not None:
+        axes_score: float | None = None
+        if row.get("visual_axes") is not None:
             axes = row["visual_axes"]
             require(isinstance(axes, dict) and axes, f"flow {fid}: visual_axes must be a nonempty object")
             vals: list[float] = []
@@ -1143,7 +1153,16 @@ def _flow_ux_score(manifest: dict, rows: list[dict], _holdout: dict | None = Non
                     f"flow {fid}: visual_axes.{k} must be finite in [0, 10]",
                 )
                 vals.append(float(v))
-            visual_score = sum(vals) / len(vals)
+            axes_score = sum(vals) / len(vals)
+        if row.get("visual_score") is not None:
+            raw_vs = row["visual_score"]
+            require(
+                is_finite_number(raw_vs) and 0.0 <= float(raw_vs) <= 10.0,
+                f"flow {fid}: visual_score must be finite in [0, 10]",
+            )
+            visual_score = float(raw_vs)
+        elif axes_score is not None:
+            visual_score = axes_score
 
         expected_outcome = spec.get("expected_outcome")
         matched_outcome = completed and (expected_outcome is None or outcome == expected_outcome)
@@ -1205,7 +1224,12 @@ def _flow_ux_guards(
 ) -> dict[str, list[str]]:
     flow_specs = cases(manifest, "flows")
     by_flow = {row["flow"]: row for row in rows if isinstance(row.get("flow"), str)}
-    max_allowed_settle = float(manifest.get("max_settle_ms", 5000))
+    raw_max_settle = manifest.get("max_settle_ms", 5000)
+    require(
+        is_finite_number(raw_max_settle) and float(raw_max_settle) >= 0.0,
+        "manifest max_settle_ms must be a finite number >= 0",
+    )
+    max_allowed_settle = float(raw_max_settle)
 
     completeness: list[str] = []
     task_completion: list[str] = []
@@ -1357,6 +1381,69 @@ def _write_cached_rows(cache_path: Path, key: dict, rows: list[dict]) -> None:
         pass
 
 
+def _case_telemetry_rows(kit: str, result: dict) -> list[dict]:
+    """Emit structured per-case telemetry JSONL rows for climb.py telemetry and --stat-test."""
+    out: list[dict] = []
+    if kit == "correctness" and isinstance(result.get("cases"), list):
+        for item in result["cases"]:
+            ok = bool(item.get("correct"))
+            row: dict[str, object] = {"case_id": item["id"], "passed": ok, "score": 1 if ok else 0}
+            if item.get("tag"):
+                row["slice"] = str(item["tag"])
+            if not ok and item.get("reason"):
+                row["error_class"] = str(item["reason"])
+            out.append(row)
+    elif kit == "latency-cost" and isinstance(result.get("cases"), list):
+        for item in result["cases"]:
+            ms = float(item.get("useful_ms", 0.0))
+            row = {"case_id": item["id"], "passed": True, "score": ms, "latency_ms": ms}
+            if item.get("tag"):
+                row["slice"] = str(item["tag"])
+            out.append(row)
+    elif kit == "retrieval" and isinstance(result.get("queries"), list):
+        for item in result["queries"]:
+            rr = float(item.get("rr", 0.0))
+            wrong_co = bool(item.get("wrong_company"))
+            ok = item.get("rank") is not None and not wrong_co
+            row = {"case_id": item["id"], "passed": ok, "score": round(rr, 6)}
+            if wrong_co:
+                row["error_class"] = "wrong_company"
+            elif item.get("rank") is None:
+                row["error_class"] = "missed"
+            out.append(row)
+    elif kit == "agent-outcomes" and isinstance(result.get("tasks"), list):
+        for item in result["tasks"]:
+            ok = bool(item.get("passed"))
+            row = {"case_id": item["id"], "passed": ok, "score": 1 if ok else 0}
+            failures = item.get("failures") or []
+            if not ok and failures:
+                row["error_class"] = str(failures[0])[:64]
+            out.append(row)
+    elif kit == "flow-ux" and isinstance(result.get("per_flow"), dict):
+        for fid, info in result["per_flow"].items():
+            ok = bool(info.get("completed"))
+            row = {
+                "case_id": fid,
+                "passed": ok,
+                "score": float(info.get("score", 0.0)),
+                "latency_ms": float(info.get("max_settle_ms", 0.0)),
+            }
+            if not ok:
+                row["error_class"] = "incomplete"
+            elif int(info.get("errors", 0)) > 0:
+                row["error_class"] = "runtime_error"
+            out.append(row)
+    elif kit == "tuning" and isinstance(result.get("trials"), list):
+        for item in result["trials"]:
+            out.append({
+                "case_id": str(item.get("id", "")),
+                "passed": True,
+                "selected": bool(item.get("selected")),
+                "score": float(item.get("validation", 0.0)),
+            })
+    return out
+
+
 def score_main(kit: str, argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description=f"Score a {kit} candidate against a manifest. Prints one number as the last stdout line."
@@ -1409,21 +1496,27 @@ def score_main(kit: str, argv: list[str]) -> int:
         if cache_path is not None and cache_key is not None and not loaded_from_cache:
             _write_cached_rows(cache_path, cache_key, rows)
         guards = guard_failures(kit, score_manifest, rows, result, score_holdout)
+        is_blind = args.holdout is not None
         if len(args.guard) == 1 and not args.all_guards and args.guards is None:
             guard_name = args.guard[0]
             require(guard_name in guards, f"unknown guard: {guard_name}; choose from {', '.join(guards)}", EXIT_USAGE)
             failures = guards[guard_name]
+            visible_failures = (
+                [f"{len(failures)} holdout failure(s) (details redacted)"]
+                if (is_blind and failures)
+                else failures
+            )
             payload = {
                 "ok": not failures,
                 "kit": kit,
                 "guard": guard_name,
-                "failures": failures,
+                "failures": visible_failures,
                 "score": result["score"],
             }
             if args.json:
                 print(json.dumps(payload, indent=2, default=str))
             elif failures:
-                print(f"guard {guard_name} failed: {'; '.join(failures)}", file=sys.stderr)
+                print(f"guard {guard_name} failed: {'; '.join(visible_failures)}", file=sys.stderr)
             return EXIT_OK if not failures else EXIT_GUARD_FAIL
         if guard_mode:
             selected: list[str] = []
@@ -1440,7 +1533,11 @@ def score_main(kit: str, argv: list[str]) -> int:
                 selected = list(guards.keys())
             for name in selected:
                 require(name in guards, f"unknown guard: {name}; choose from {', '.join(guards)}", EXIT_USAGE)
-            selected_failures = {name: guards[name] for name in selected if guards[name]}
+            selected_failures = {
+                name: ([f"{len(guards[name])} holdout failure(s) (details redacted)"] if is_blind else guards[name])
+                for name in selected
+                if guards[name]
+            }
             ok = not selected_failures
             payload = {
                 "ok": ok,
@@ -1455,15 +1552,33 @@ def score_main(kit: str, argv: list[str]) -> int:
                 for name, failures in selected_failures.items():
                     print(f"guard {name} failed: {'; '.join(failures)}", file=sys.stderr)
             return EXIT_OK if ok else EXIT_GUARD_FAIL
-        payload = {
-            "ok": True,
-            "kit": kit,
-            "valid": True,
-            "sample": bool(manifest.get("sample")),
-            "guards": {name: not failures for name, failures in guards.items()},
-            "guard_failures": {name: failures for name, failures in guards.items() if failures},
-            **result,
-        }
+        if is_blind:
+            payload = {
+                "ok": True,
+                "kit": kit,
+                "valid": True,
+                "holdout": True,
+                "score": result["score"],
+                "metric": result["metric"],
+                "direction": result["direction"],
+                "unit": result["unit"],
+                "guards": {name: not failures for name, failures in guards.items()},
+                "guard_failures": {
+                    name: [f"{len(failures)} holdout failure(s) (details redacted)"]
+                    for name, failures in guards.items()
+                    if failures
+                },
+            }
+        else:
+            payload = {
+                "ok": True,
+                "kit": kit,
+                "valid": True,
+                "sample": bool(manifest.get("sample")),
+                "guards": {name: not failures for name, failures in guards.items()},
+                "guard_failures": {name: failures for name, failures in guards.items() if failures},
+                **result,
+            }
         if args.json:
             print(json.dumps(payload, indent=2, default=str))
             return EXIT_OK
@@ -1475,6 +1590,9 @@ def score_main(kit: str, argv: list[str]) -> int:
                 vis_s = f",vis={info['visual']:g}" if info["visual"] is not None else ""
                 parts.append(f"{fid}={info['score']:g}(beh={info['behavioral']:g}{vis_s},steps={info['steps']}/{info['optimal_steps']})")
             print(f"FLOW_UX {' '.join(parts)}", file=sys.stderr)
+        if args.holdout is None:
+            for row_obj in _case_telemetry_rows(kit, result):
+                print(json.dumps(row_obj, separators=(",", ":")))
         print(
             f"{kit}: {format_number(result['score'])} {result['unit']} "
             f"({result['direction']}); {result['metric']}",
@@ -1485,11 +1603,20 @@ def score_main(kit: str, argv: list[str]) -> int:
     except Invalid as error:
         if not guard_mode and cache_path is not None:
             cache_path.unlink(missing_ok=True)
-        payload = {"ok": False, "kit": kit, "valid": False, "error": str(error), "code": error.code}
+        err_msg = str(error)
+        if args.holdout is not None:
+            low = err_msg.lower()
+            if "missing file:" in low or "cannot read " in low or "unknown guard:" in low or "manifest" in low or "disjoint" in low or "overlap" in low:
+                pass
+            elif "missing " in low or ("expected " in low and "trials" in low):
+                err_msg = "missing holdout case(s) or trial(s) (IDs redacted)"
+            else:
+                err_msg = "holdout candidate output invalid (details redacted)"
+        payload = {"ok": False, "kit": kit, "valid": False, "error": err_msg, "code": error.code}
         if args.json:
             print(json.dumps(payload, indent=2, default=str))
         else:
-            print(f"{kit}: invalid: {error}", file=sys.stderr)
+            print(f"{kit}: invalid: {err_msg}", file=sys.stderr)
         return error.code
     except KeyboardInterrupt:
         return EXIT_CANDIDATE

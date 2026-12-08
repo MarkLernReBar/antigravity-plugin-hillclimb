@@ -6,6 +6,8 @@ import hmac
 import json
 import math
 import os
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -15,7 +17,51 @@ from hc import sandbox as hc_sandbox
 ATTEST_SCHEMA = "hc-attest/1"
 
 
-def _format_js_number(val: float) -> str:
+def compute_content_tree_sha(
+    repo_root: Path,
+    exclude_paths: list[str] | None = None,
+    ref: str = "HEAD",
+) -> str:
+    """Compute a deterministic git tree SHA for `ref` excluding specified repo-relative paths (e.g., the attestation file)."""
+    root = Path(repo_root).resolve()
+    with tempfile.TemporaryDirectory(prefix="hc-tree-") as td:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(td) / "index")}
+        p_read = subprocess.run(
+            ["git", "read-tree", ref],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if p_read.returncode != 0:
+            raise RuntimeError(f"git read-tree {ref} failed: {p_read.stderr.strip()}")
+        for raw in exclude_paths or []:
+            rel = str(raw).replace("\\", "/").strip()
+            while rel.startswith("./"):
+                rel = rel[2:]
+            rel = rel.lstrip("/")
+            if not rel or rel.startswith("..") or rel.startswith(".git/"):
+                continue
+            subprocess.run(
+                ["git", "update-index", "--force-remove", "--", rel],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+        p_write = subprocess.run(
+            ["git", "write-tree"],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if p_write.returncode != 0:
+            raise RuntimeError(f"git write-tree failed: {p_write.stderr.strip()}")
+        return p_write.stdout.strip()
+
+
+def _format_js_number(val: int | float) -> str:
     """Serialize an int/float identically to ECMA-262 / Node JSON.stringify (RFC 8785)."""
     if isinstance(val, bool):
         return "true" if val else "false"

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 _PARETO_FILE = "pareto.json"
-_OBJ_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _KV_RE = re.compile(r"(?:^|[\s,;])([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*([-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?)")
 _EPS = 1e-12
 
@@ -28,7 +28,7 @@ def parse_objectives_spec(spec: str) -> list[dict[str, str]]:
         if ":" not in part:
             raise ValueError(f"Invalid objective {part!r}; expected '<name>:max' or '<name>:min'")
         name, direction = [x.strip() for x in part.split(":", 1)]
-        if not name or not _OBJ_NAME_RE.fullmatch(name):
+        if not name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", name):
             raise ValueError(f"Invalid objective name: {name!r}")
         if direction not in ("max", "min"):
             raise ValueError(f"Invalid objective direction for {name!r}: {direction!r} (expected 'max' or 'min')")
@@ -44,7 +44,8 @@ def parse_objectives_spec(spec: str) -> list[dict[str, str]]:
 def parse_objective_values(stdout_text: str, objectives: list[dict[str, str]]) -> dict[str, float]:
     """Extract all objective values from JSON object line(s) or key=value lines in stdout."""
     names = [o["name"] for o in objectives]
-    lines = [ln.strip() for ln in (stdout_text or "").splitlines() if ln.strip()]
+    clean_text = _ANSI_RE.sub("", stdout_text or "")
+    lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()]
     # 1. Prefer the last JSON object line containing all objectives.
     for ln in reversed(lines):
         if ln.startswith("{") and ln.endswith("}"):

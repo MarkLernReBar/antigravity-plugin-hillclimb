@@ -5,17 +5,20 @@ import type { InsightsDto } from "../view-props.js";
 export interface InsightsViewProps {
   projectId: string;
   track: string;
-  loadInsights: (days: number) => Promise<InsightsDto>;
+  loadInsights: (days: number, memoryQuery?: string) => Promise<InsightsDto>;
   onSelectOutcome: (key: string) => void;
   onOpenClimbs: () => void;
+  initialData?: InsightsDto | null;
 }
 
 const DAY_OPTIONS = [7, 14, 30, 90] as const;
 
 export function InsightsView(props: InsightsViewProps): JSX.Element {
-  const { projectId, track, loadInsights, onSelectOutcome, onOpenClimbs } = props;
+  const { projectId, track, loadInsights, onSelectOutcome, onOpenClimbs, initialData = null } = props;
   const [days, setDays] = useState<number>(30);
-  const [data, setData] = useState<InsightsDto | null>(null);
+  const [memoryQuery, setMemoryQuery] = useState<string>("");
+  const [appliedMemoryQuery, setAppliedMemoryQuery] = useState<string>("");
+  const [data, setData] = useState<InsightsDto | null>(initialData);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
@@ -24,7 +27,7 @@ export function InsightsView(props: InsightsViewProps): JSX.Element {
     let alive = true;
     setLoading(true);
     setError(null);
-    void loadInsights(days)
+    void loadInsights(days, appliedMemoryQuery || undefined)
       .then((res) => {
         if (!alive) return;
         setData(res);
@@ -40,12 +43,12 @@ export function InsightsView(props: InsightsViewProps): JSX.Element {
     return () => {
       alive = false;
     };
-  }, [projectId, track, days, loadInsights]);
+  }, [projectId, track, days, appliedMemoryQuery, loadInsights]);
 
   const refresh = () => {
     setLoading(true);
     setError(null);
-    void loadInsights(days)
+    void loadInsights(days, appliedMemoryQuery || undefined)
       .then((res) => setData(res))
       .catch((err) => setError(err instanceof Error ? err.message : String(err)))
       .finally(() => setLoading(false));
@@ -286,6 +289,83 @@ export function InsightsView(props: InsightsViewProps): JSX.Element {
               )}
             </section>
           </div>
+
+          <section className="pf-card" aria-labelledby="hc-ins-transfer">
+            <header className="pf-card-head">
+              <div>
+                <h3 className="pf-card-title" id="hc-ins-transfer">
+                  Cross-climb transfer memory
+                </h3>
+                <p className="pf-muted pf-small">
+                  Observed dev-to-holdout transfer across climbs so future edits reuse patterns that generalize.
+                </p>
+              </div>
+              <div className="pf-actions" style={{ gap: 6, alignItems: "center" }}>
+                <form
+                  style={{ display: "inline-flex", gap: 6, alignItems: "center" }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setAppliedMemoryQuery(memoryQuery.trim());
+                  }}
+                >
+                  <input
+                    type="search"
+                    aria-label="Filter transfer memory"
+                    placeholder="Filter transfer memory…"
+                    value={memoryQuery}
+                    onChange={(e) => {
+                      setMemoryQuery(e.target.value);
+                      if (e.target.value.trim() === "" && appliedMemoryQuery !== "") {
+                        setAppliedMemoryQuery("");
+                      }
+                    }}
+                  />
+                  <button type="submit" className="pf-btn pf-btn-ghost" disabled={loading}>
+                    Filter
+                  </button>
+                </form>
+                <span className="pf-muted pf-small">
+                  {data.transferMemory?.length ?? 0} entr{(data.transferMemory?.length ?? 0) === 1 ? "y" : "ies"}
+                </span>
+              </div>
+            </header>
+            {!data.transferMemory || data.transferMemory.length === 0 ? (
+              <p className="pf-muted pf-small">
+                No cross-climb holdout transfer entries recorded yet. Run holdout checkpoints to populate transfer memory.
+              </p>
+            ) : (
+              <table className="pf-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Climb</th>
+                    <th scope="col">Idea</th>
+                    <th scope="col">Dev Δ</th>
+                    <th scope="col">Holdout Δ</th>
+                    <th scope="col">Transfer</th>
+                    <th scope="col">Verdict</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.transferMemory.slice(0, 15).map((entry) => (
+                    <tr key={`${entry.climbName}:${entry.step}`}>
+                      <td>
+                        <code>{entry.climbName}</code> <span className="pf-muted">#{entry.step}</span>
+                      </td>
+                      <td>{entry.idea}</td>
+                      <td>{entry.devDelta >= 0 ? `+${entry.devDelta.toFixed(3)}` : entry.devDelta.toFixed(3)}</td>
+                      <td>{entry.holdoutDelta >= 0 ? `+${entry.holdoutDelta.toFixed(3)}` : entry.holdoutDelta.toFixed(3)}</td>
+                      <td>{Math.round(entry.transferRatio * 100)}%</td>
+                      <td>
+                        <span className={`cl-pill ${entry.transferredWell ? "cl-pill-ok" : "cl-pill-bad"}`}>
+                          {entry.transferredWell ? "GOOD" : "OVERFIT"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </section>
 
           <section className="pf-card" aria-labelledby="hc-ins-recent">
             <h3 className="pf-card-title" id="hc-ins-recent">

@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import io
 import json
 import math
 import os
+import re
 import secrets
+import shlex
+import shutil
 import subprocess
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable
 from pathlib import Path
+from typing import Callable
 
 
 class SandboxError(RuntimeError):
@@ -79,7 +83,7 @@ def load_vault_state(vault_dir: Path) -> dict:
     _, state_path = ensure_vault(vault_dir)
     try:
         return json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
+    except Exception:
         return {"queries_used": 0, "receipts": []}
 
 
@@ -89,7 +93,6 @@ def export_commit_snapshot(repo_root: Path, commit_sha: str, target_dir: Path) -
         ["git", "archive", "--format=tar", commit_sha],
         cwd=str(repo_root),
         capture_output=True,
-        check=False,
     )
     if proc.returncode != 0:
         raise SandboxError(f"git archive failed for {commit_sha}: {proc.stderr.decode('utf-8', 'replace').strip()}")
@@ -111,6 +114,147 @@ def load_vault_key(vault_dir: Path) -> bytes:
     return raw.encode("utf-8")
 
 
+def _readonly_mode(src: Path) -> int:
+    try:
+        return 0o555 if (src.stat().st_mode & 0o111) else 0o444
+    except OSError:
+        return 0o444
+
+
+_PRIVATE_STATE_FILES = frozenset({
+    "card.json", "log.jsonl", "notes.md", "last.txt", "best.txt", "last-base.txt",
+    "noise-last.txt", "cases.jsonl", "archive.json", "pareto.json", "attestation.json",
+    "running.json", "running.log", "pending-tree", "candidate-cache.json",
+    ".val-scores.txt", "thresholdout-state.json",
+})
+
+
+def _referenced_hillclimb_paths(holdout_cmd: str) -> list[str]:
+    """Extract safe .hill-climb/... paths referenced in holdout_cmd (e.g. kit score.py or eval scripts)."""
+    if not holdout_cmd or ".hill-climb" not in holdout_cmd:
+        return []
+    found: list[str] = []
+    try:
+        tokens = shlex.split(holdout_cmd)
+    except ValueError:
+        tokens = re.findall(r"[^\s'\"`]+", holdout_cmd)
+    for tok in tokens:
+        cand = tok.split("=", 1)[-1] if "=" in tok and not tok.startswith(".hill-climb") else tok
+        cand = cand.replace("\\", "/").strip()
+        while cand.startswith("./"):
+            cand = cand[2:]
+        if not cand.startswith(".hill-climb/"):
+            continue
+        p = Path(cand)
+        if ".." in p.parts or p.name in _PRIVATE_STATE_FILES:
+            continue
+        if cand not in found:
+            found.append(cand)
+    return found
+
+
+def _stage_locked_paths(
+    repo_root: Path,
+    snap_dir: Path,
+    extra_locked_paths: list[str] | None,
+    holdout_cmd: str = "",
+) -> list[Path]:
+    """Copy locked non-git-tracked paths (and referenced kit/eval scripts) read-only into snap_dir."""
+    paths_to_stage = list(extra_locked_paths or [])
+    for ref in _referenced_hillclimb_paths(holdout_cmd):
+        if ref not in paths_to_stage:
+            paths_to_stage.append(ref)
+    kits_dir = repo_root / ".hill-climb" / "kits"
+    if (kits_dir / "kitcore.py").is_file() and (
+        ".hill-climb/kits" in holdout_cmd
+        or any(".hill-climb/kits" in str(p).replace("\\", "/") for p in paths_to_stage)
+    ):
+        paths_to_stage.append(".hill-climb/kits/kitcore.py")
+    if not paths_to_stage:
+        return []
+    root_res = repo_root.resolve()
+    snap_res = snap_dir.resolve()
+    staged_files: list[Path] = []
+    for raw in paths_to_stage:
+        rel = str(raw).replace("\\", "/").strip()
+        while rel.startswith("./"):
+            rel = rel[2:]
+        rel = rel.lstrip("/")
+        if not rel or rel.startswith(".."):
+            continue
+        src = (root_res / rel).resolve()
+        try:
+            src.relative_to(root_res)
+        except ValueError:
+            continue
+        if not src.exists():
+            continue
+        dst = (snap_res / rel).resolve()
+        try:
+            dst.relative_to(snap_res)
+        except ValueError:
+            continue
+        if src.is_file():
+            if dst.exists():
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            try:
+                os.chmod(dst, _readonly_mode(src))
+            except OSError:
+                pass
+            staged_files.append(dst)
+        elif src.is_dir():
+            rel_parts = Path(rel).parts
+            explicit_hc = ".hill-climb" in rel_parts
+            for dirpath, dirnames, filenames in os.walk(src):
+                kept_dirs = []
+                for d in sorted(dirnames):
+                    if d in (".git", "__pycache__"):
+                        continue
+                    if d == ".hill-climb" and not explicit_hc:
+                        continue
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
+                for fname in sorted(filenames):
+                    if fname.endswith(".pyc"):
+                        continue
+                    if explicit_hc and fname in _PRIVATE_STATE_FILES:
+                        continue
+                    child = Path(dirpath) / fname
+                    if child.is_symlink():
+                        try:
+                            child.resolve().relative_to(root_res)
+                        except ValueError:
+                            continue
+                    if not child.is_file():
+                        continue
+                    sub_rel = child.relative_to(src)
+                    target = dst / sub_rel
+                    if target.exists():
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(child, target)
+                    try:
+                        os.chmod(target, _readonly_mode(child))
+                    except OSError:
+                        pass
+                    staged_files.append(target)
+    return staged_files
+
+
+def _sanitize_stderr_tail(stderr_text: str | None) -> str:
+    if not stderr_text:
+        return ""
+    lines = [ln.strip() for ln in stderr_text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    tail = " | ".join(lines[-3:])
+    if len(tail) > 300:
+        tail = tail[-300:]
+    return tail
+
+
 def run_sandboxed_holdout(
     *,
     repo_root: Path,
@@ -123,6 +267,7 @@ def run_sandboxed_holdout(
     parse_score: Callable[[str], float],
     charge_budget: bool = True,
     thresholdout_fn: Callable[[float, float | None], tuple[float, bool, float]] | None = None,
+    extra_locked_paths: list[str] | None = None,
 ) -> tuple[float, dict, bool | None]:
     """Execute holdout_cmd inside an isolated snapshot dir, enforce query budget, and return (released_score, signed_receipt, thresholdout_triggered)."""
     key_bytes, state_path = ensure_vault(vault_dir)
@@ -137,6 +282,7 @@ def run_sandboxed_holdout(
     with tempfile.TemporaryDirectory(prefix="hc-sandbox-") as snap_s:
         snap_dir = Path(snap_s)
         export_commit_snapshot(repo_root, commit_sha, snap_dir)
+        staged_files = _stage_locked_paths(repo_root, snap_dir, extra_locked_paths, holdout_cmd=holdout_cmd)
         scrubbed_env = {
             k: v
             for k, v in os.environ.items()
@@ -144,22 +290,37 @@ def run_sandboxed_holdout(
         }
         scrubbed_env["PYTHONDONTWRITEBYTECODE"] = "1"
         scrubbed_env["HILLCLIMB_SANDBOX"] = "1"
+        existing_py = scrubbed_env.get("PYTHONPATH", "")
+        scrubbed_env["PYTHONPATH"] = f"{snap_dir}{os.pathsep}{existing_py}" if existing_py else str(snap_dir)
         try:
-            proc = subprocess.run(
-                holdout_cmd,
-                shell=True,
-                cwd=str(snap_dir),
-                env=scrubbed_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise SandboxError(f"Sandboxed holdout timed out after {timeout}s") from None
-        if proc.returncode != 0:
-            raise SandboxError(f"Sandboxed holdout exited {proc.returncode}")
-        raw_score = float(parse_score(proc.stdout))
+            try:
+                proc = subprocess.run(
+                    holdout_cmd,
+                    shell=True,
+                    cwd=str(snap_dir),
+                    env=scrubbed_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                raise SandboxError(f"Sandboxed holdout timed out after {timeout}s") from None
+            if proc.returncode != 0:
+                diag = _sanitize_stderr_tail(proc.stderr)
+                suffix = f": {diag}" if diag else ""
+                raise SandboxError(f"Sandboxed holdout exited {proc.returncode}{suffix}")
+            try:
+                params = list(inspect.signature(parse_score).parameters.values())
+                accepts_two = len(params) >= 2 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+            except (TypeError, ValueError):
+                accepts_two = False
+            raw_score = float(parse_score(proc.stdout, proc.stderr) if accepts_two else parse_score(proc.stdout))
+        finally:
+            for sf in staged_files:
+                try:
+                    os.chmod(sf, 0o644)
+                except OSError:
+                    pass
 
     triggered: bool | None = None
     if thresholdout_fn is not None:

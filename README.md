@@ -1,12 +1,13 @@
 # Hill Climb for Antigravity
 
-**Autonomous coding agents hack loose evals, overfit dev splits, and mark unverified work done unless a locked optimizer enforces every commit and contract transition.** Hill Climb pairs a two-loop optimization engine in Python with a local SQLite MCP server and interactive Antigravity MCP App UI, prebuilt to run with zero `npm install`.
+**Autonomous coding agents hack loose evals, overfit dev splits, and mark unverified work done unless a locked optimizer enforces every commit and contract transition.** Hill Climb pairs a two-loop optimization engine in Python with a 61-tool local SQLite MCP server and interactive Antigravity MCP App UI, prebuilt to run with zero `npm install`.
 
 [![CI](https://github.com/MarkLernReBar/antigravity-plugin-hillclimb/actions/workflows/ci.yml/badge.svg)](https://github.com/MarkLernReBar/antigravity-plugin-hillclimb/actions/workflows/ci.yml)
 ![Node.js 22.5+](https://img.shields.io/badge/node-22.5%2B-339933)
 ![Python 3](https://img.shields.io/badge/python-3%2B-3776AB)
-![Tests 30 passing](https://img.shields.io/badge/tests-30%20integration%20passing-brightgreen)
-![Invariants 2200 states](https://img.shields.io/badge/invariants-2200%20states%20verified-0F766E)
+![Tests 35 passing](https://img.shields.io/badge/tests-35%20integration%20passing-brightgreen)
+![MCP Tools 61](https://img.shields.io/badge/MCP%20tools-61%20annotated-0F766E)
+![Invariants 6950 states](https://img.shields.io/badge/invariants-6950%20states%20verified-0F766E)
 ![Runtime prebuilt](https://img.shields.io/badge/runtime-prebuilt%20ESM%20%2B%20Python%20stdlib-blue)
 ![License MIT](https://img.shields.io/badge/license-MIT-blue)
 
@@ -61,8 +62,8 @@ flowchart TB
 Every check below runs locally with zero API keys and zero external network calls.
 
 ```bash
-# 1. Verify 2,200 engine states and 8 safety invariants
-python3 assets/engine/hc/invariants.py --verify
+# 1. Verify 6,950 engine states, 8 safety invariants, and 7 live git conformance checks
+python3 assets/engine/hc/invariants.py --verify --live-conformance
 
 # 2. Inject a deliberate lock-bypass bug and watch the model checker catch it with a trace
 python3 assets/engine/hc/invariants.py --inject-bug lock_bypass
@@ -70,21 +71,27 @@ python3 assets/engine/hc/invariants.py --inject-bug lock_bypass
 # 3. Run the flow-ux benchmark kit preflight against 6 hard UX guards and 9 known-bad controls
 python3 -B assets/kits/preflight.py preflight --kit flow-ux
 
-# 4. Lint and typecheck the Python engine, then run the offline init->discard->keep->holdout->audit demo
-ruff check assets examples
-mypy assets/engine assets/bridge examples --ignore-missing-imports
+# 4. Run the offline init->discard->keep->holdout->audit demo
 python3 examples/demo.py
 
-# 5. Run TypeScript typecheck, build, and the 30-test integration suite
+# 5. Run TypeScript typecheck, build, and the 35-test integration suite covering all 61 MCP tools
 npm run typecheck && npm run build && npm test
 ```
 
 Captured output from running those commands in this repository:
 
 ```text
-Hill Climb formal invariants: VERIFIED (2200 states, 8 invariants)
+Hill Climb formal invariants: VERIFIED (6950 states, 8 invariants)
+Live conformance: PASS (7/7 checks)
+  PASS live_lock_tamper_rejected: rc=1, head_unchanged=True
+  PASS live_vault_budget_enforced: reached_before=True, over_rc=1
+  PASS live_relock_invalidates_bar_reached: reached_before=True, relock_rc=0, audit_rc=1
+  PASS live_unverified_head_attest_rejected: audit_rc=1, att_rc=0, strict_audit_clean=False, head_finding=True
+  PASS live_dirty_pareto_select_rejected: init_rc=0, rc=1, preserved=True
+  PASS live_race_lane_cap_enforced: init_rc=0, cap_rc=1
+  PASS live_dirty_race_promote_rejected: start=0, check=0, prom=1, dirty_kept=True
 
-Hill Climb formal invariants: VIOLATED (1 invariant(s)) (20 states, 8 invariants)
+Hill Climb formal invariants: VIOLATED (1 invariant(s)) (29 states, 8 invariants)
   VIOLATION inv_locked_files_never_committed: trace=edit_working_tree -> try_lock_tamper_bypass
 
 OK assets/kits/flow-ux (sample)
@@ -93,16 +100,14 @@ OK assets/kits/flow-ux (sample)
   known-bad: 9 caught
   repeats: 2 runs, spread 0.0
 
-All checks passed!
-Success: no issues found in 13 source files
 Hill Climb offline demo completed in 1.76s
 [discard] step 1 undone  0 (best 0)  Uppercase tags (regresses dev)
 [keep]    step 2 kept    1 (was 0, start 0)  Strip whitespace and lowercase tags
 [holdout] Holdout 0.3333 -> 1 (+0.6667), visible 0 -> 1 (+1).
 
-ℹ tests 30
+ℹ tests 35
 ℹ suites 1
-ℹ pass 30
+ℹ pass 35
 ℹ fail 0
 ```
 
@@ -189,7 +194,7 @@ The vendored Python engine uses only the Python standard library and runs inside
 | Move-37 generalization audit (`climb.py audit --strict`) | `--holdout-every`, `--probe`, `--fix --accept-drop` | Detects holdout transfer under 30%, incremental plateau under 15%, widening dev-to-holdout gaps, monolith regex accretion, and hardcoded case-ID leaks before shipping. |
 | Verifier hardening and judge (`hc/adversarial.py`, `judge.py`) | `preflight-adversarial`, `check-invariance`, `judge.py --mode pairwise` | Red-teams scorers for shortcut exploits, verifies metamorphic invariance, and runs order-swapped pairwise grading with position-bias detection and human escalation. |
 | Per-case telemetry and memory (`hc/telemetry.py`, `src/telemetry-store.ts`) | `climb.py telemetry --json`, `hillclimb memory` | Captures `cases.jsonl` case outcomes, quarantines flaky cases, clusters failures, identifies complementary race lanes, and syncs cross-climb transfer memory in SQLite. |
-| PR attestation and formal invariants (`hc/attest.py`, `hc/invariants.py`) | `climb.py attest`, `verify-attestation.mjs --verify-tree`, `invariants.py --verify` | Verifies HMAC-SHA256 content-tree signatures in CI without breaking on merge commits and model-checks 2,200 states across 8 safety invariants. |
+| PR attestation and formal invariants (`hc/attest.py`, `hc/invariants.py`) | `climb.py attest`, `verify-attestation.mjs --verify-tree`, `invariants.py --verify --live-conformance` | Verifies HMAC-SHA256 content-tree signatures in CI without breaking on merge commits and model-checks 6,950 states across 8 safety invariants plus 7 live git conformance tests. |
 
 ### Visual UX loop in `flow-ux` and `hillclimb_design`
 
@@ -203,7 +208,7 @@ For chat-first UI edits, `hillclimb_design(mode="kit")` scans your repository's 
 
 ### Outer loop in ranked outcomes and the MCP App
 
-The TypeScript MCP server in `src/mcp-server.ts` registers 57 tools across 34 agent-facing `hillclimb_*` tools and 23 UI RPC `app_*` tools.
+The TypeScript MCP server in `src/mcp-server.ts` registers 61 tools across 37 agent-facing `hillclimb_*` tools and 24 UI RPC `app_*` tools. Every tool declares explicit 4-hint `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint`).
 
 - **Interactive MCP App (`hillclimb_open`).** Opens in the Antigravity sidebar, side pane, and inline chat threads. Tabs include **Goals** (List and pan-and-zoom Map), **Outcome Drawer**, **Flows**, **Decisions**, **Roadmap**, **Insights**, and `Cmd+K` SQLite FTS5 search. The **Climbs** Live Cockpit shows in-flight `running.json` banners, a Health and Trust Strip, a Pareto Frontier Explorer, a MAP-Elites Archive, a Parallel Race Track, and one-click Sign Attestation and Verify Invariants actions.
 - **Inline human governance.** `hillclimb_propose_change`, `hillclimb_comment` with `options`, and `hillclimb_design(mode="propose")` render interactive cards right in chat and sync with **Decisions**. Agents never self-approve contract edits or track promotions.

@@ -1,6 +1,7 @@
 import type { Repository } from "./repository.js";
 import type { ScannedProjectClimbs } from "./repo-ops.js";
 import type { Signal } from "./model.js";
+import { createTelemetryStore, type TransferMemoryEntry } from "./telemetry-store.js";
 
 export interface DailyProofBucket {
   date: string;
@@ -62,6 +63,7 @@ export interface ProjectInsights {
     via: string;
   }>;
   climbs: ClimbTelemetry;
+  transferMemory: TransferMemoryEntry[];
 }
 
 function dayKey(iso: string): string {
@@ -89,9 +91,10 @@ function inferVia(source: string, explicitVia?: string): string {
 export function computeInsights(
   repo: Repository,
   projectId: string,
-  opts?: { days?: number; track?: string; scannedClimbs?: ScannedProjectClimbs | null },
+  opts?: { days?: number; track?: string; scannedClimbs?: ScannedProjectClimbs | null; memoryQuery?: string },
 ): ProjectInsights {
-  const days = Math.min(Math.max(Math.floor(opts?.days ?? 30), 1), 365);
+  const rawDays = typeof opts?.days === "number" && Number.isFinite(opts.days) ? opts.days : 30;
+  const days = Math.min(Math.max(Math.floor(rawDays), 1), 365);
   const track = opts?.track ?? "main";
   const now = new Date();
   const cutoffMs = now.getTime() - days * 86_400_000;
@@ -231,18 +234,19 @@ export function computeInsights(
     keptSteps += c.kept;
     let lastDevScore = c.baseline;
     for (const row of c.rows) {
-      if (row.kind === "step" && row.result === "kept" && typeof row.score === "number") {
+      if ((row.kind === "relock" || (row.kind === "step" && row.result === "kept")) && typeof row.score === "number") {
         lastDevScore = row.score;
       } else if (row.kind === "step" && row.result !== "kept" && ((row.result && /guard/i.test(row.result)) || (row.why && /guard/i.test(row.why)))) {
         guardRegressionsCaught += 1;
       } else if (row.kind === "holdout" && typeof row.score === "number") {
         holdoutChecksRun += 1;
-        if (typeof lastDevScore === "number") {
-          const gap = Number(Math.abs(lastDevScore - row.score).toFixed(4));
+        const devAtHoldout = typeof row.visible === "number" ? row.visible : lastDevScore;
+        if (typeof devAtHoldout === "number") {
+          const gap = Number(Math.abs(devAtHoldout - row.score).toFixed(4));
           if (!largestHoldoutGap || gap > largestHoldoutGap.gap) {
             largestHoldoutGap = {
               climb: c.name,
-              devScore: lastDevScore,
+              devScore: devAtHoldout,
               holdoutScore: row.score,
               gap,
             };
@@ -257,6 +261,14 @@ export function computeInsights(
   const verifiedTotal = bySignal.verified + bySignal.recheck;
   const verifiedRatePct =
     snap.outcomes.length > 0 ? Number(((verifiedTotal / snap.outcomes.length) * 100).toFixed(1)) : 0;
+
+  const transferMemory = (() => {
+    try {
+      return createTelemetryStore(repo.db).queryTransferMemory(projectId, opts?.memoryQuery);
+    } catch {
+      return [];
+    }
+  })();
 
   return {
     projectId,
@@ -290,5 +302,6 @@ export function computeInsights(
       holdoutChecksRun,
       largestHoldoutGap,
     },
+    transferMemory,
   };
 }

@@ -151,3 +151,18 @@ export function bundledKitFiles(): Array<{ path: string; content: string }> {
   }
   return collect("");
 }
+
+/** Read bundled CI helper scripts (e.g., verify-attestation.mjs) installed under `.hill-climb/ci/`. */
+export function bundledCiFiles(): Array<{ path: string; content: string }> {
+  readEngineSource("climb.py");
+  const root = join(cachedRoot!, "..", "ci");
+  try {
+    const entries = readdirSync(root, { withFileTypes: true });
+    return entries
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .filter((entry) => entry.isFile() && !entry.name.startsWith(".") && /\.(mjs|js|yml|yaml)$/.test(entry.name))
+      .map((entry) => ({ path: entry.name, content: readFileSync(join(root, entry.name), "utf8") }));
+  } catch {
+    return [];
+  }
+}

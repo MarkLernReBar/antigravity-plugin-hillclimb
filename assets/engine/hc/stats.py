@@ -13,10 +13,11 @@ _IGNORE_KEYS = frozenset({"score", "total", "overall", "mean", "median", "averag
 
 
 def parse_case_scores(text: str | None) -> dict[str, float]:
-    """Extract per-case numeric scores from check stdout (JSONL rows or key=value lines)."""
+    """Extract per-case numeric scores from check stdout (JSONL rows preferred; key=value fallback)."""
     if not text:
         return {}
-    out: dict[str, float] = {}
+    jsonl_out: dict[str, float] = {}
+    kv_out: dict[str, float] = {}
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -30,8 +31,8 @@ def parse_case_scores(text: str | None) -> dict[str, float]:
                         val = obj.get("score")
                         if val is None and isinstance(obj.get("passed"), bool):
                             val = 1.0 if obj["passed"] else 0.0
-                        if isinstance(val, (int, float)) and math.isfinite(float(val)):
-                            out[cid.strip()] = float(val)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                            jsonl_out[cid.strip()] = float(val)
                             continue
             except (json.JSONDecodeError, ValueError, TypeError):
                 # Fall through to key=value parsing for non-JSON lines.
@@ -44,10 +45,10 @@ def parse_case_scores(text: str | None) -> dict[str, float]:
             try:
                 val = float(m.group(2))
                 if math.isfinite(val):
-                    out[key] = val
+                    kv_out[key] = val
             except ValueError:
                 pass
-    return out
+    return jsonl_out if jsonl_out else kv_out
 
 
 def _paired_deltas(base_cases: dict[str, float], new_cases: dict[str, float], direction: str) -> list[float]:
@@ -84,7 +85,7 @@ def paired_bootstrap_test(
     ci_low = means[lo_idx]
     ci_high = means[hi_idx]
     p_value = (non_pos + 1) / (n_resamples + 1)
-    significant = obs > 0.0 and ci_low > 0.0 and p_value <= alpha
+    significant = obs > 0.0 and p_value <= alpha
     return {
         "method": "bootstrap",
         "n": n,
@@ -139,11 +140,134 @@ def paired_permutation_test(
     }
 
 
+def paired_mcnemar_test(
+    base_cases: dict[str, float],
+    new_cases: dict[str, float],
+    direction: str,
+    alpha: float = 0.05,
+) -> dict:
+    """One-sided exact McNemar binomial test on paired discordant improvements vs regressions."""
+    deltas = _paired_deltas(base_cases, new_cases, direction)
+    n = len(deltas)
+    if n < 2:
+        return {"method": "mcnemar", "n": n, "sufficient": False, "significant": True, "mean_delta": 0.0, "p_value": 0.0}
+    obs = sum(deltas) / n
+    improved = sum(1 for d in deltas if d > 1e-12)
+    regressed = sum(1 for d in deltas if d < -1e-12)
+    n_disc = improved + regressed
+    if n_disc == 0 or improved <= regressed:
+        return {
+            "method": "mcnemar",
+            "n": n,
+            "discordant": n_disc,
+            "improved": improved,
+            "regressed": regressed,
+            "sufficient": True,
+            "significant": False,
+            "mean_delta": round(obs, 6),
+            "p_value": 1.0,
+        }
+    if n_disc <= 200:
+        tail = sum(math.comb(n_disc, k) for k in range(improved, n_disc + 1))
+        p_value = min(1.0, tail * (0.5 ** n_disc))
+    else:
+        z = (improved - 0.5 * n_disc - 0.5) / math.sqrt(0.25 * n_disc)
+        p_value = 0.5 * math.erfc(z / math.sqrt(2.0))
+    return {
+        "method": "mcnemar",
+        "n": n,
+        "discordant": n_disc,
+        "improved": improved,
+        "regressed": regressed,
+        "sufficient": True,
+        "significant": improved > regressed and p_value <= alpha,
+        "mean_delta": round(obs, 6),
+        "p_value": round(p_value, 6),
+    }
+
+
+def paired_wilcoxon_test(
+    base_cases: dict[str, float],
+    new_cases: dict[str, float],
+    direction: str,
+    alpha: float = 0.05,
+) -> dict:
+    """One-sided Wilcoxon signed-rank test on non-zero paired improvements (exact for <=14 non-zero)."""
+    deltas = _paired_deltas(base_cases, new_cases, direction)
+    n = len(deltas)
+    if n < 2:
+        return {"method": "wilcoxon", "n": n, "sufficient": False, "significant": True, "mean_delta": 0.0, "p_value": 0.0}
+    obs = sum(deltas) / n
+    nz = [d for d in deltas if abs(d) > 1e-12]
+    m = len(nz)
+    if m == 0:
+        return {"method": "wilcoxon", "n": n, "nonzero": 0, "sufficient": True, "significant": False, "mean_delta": round(obs, 6), "p_value": 1.0}
+    indexed = sorted(((abs(d), d) for d in nz), key=lambda x: x[0])
+    ranks: list[tuple[float, float]] = []
+    tie_adj = 0.0
+    i = 0
+    while i < m:
+        j = i + 1
+        while j < m and abs(indexed[j][0] - indexed[i][0]) <= 1e-12:
+            j += 1
+        mid_rank = (i + 1 + j) / 2.0
+        t = j - i
+        if t > 1:
+            tie_adj += t * (t * t - 1) / 48.0
+        for k in range(i, j):
+            ranks.append((indexed[k][1], mid_rank))
+        i = j
+    w_plus = sum(r for d, r in ranks if d > 0.0)
+    w_minus = sum(r for d, r in ranks if d < 0.0)
+    if w_plus <= w_minus:
+        return {
+            "method": "wilcoxon",
+            "n": n,
+            "nonzero": m,
+            "w_plus": round(w_plus, 4),
+            "sufficient": True,
+            "significant": False,
+            "mean_delta": round(obs, 6),
+            "p_value": 1.0,
+        }
+    if m <= 14:
+        r_vals = [r for _, r in ranks]
+        ge = 0
+        total = 1 << m
+        for mask in range(total):
+            s = 0.0
+            for bit in range(m):
+                if mask & (1 << bit):
+                    s += r_vals[bit]
+            if s >= w_plus - 1e-12:
+                ge += 1
+        p_value = ge / total
+    else:
+        mu = m * (m + 1) / 4.0
+        var = max(1e-12, m * (m + 1) * (2 * m + 1) / 24.0 - tie_adj)
+        z = (w_plus - mu - 0.5) / math.sqrt(var)
+        p_value = 0.5 * math.erfc(z / math.sqrt(2.0))
+    return {
+        "method": "wilcoxon",
+        "n": n,
+        "nonzero": m,
+        "w_plus": round(w_plus, 4),
+        "sufficient": True,
+        "significant": w_plus > w_minus and p_value <= alpha,
+        "mean_delta": round(obs, 6),
+        "p_value": round(p_value, 6),
+    }
+
+
 def run_stat_test(method: str, base_text: str | None, new_text: str | None, direction: str, alpha: float = 0.05) -> dict:
     base_cases = parse_case_scores(base_text)
     new_cases = parse_case_scores(new_text)
     if method == "permutation":
         return paired_permutation_test(base_cases, new_cases, direction, alpha=alpha)
+    if method == "mcnemar":
+        return paired_mcnemar_test(base_cases, new_cases, direction, alpha=alpha)
+    if method == "wilcoxon":
+        return paired_wilcoxon_test(base_cases, new_cases, direction, alpha=alpha)
     return paired_bootstrap_test(base_cases, new_cases, direction, alpha=alpha)
 
 

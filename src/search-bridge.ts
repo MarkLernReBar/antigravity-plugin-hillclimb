@@ -69,6 +69,17 @@ export type BridgeErrorCode =
   | "bad_runs"
   | "bad_min_gain"
   | "bad_preflight"
+  | "missing_val"
+  | "bad_paired"
+  | "bad_objectives"
+  | "bad_stat_test"
+  | "bad_select_on"
+  | "bad_holdout_target"
+  | "bad_holdout_budget"
+  | "bad_alpha"
+  | "bad_thresholdout_tol"
+  | "bad_thresholdout_noise"
+  | "bad_name"
   | "missing_rig";
 
 export class BridgeError extends Error {
@@ -120,6 +131,22 @@ export interface RepoRig {
   paired?: boolean;
   /** Stop exactly at --max-steps/--max-hours instead of while steps still gain. */
   hard?: boolean;
+  /** Optional 3-split blind validation command & selection split. */
+  val?: string;
+  selectOn?: "dev" | "val" | "min";
+  holdoutTarget?: number;
+  /** Optional v0.13.0+ process-isolated vault, Thresholdout, statistics, F-Race, Pareto, & parsimony. */
+  holdoutVault?: string;
+  holdoutBudget?: number;
+  thresholdout?: boolean;
+  thresholdoutTol?: number;
+  thresholdoutNoise?: number;
+  statTest?: "bootstrap" | "permutation" | "mcnemar" | "wilcoxon";
+  alpha?: number;
+  raceEarlyStop?: boolean;
+  autoMinGain?: boolean;
+  objectives?: string;
+  preferSimpler?: boolean;
   /** Climb name; defaults to a slug of the run id. */
   name?: string;
   score?: string[];
@@ -244,6 +271,20 @@ export function digestFor(outcome: Outcome, engine: Engine, criterionIds: string
             scoreMode: rig.scoreMode,
             paired: rig.paired,
             hard: rig.hard,
+            val: rig.val,
+            selectOn: rig.selectOn,
+            holdoutTarget: rig.holdoutTarget,
+            holdoutVault: rig.holdoutVault,
+            holdoutBudget: rig.holdoutBudget,
+            thresholdout: rig.thresholdout,
+            thresholdoutTol: rig.thresholdoutTol,
+            thresholdoutNoise: rig.thresholdoutNoise,
+            statTest: rig.statTest,
+            alpha: rig.alpha,
+            raceEarlyStop: rig.raceEarlyStop,
+            autoMinGain: rig.autoMinGain,
+            objectives: rig.objectives,
+            preferSimpler: rig.preferSimpler,
           }
         : {
             problemId: rig.problemId,
@@ -542,6 +583,20 @@ export function rigBlock(rig: Rig): string {
     if (rig.scoreMode !== undefined) lines.push(`scoreMode: ${rig.scoreMode}`);
     if (rig.paired !== undefined) lines.push(`paired: ${rig.paired}`);
     if (rig.hard !== undefined) lines.push(`hard: ${rig.hard}`);
+    if (rig.val !== undefined) lines.push(`val: ${rig.val}`);
+    if (rig.selectOn !== undefined) lines.push(`selectOn: ${rig.selectOn}`);
+    if (rig.holdoutTarget !== undefined) lines.push(`holdoutTarget: ${rig.holdoutTarget}`);
+    if (rig.holdoutVault !== undefined) lines.push(`holdoutVault: ${rig.holdoutVault}`);
+    if (rig.holdoutBudget !== undefined) lines.push(`holdoutBudget: ${rig.holdoutBudget}`);
+    if (rig.thresholdout !== undefined) lines.push(`thresholdout: ${rig.thresholdout}`);
+    if (rig.thresholdoutTol !== undefined) lines.push(`thresholdoutTol: ${rig.thresholdoutTol}`);
+    if (rig.thresholdoutNoise !== undefined) lines.push(`thresholdoutNoise: ${rig.thresholdoutNoise}`);
+    if (rig.statTest !== undefined) lines.push(`statTest: ${rig.statTest}`);
+    if (rig.alpha !== undefined) lines.push(`alpha: ${rig.alpha}`);
+    if (rig.raceEarlyStop !== undefined) lines.push(`raceEarlyStop: ${rig.raceEarlyStop}`);
+    if (rig.autoMinGain !== undefined) lines.push(`autoMinGain: ${rig.autoMinGain}`);
+    if (rig.objectives !== undefined) lines.push(`objectives: ${rig.objectives}`);
+    if (rig.preferSimpler !== undefined) lines.push(`preferSimpler: ${rig.preferSimpler}`);
   } else {
     lines.push(`problemId: ${rig.problemId}`);
     lines.push(`metric: ${rig.metric}`);
@@ -646,6 +701,20 @@ export function parseRigBlock(body: string): Rig | null {
       scoreMode: one("scoreMode") as RepoRig["scoreMode"],
       paired: bool("paired"),
       hard: bool("hard"),
+      val: one("val"),
+      selectOn: one("selectOn") as RepoRig["selectOn"],
+      holdoutTarget: num("holdoutTarget"),
+      holdoutVault: one("holdoutVault"),
+      holdoutBudget: num("holdoutBudget"),
+      thresholdout: bool("thresholdout"),
+      thresholdoutTol: num("thresholdoutTol"),
+      thresholdoutNoise: num("thresholdoutNoise"),
+      statTest: one("statTest") as RepoRig["statTest"],
+      alpha: num("alpha"),
+      raceEarlyStop: bool("raceEarlyStop"),
+      autoMinGain: bool("autoMinGain"),
+      objectives: one("objectives"),
+      preferSimpler: bool("preferSimpler"),
       name: one("name"),
     });
   }
@@ -695,6 +764,10 @@ function climberOf(name: string | undefined, tuner: string | undefined, features
   });
 }
 
+export function validateRig(outcome: Outcome, rig: Rig): void {
+  validate(outcome, rig);
+}
+
 function validate(outcome: Outcome, rig: Rig): void {
   if (outcome.criteria.length === 0) {
     throw new BridgeError("bad_criterion", `${outcome.key} has no criteria, so there is nothing to score`);
@@ -724,6 +797,59 @@ function validate(outcome: Outcome, rig: Rig): void {
     }
     if (rig.preflight !== undefined && rig.preflight.trim() === "") {
       throw new BridgeError("bad_preflight", "rig.preflight must name a command that verifies the check, or be omitted");
+    }
+    const sel = rig.selectOn ?? "dev";
+    if (sel !== "dev" && sel !== "val" && sel !== "min") {
+      throw new BridgeError("bad_select_on", `rig.selectOn must be dev, val, or min, got ${JSON.stringify(rig.selectOn)}`);
+    }
+    if ((sel === "val" || sel === "min") && (!rig.val || rig.val.trim() === "")) {
+      throw new BridgeError("missing_val", `rig.selectOn "${sel}" requires rig.val`);
+    }
+    if (rig.paired && sel !== "dev") {
+      throw new BridgeError("bad_paired", 'rig.paired is only supported with rig.selectOn "dev"');
+    }
+    if (rig.holdoutTarget !== undefined && !Number.isFinite(rig.holdoutTarget)) {
+      throw new BridgeError("bad_holdout_target", `rig.holdoutTarget must be a finite number, got ${JSON.stringify(rig.holdoutTarget)}`);
+    }
+    if (rig.holdoutBudget !== undefined && (!Number.isSafeInteger(rig.holdoutBudget) || rig.holdoutBudget < 1 || rig.holdoutBudget > 1000)) {
+      throw new BridgeError("bad_holdout_budget", `rig.holdoutBudget must be a positive integer between 1 and 1000, got ${JSON.stringify(rig.holdoutBudget)}`);
+    }
+    if (rig.statTest !== undefined && !["bootstrap", "permutation", "mcnemar", "wilcoxon"].includes(rig.statTest)) {
+      throw new BridgeError("bad_stat_test", `rig.statTest must be bootstrap, permutation, mcnemar, or wilcoxon, got ${JSON.stringify(rig.statTest)}`);
+    }
+    if (rig.alpha !== undefined && (!Number.isFinite(rig.alpha) || rig.alpha <= 0 || rig.alpha >= 0.5)) {
+      throw new BridgeError("bad_alpha", `rig.alpha must be strictly between 0 and 0.5, got ${JSON.stringify(rig.alpha)}`);
+    }
+    if (rig.thresholdoutTol !== undefined && (!Number.isFinite(rig.thresholdoutTol) || rig.thresholdoutTol <= 0 || rig.thresholdoutTol > 1000)) {
+      throw new BridgeError("bad_thresholdout_tol", `rig.thresholdoutTol must be a finite number > 0 and <= 1000, got ${JSON.stringify(rig.thresholdoutTol)}`);
+    }
+    if (rig.thresholdoutNoise !== undefined && (!Number.isFinite(rig.thresholdoutNoise) || rig.thresholdoutNoise < 0 || rig.thresholdoutNoise > 1000)) {
+      throw new BridgeError("bad_thresholdout_noise", `rig.thresholdoutNoise must be a finite number between 0 and 1000, got ${JSON.stringify(rig.thresholdoutNoise)}`);
+    }
+    if (rig.name !== undefined && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(rig.name)) {
+      throw new BridgeError("bad_name", "climb name must be lowercase letters, digits and dashes, at most 41 characters");
+    }
+    if (rig.objectives !== undefined) {
+      const parts = rig.objectives.split(",").map((s) => s.trim()).filter(Boolean);
+      const seenObj = new Set<string>();
+      for (const part of parts) {
+        const idx = part.indexOf(":");
+        const name = idx > 0 ? part.slice(0, idx).trim() : "";
+        const dir = idx > 0 ? part.slice(idx + 1).trim() : "";
+        if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(name) || (dir !== "max" && dir !== "min") || seenObj.has(name)) {
+          throw new BridgeError("bad_objectives", `invalid rig.objectives entry ${JSON.stringify(part)}; expected unique <name>:max|min pairs`);
+        }
+        seenObj.add(name);
+      }
+      if (seenObj.size < 2) {
+        throw new BridgeError("bad_objectives", "rig.objectives requires at least 2 unique <name>:max|min pairs");
+      }
+      if (rig.direction === "min") {
+        throw new BridgeError("bad_direction", 'rig.objectives always maximizes Pareto hypervolume; set rig.direction to "max"');
+      }
+      if (rig.statTest !== undefined) {
+        throw new BridgeError("bad_stat_test", "rig.objectives cannot be combined with single-scalar rig.statTest");
+      }
     }
   } else {
     if (!PROBLEM_ID.test(rig.problemId)) {
@@ -829,7 +955,7 @@ function repoRecipe(args: {
     // line (and therefore its stored activation) byte for byte.
     ...(rig.scoreMode !== undefined ? ["--score-mode", rig.scoreMode] : []),
     "--direction",
-    rig.direction,
+    rig.objectives !== undefined ? "max" : rig.direction,
     "--target",
     shellQuote(String(rig.target)),
     ...rig.guard.flatMap((command) => ["--guard", shellQuote(command)]),
@@ -844,10 +970,25 @@ function repoRecipe(args: {
     rig.after ?? "stop",
     ...(rig.paired === true ? ["--paired"] : []),
     ...(rig.hard === true ? ["--hard"] : []),
+    ...(rig.val !== undefined ? ["--val", shellQuote(rig.val)] : []),
+    ...(rig.selectOn !== undefined ? ["--select-on", rig.selectOn] : []),
+    ...(rig.holdoutTarget !== undefined ? ["--holdout-target", shellQuote(String(rig.holdoutTarget))] : []),
+    ...(rig.holdoutVault !== undefined ? ["--holdout-vault", shellQuote(rig.holdoutVault)] : []),
+    ...(rig.holdoutBudget !== undefined ? ["--holdout-budget", String(rig.holdoutBudget)] : []),
+    ...(rig.thresholdout === true ? ["--thresholdout"] : []),
+    ...(rig.thresholdoutTol !== undefined ? ["--thresholdout-tol", String(rig.thresholdoutTol)] : []),
+    ...(rig.thresholdoutNoise !== undefined ? ["--thresholdout-noise", String(rig.thresholdoutNoise)] : []),
+    ...(rig.statTest !== undefined ? ["--stat-test", rig.statTest] : []),
+    ...(rig.alpha !== undefined ? ["--alpha", String(rig.alpha)] : []),
+    ...(rig.raceEarlyStop === true ? ["--race-early-stop"] : []),
+    ...(rig.autoMinGain === true ? ["--auto-min-gain"] : []),
+    ...(rig.objectives !== undefined ? ["--objectives", shellQuote(rig.objectives)] : []),
+    ...(rig.preferSimpler === true ? ["--prefer-simpler"] : []),
   ].join(" ");
 
   const runDir = `.hill-climb/${name}`;
-  const verifier = `python3 ${shellQuote(climb)} holdout --why ${shellQuote(`outcome ${outcome.key} v${outcome.version}`)}`;
+  const hasVault = Boolean(rig.holdoutVault || rig.holdoutBudget !== undefined);
+  const verifier = `python3 ${shellQuote(climb)} holdout ${shellQuote(name)} --why ${shellQuote(`outcome ${outcome.key} v${outcome.version}`)}${hasVault ? " --reuse-verified" : ""}`;
   const activation = [
     "set -eu",
     `# climb.py init for ${binding.id} (${binding.digest.slice(0, 12)})`,
@@ -862,7 +1003,15 @@ function repoRecipe(args: {
     `  ${init}`,
     "fi",
   ].join("\n");
-  const argv = ["python3", climb, "holdout", "--why", `outcome ${outcome.key} v${outcome.version}`];
+  const argv = [
+    "python3",
+    climb,
+    "holdout",
+    name,
+    "--why",
+    `outcome ${outcome.key} v${outcome.version}`,
+    ...(hasVault ? ["--reuse-verified"] : []),
+  ];
   const proof = receiptCommand({
     engine: "repo",
     runId: binding.id,
@@ -1422,18 +1571,30 @@ export async function readWith(files: FilePort, input: ReadInput): Promise<Bridg
     return { live: state.live, receipt: null, runId: marker.runId, reason: state.reason ?? "the engine has recorded no holdout score yet" };
   }
   const target = marker.rig.target;
-  const direction = marker.rig.engine === "repo" ? marker.rig.direction : marker.rig.higherIsBetter ? "max" : "min";
-  const judged: Array<[string, number | null]> =
+  const holdoutTarget =
+    marker.rig.engine === "repo" && marker.rig.holdoutTarget !== undefined ? marker.rig.holdoutTarget : target;
+  const direction =
     marker.rig.engine === "repo"
-      ? [["visible best", state.live.best], ["holdout", state.holdout]]
-      : [["holdout", state.holdout]];
-  for (const [label, value] of judged) {
-    if (reaches(value, target, marker.rig)) continue;
+      ? marker.rig.objectives !== undefined
+        ? "max"
+        : marker.rig.direction
+      : marker.rig.higherIsBetter
+        ? "max"
+        : "min";
+  const judged: Array<[string, number | null, number]> =
+    marker.rig.engine === "repo"
+      ? [
+          ["visible best", state.live.best, target],
+          ["holdout", state.holdout, holdoutTarget],
+        ]
+      : [["holdout", state.holdout, holdoutTarget]];
+  for (const [label, value, bar] of judged) {
+    if (reaches(value, bar, marker.rig)) continue;
     return {
       live: state.live,
       receipt: null,
       runId: marker.runId,
-      reason: `${label} ${formatNumber(value ?? Number.NaN)} has not reached the bar ${formatNumber(target)} (${direction})`,
+      reason: `${label} ${formatNumber(value ?? Number.NaN)} has not reached the bar ${formatNumber(bar)} (${direction})`,
     };
   }
 
@@ -1560,7 +1721,7 @@ interface LiveState {
 
 function reaches(best: number | null, target: number, rig: Rig): boolean {
   if (best === null || !Number.isFinite(target)) return false;
-  const higher = rig.engine === "repo" ? rig.direction === "max" : rig.higherIsBetter;
+  const higher = rig.engine === "repo" ? (rig.objectives !== undefined ? true : rig.direction === "max") : rig.higherIsBetter;
   return higher ? best >= target : best <= target;
 }
 
@@ -1641,6 +1802,14 @@ function receiptText(marker: Marker, state: LiveState, line: ReceiptLine): strin
   const best = state.live.best === null ? "n/a" : formatNumber(state.live.best);
   const visible = state.live.baseline === null ? "" : ` (baseline ${formatNumber(state.live.baseline)})`;
   const target = marker.rig.target;
+  const holdoutBar =
+    marker.rig.engine === "repo" && marker.rig.holdoutTarget !== undefined ? marker.rig.holdoutTarget : target;
+  const higher =
+    marker.rig.engine === "repo"
+      ? marker.rig.objectives !== undefined
+        ? true
+        : marker.rig.direction === "max"
+      : marker.rig.higherIsBetter;
   const baseline = state.live.baseline;
   // Attainment and improvement are different claims. Say which one the engine's
   // own values support, and never turn a baseline that was already at the bar
@@ -1652,10 +1821,10 @@ function receiptText(marker: Marker, state: LiveState, line: ReceiptLine): strin
         ? `baseline ${formatNumber(baseline)} already met the bar ${formatNumber(target)}, so this proves attainment, not a gain`
         : state.live.best === null
           ? "no visible best was recorded to compare with the baseline"
-          : (marker.rig.engine === "repo" ? marker.rig.direction === "max" : marker.rig.higherIsBetter)
+          : higher
             ? visibleComparison(baseline, state.live.best, state.live.best > baseline)
             : visibleComparison(baseline, state.live.best, state.live.best < baseline);
-  return `holdout ${held} meets the bar ${formatNumber(target)}; visible best ${best}${visible}; ${outcome} in ${state.identity}`;
+  return `holdout ${held} meets the bar ${formatNumber(holdoutBar)}; visible best ${best}${visible}; ${outcome} in ${state.identity}`;
 }
 
 function receiptSource(marker: Marker, state: LiveState, line: ReceiptLine): string {
@@ -1717,19 +1886,43 @@ async function readRepo(files: FilePort, root: string, marker: Marker): Promise<
   };
   const identity = `climb ${card.name}${card.best.commit ? `@${card.best.commit.slice(0, 12)}` : ""}${card.branch ? ` (${card.branch})` : ""}, ${keptCount} ${keptCount === 1 ? "step" : "steps"} kept`;
   const lastVisible = finite(lastHoldout?.visible);
-  // Exact IEEE-754 equality is intentional here: both values come directly from
-  // Python json.dumps in card.json/log.jsonl (unlike stdout strings compared via agrees()),
-  // so a tolerance like 1e-4 could falsely accept a stale holdout after a small gain.
-  const reached = lastHoldout !== null && lastVisible !== null && lastVisible === card.best.score;
+  let lastHoldoutIndex = -1;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i];
+    if (r && r.kind === "holdout" && finite(r.score) !== null) {
+      lastHoldoutIndex = i;
+      break;
+    }
+  }
+  let editsSinceHoldout = 0;
+  if (lastHoldoutIndex >= 0) {
+    for (let i = lastHoldoutIndex + 1; i < rows.length; i += 1) {
+      const r = rows[i];
+      if (r && ((r.kind === "step" && r.result === "kept") || r.kind === "relock")) {
+        editsSinceHoldout += 1;
+      }
+    }
+  }
+  const relockCount = rows.filter((r) => r.kind === "relock").length;
+  const reached =
+    lastHoldout !== null &&
+    lastVisible !== null &&
+    lastVisible === card.best.score &&
+    editsSinceHoldout === 0 &&
+    relockCount === 0;
   return {
     live,
     holdout: reached ? finite(lastHoldout.score) : null,
     identity,
     reason: reached
       ? null
-      : lastHoldout === null
-        ? "no holdout has been run; run the proof command at the bar"
-        : "the last holdout was measured against an older best; run the proof command again",
+      : relockCount > 0
+        ? `locked check was modified via relock (${relockCount}x) during this dispatched run; re-bind rig or get human approval before confirming`
+        : lastHoldout === null
+          ? "no holdout has been run; run the proof command at the bar"
+          : editsSinceHoldout > 0
+            ? `the last holdout is stale (${editsSinceHoldout} kept step(s) or relock(s) since holdout); run the proof command again`
+            : "the last holdout was measured against an older best; run the proof command again",
   };
 }
 
