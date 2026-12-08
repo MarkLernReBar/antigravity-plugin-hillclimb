@@ -2384,6 +2384,12 @@ def cmd_try(args):
                 )
             for warning in stall_and_notes_warnings(folder, card, steps + [logged]):
                 print(warning)
+            cb_warn = cassette_blindness_warning(folder, files_changed, delta_summary)
+            if cb_warn:
+                print(cb_warn)
+            arch_mode_warn = architecture_mode_warning(card, log_before + [logged])
+            if arch_mode_warn:
+                print(arch_mode_warn)
             p_warn = probe_warning(card, log_before + [logged])
             if p_warn:
                 print(p_warn)
@@ -2647,6 +2653,9 @@ def cmd_try(args):
                 "keep generalizing before claiming BAR REACHED."
             )
     if not bar_fully_reached(card, score, holdouts_now, log_now):
+        arch_mode_warn = architecture_mode_warning(card, log_now)
+        if arch_mode_warn:
+            print(arch_mode_warn)
         p_warn = probe_warning(card, log_now)
         if p_warn:
             print(p_warn)
@@ -3221,6 +3230,87 @@ def race_warning(folder, card, log):
     )
 
 
+_NET_FILE_RE = re.compile(
+    r"(?:^|/)(?:[^/]*(?:search|crawl|fetch|http|client|router|proxy|relay|worker|scraper|registr|network)[^/]*)$",
+    re.IGNORECASE,
+)
+
+
+def holdout_peak_regression_warning(card, holdouts):
+    """Alert when latest holdout regressed materially below an earlier holdout peak."""
+    scored = [h for h in (holdouts or []) if isinstance(h.get("score"), (int, float))]
+    if len(scored) < 2:
+        return None
+    direction = card.get("direction") or "max"
+    cur = float(scored[-1]["score"])
+    peak_row = max(scored[:-1], key=lambda h: float(h["score"])) if direction == "max" else min(scored[:-1], key=lambda h: float(h["score"]))
+    peak = float(peak_row["score"])
+    drop = (peak - cur) if direction == "max" else (cur - peak)
+    min_drop = max(3.0, 0.10 * max(1.0, abs(peak)))
+    if drop < min_drop - 1e-9:
+        return None
+    why = peak_row.get("why") or "earlier run"
+    return (
+        f"HOLDOUT REGRESSION FROM PEAK WARNING: latest holdout ({number(cur)}) is {number(drop)} pts worse than "
+        f"earlier peak ({number(peak)} at {why}) — stop tuning Dev/Val and diagnose what broke live/unseen performance since the peak."
+    )
+
+
+def cassette_blindness_warning(folder, files_changed, delta_summary):
+    """Alert when a network/search/crawl edit gets zero-case-change while an HTTP/search cache is active."""
+    if delta_summary != "zero-case-change" or not files_changed:
+        return None
+    net_files = [f for f in files_changed if _NET_FILE_RE.search(str(f))]
+    if not net_files:
+        return None
+    has_cassette = (folder / hc_cassette.CASSETTE_FILE).is_file()
+    if not has_cassette:
+        try:
+            data_dir = repo() / "data"
+            if data_dir.is_dir():
+                has_cassette = any(p.name.endswith("_eval_cache.db") or "http_cache" in p.name for p in data_dir.iterdir())
+        except Exception:
+            has_cassette = False
+    if not has_cassette:
+        return None
+    return (
+        f"CASSETTE BLINDNESS WARNING: edit touched network/search/crawl file(s) ({', '.join(net_files[:3])}) "
+        "while an HTTP/search cache is active and produced zero-case-change — cached responses may have hidden your change. "
+        f"Clear the relevant cache namespace (`climb.py cassette clear {folder.name}`) or test uncached before discarding."
+    )
+
+
+def architecture_mode_warning(card, log):
+    """Alert when repeated --fix --accept-drop overrides show the greedy ratchet is fighting architecture work."""
+    drops = [r for r in log if r.get("kind") == "step" and r.get("accepted_drop")]
+    if len(drops) < 2:
+        return None
+    return (
+        f"ARCHITECTURE-MODE WARNING: --fix --accept-drop has been used {len(drops)} times — the greedy score ratchet "
+        "is fighting architectural/porting work. Pause hill-climbing, finish the architecture with normal commits + unit tests, "
+        "and resume climb.py only when ready to tune."
+    )
+
+
+def small_n_suitability_warning(folder, card):
+    """Warn when a climb has <25 parsed cases at runs=1 (coarse granularity / high jitter risk)."""
+    if int(card.get("runs") or 1) > 1:
+        return None
+    best_path = folder / "best.txt"
+    if not best_path.is_file():
+        return None
+    cases = hc_diagnose.parse_case_outcomes(best_path.read_text(errors="replace"))
+    n = len(cases)
+    if n < 1 or n >= 25:
+        return None
+    pts_each = round(100.0 / n, 1)
+    return (
+        f"SUITABILITY WARNING (SMALL N={n}): each case is ~{pts_each} pts — if this check hits live APIs/web, "
+        "network jitter can swamp real edits. Expand to >=30-50 frozen/offline cases for tuning, or run this check "
+        "as a plain benchmark script instead of an auto-reverting hill climb."
+    )
+
+
 def noise_and_divergence_warnings(card, log):
     """Warn on unmeasured noise at runs=1 + select_on=val, or Dev↓ / Val↑ split divergence."""
     out = []
@@ -3585,6 +3675,9 @@ def cmd_status(args):
         warn = holdout_transfer_warning(card, win_holdouts) or low_transfer_warning(card, win_holdouts)
         if warn:
             print(warn)
+        peak_warn = holdout_peak_regression_warning(card, win_holdouts)
+        if peak_warn:
+            print(peak_warn)
         traj = holdout_trajectory_introspection(card, win_holdouts)
         if traj["plateau_warning"]:
             print(traj["plateau_warning"])
@@ -3616,6 +3709,12 @@ def cmd_status(args):
         print(r_warn)
     for nw in noise_and_divergence_warnings(card, log):
         print(nw)
+    peak_warn = holdout_peak_regression_warning(card, _post_relock_holdouts(log))
+    if peak_warn:
+        print(peak_warn)
+    arch_mode_warn = architecture_mode_warning(card, log)
+    if arch_mode_warn:
+        print(arch_mode_warn)
     lanes = _list_lanes(folder)
     if lanes:
         parts = []
@@ -3690,6 +3789,9 @@ def cmd_holdout(args):
         warn = holdout_transfer_warning(card, win_holdouts) or low_transfer_warning(card, win_holdouts)
         if warn:
             print(warn)
+        peak_warn = holdout_peak_regression_warning(card, win_holdouts)
+        if peak_warn:
+            print(peak_warn)
     else:
         print(f"Holdout {number(score)}, visible best {number(card['best']['score'])}.")
     vb = _vault_budget_status(card)
@@ -3941,6 +4043,8 @@ def cmd_audit(args):
     p_warn = probe_warning(card, log)
     r_warn = race_warning(folder, card, log)
     noise_warns = noise_and_divergence_warnings(card, log)
+    peak_warn = holdout_peak_regression_warning(card, win_holdouts)
+    arch_mode_warn = architecture_mode_warning(card, log)
     thrash = detect_thrash(steps, card["best"]["step"])
     cancel_outs = sum(1 for r in steps if str(r.get("delta_summary") or "").startswith("cancel-out:"))
     zero_changes = sum(1 for r in steps if r.get("delta_summary") == "zero-case-change")
@@ -4163,6 +4267,8 @@ def cmd_audit(args):
         "probe_warning": p_warn,
         "race_warning": r_warn,
         "noise_warnings": noise_warns,
+        "holdout_peak_regression_warning": peak_warn,
+        "architecture_mode_warning": arch_mode_warn,
         "case_id_leaks": leaks,
         "cancel_out_steps": cancel_outs,
         "zero_case_change_steps": zero_changes,
@@ -6393,6 +6499,15 @@ def cmd_diagnose(args):
             f"\nSpeed unlock: checks average {report['avg_step_seconds']:.0f}s with 0 cassette entries — "
             f"wrap HTTP/search/API calls with `hc.cassette.Cassette()` (auto-wired via `{hc_cassette.CASSETTE_ENV_VAR}`, bypassed on holdout)."
         )
+    sn_warn = small_n_suitability_warning(folder, card)
+    if sn_warn:
+        print(f"\n{sn_warn}")
+    peak_warn = holdout_peak_regression_warning(card, _post_relock_holdouts(log))
+    if peak_warn:
+        print(peak_warn)
+    arch_mode_warn = architecture_mode_warning(card, log)
+    if arch_mode_warn:
+        print(arch_mode_warn)
     if report["lane_suggestions"]:
         print("\nRecommended orthogonal race lanes (keep each <150 lines):")
         for s in report["lane_suggestions"]:

@@ -6389,4 +6389,85 @@ print(app.SCORE)
       rmSync(work, { recursive: true, force: true });
     }
   });
+
+  it("anti-failure alarms: small-N suitability, cassette blindness on network edits, architecture-mode accept-drop, and holdout-peak regression", () => {
+    const work = mkdtempSync(join(tmpdir(), "hc-anti-failure-"));
+    try {
+      const repoDir = join(work, "repo");
+      mkdirSync(repoDir, { recursive: true });
+      const git = (args: string[]) =>
+        execFileSync("git", args, { cwd: repoDir, encoding: "utf8" });
+      git(["init", "-q"]);
+      git(["config", "user.email", "t@example.com"]);
+      git(["config", "user.name", "Test"]);
+
+      const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+      const hcParent = join(PLUGIN_ROOT, "assets", "engine");
+      const runClimb = (args: string[]) =>
+        execFileSync("python3", [climbPy, ...args], {
+          cwd: repoDir,
+          encoding: "utf8",
+          env: { ...process.env, PYTHONPATH: hcParent },
+        });
+
+      const hoFile = join(work, "holdout_score.txt");
+      writeFileSync(hoFile, "20");
+      writeFileSync(join(repoDir, "search_router.py"), "ROUTER_V = 1\n");
+      writeFileSync(join(repoDir, "score.txt"), "40");
+      writeFileSync(
+        join(repoDir, "eval_dev.py"),
+        [
+          "from hc.cassette import Cassette",
+          "Cassette().cached('search', 'q1', lambda: {'hits': 1})",
+          "print('a.com: miss (emails=0, pages=0)')",
+          "print('b.com: Alice (CEO) <a@b.com> [verified]')",
+          "print(open('score.txt').read().strip())",
+        ].join("\n") + "\n",
+      );
+      writeFileSync(
+        join(repoDir, "eval_holdout.py"),
+        `print(open(${JSON.stringify(hoFile)}).read().strip())\n`,
+      );
+      git(["add", "."]);
+      git(["commit", "-q", "-m", "init"]);
+
+      runClimb([
+        "init", "guard-test",
+        "--goal", "Verify anti-failure alarms",
+        "--check", "python3 eval_dev.py",
+        "--holdout", "python3 eval_holdout.py",
+        "--direction", "max",
+        "--target", "90",
+      ]);
+
+      // 1. Small-N suitability warning fires in diagnose
+      const diagOut = runClimb(["diagnose", "guard-test"]);
+      assert.match(diagOut, /SUITABILITY WARNING \(SMALL N=2\)/);
+
+      // 2. Cassette blindness warning fires on zero-case-change when editing search_router.py with cassette.db active
+      writeFileSync(join(repoDir, "search_router.py"), "ROUTER_V = 2\n");
+      const cbOut = runClimb(["try", "Edit search router while cached"]);
+      assert.match(cbOut, /CASSETTE BLINDNESS WARNING: edit touched network\/search\/crawl file\(s\) \(search_router\.py\)/);
+
+      // 3. Architecture-mode warning fires after 2 --fix --accept-drop overrides
+      writeFileSync(join(repoDir, "score.txt"), "38");
+      runClimb(["try", "Arch rewrite 1", "--fix", "--accept-drop"]);
+      writeFileSync(join(repoDir, "score.txt"), "36");
+      const archOut = runClimb(["try", "Arch rewrite 2", "--fix", "--accept-drop"]);
+      assert.match(archOut, /ARCHITECTURE-MODE WARNING: --fix --accept-drop has been used 2 times/);
+
+      // 4. Holdout-peak regression warning fires when holdout peaks at 60 then drops to 30
+      writeFileSync(hoFile, "60");
+      runClimb(["holdout", "guard-test", "--why", "peak"]);
+      writeFileSync(hoFile, "30");
+      const hoRegOut = runClimb(["holdout", "guard-test", "--why", "post-cache"]);
+      assert.match(hoRegOut, /HOLDOUT REGRESSION FROM PEAK WARNING: latest holdout \(30\) is 30 pts worse than earlier peak \(60 at peak\)/);
+
+      const auditJson = JSON.parse(runClimb(["audit", "guard-test", "--json"]));
+      assert.match(String(auditJson.holdout_peak_regression_warning), /HOLDOUT REGRESSION FROM PEAK WARNING/);
+      assert.match(String(auditJson.architecture_mode_warning), /ARCHITECTURE-MODE WARNING/);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
 });
