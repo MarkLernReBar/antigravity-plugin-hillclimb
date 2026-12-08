@@ -28,12 +28,17 @@ def compute_working_tree_fingerprint(
     roots: list[Path],
     *,
     scope_paths: list[str] | None = None,
+    root_labels: list[str] | None = None,
 ) -> str:
     """Fast (<8ms) content-addressed fingerprint of tracked+untracked workspace state without mutating .git/index."""
     hasher = hashlib.sha256()
     norm_scopes = [p.strip().replace("\\", "/").lstrip("./").rstrip("/") for p in (scope_paths or []) if p.strip()]
-    for root in sorted((Path(r).resolve() for r in roots), key=str):
-        hasher.update(str(root).encode("utf-8"))
+    paired = [
+        (Path(r).resolve(), str(Path(lbl).resolve()) if lbl else str(Path(r).resolve()))
+        for r, lbl in zip(roots, root_labels or [None] * len(roots))
+    ]
+    for root, label in sorted(paired, key=lambda item: item[1]):
+        hasher.update(label.encode("utf-8"))
         hasher.update(b"\0")
         head_tree = subprocess.run(
             ["git", "rev-parse", "HEAD^{tree}"],
@@ -67,9 +72,11 @@ def compute_working_tree_fingerprint(
             if rel.startswith(".hill-climb/") or rel == ".hill-climb":
                 continue
             dirty_paths.append((status_code, rel))
-        dirty_paths.sort()
+        dirty_paths.sort(key=lambda item: item[1])
         for status_code, rel in dirty_paths:
-            hasher.update(status_code.encode("ascii", errors="replace"))
+            # Normalize staged vs unstaged flags since checks execute against working-tree bytes on disk.
+            norm_state = "D" if "D" in status_code else "M"
+            hasher.update(norm_state.encode("ascii"))
             hasher.update(b":")
             hasher.update(rel.encode("utf-8"))
             hasher.update(b":")

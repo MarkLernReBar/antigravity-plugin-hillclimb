@@ -35,7 +35,9 @@ if _ENGINE_DIR not in sys.path:
 from hc import adversarial as hc_adversarial  # noqa: E402
 from hc import archive as hc_archive  # noqa: E402
 from hc import attest as hc_attest  # noqa: E402
+from hc import cassette as hc_cassette  # noqa: E402
 from hc import compass as hc_compass  # noqa: E402
+from hc import diagnose as hc_diagnose  # noqa: E402
 from hc import forge as hc_forge  # noqa: E402
 from hc import generalize as hc_generalize  # noqa: E402
 from hc import pareto as hc_pareto  # noqa: E402
@@ -54,6 +56,7 @@ BUNDLED_DIFF_LINES = 150
 MEGA_DIFF_LINES = 250
 LOW_TRANSFER_RATIO = 0.30
 SLOW_CHECK_PROBE_SECONDS = 120
+SLOW_CHECK_RACE_SECONDS = 60
 NOTES_STALE_STEPS = 3
 HOLDOUT_CHECKPOINT_KEPT = 3
 MAX_RACE_LANES = 4
@@ -63,7 +66,7 @@ FILE_LIMIT = 512_000
 KIT_LIMIT = 2_000_000
 COMMIT_LIMIT = 10_000_000
 STATE_WARN = 200_000_000
-KIT_KEYS = ("name", "goal", "check", "probe", "val", "select_on", "direction", "objectives", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "holdout_vault", "holdout_budget", "stat_test", "alpha", "race_early_stop", "auto_min_gain", "thresholdout", "thresholdout_tol", "thresholdout_noise", "prefer_simpler", "score_format", "slice_floor", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
+KIT_KEYS = ("name", "goal", "check", "probe", "probe_target", "val", "select_on", "serial_splits", "direction", "objectives", "guards", "holdout", "holdout_every", "holdout_target", "holdout_target_text", "holdout_vault", "holdout_budget", "stat_test", "alpha", "race_early_stop", "auto_min_gain", "thresholdout", "thresholdout_tol", "thresholdout_noise", "prefer_simpler", "score_format", "slice_floor", "lock", "runs", "paired", "min_gain", "timeout", "after", "max_steps", "max_hours", "hard", "repos", "score", "baseline", "score_mode", "holdout_once", "race_clone", "race_link", "race_exclude")
 LEGACY_SCORE_MODE = "failure-count"
 SCORE_MODES = ("numeric", LEGACY_SCORE_MODE)
 SELECT_MODES = ("dev", "val", "min")
@@ -219,7 +222,46 @@ def select_score(card, dev_score, val_score):
     return dev_score
 
 
-def _split_tag(card, dev_score, val_score):
+def _splits_parallel(card):
+    """Run --check (dev) and --val concurrently unless opted out via --serial-splits or env."""
+    if card.get("serial_splits"):
+        return False
+    if os.environ.get("HILLCLIMB_SERIAL_SPLITS", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    return True
+
+
+def _dev_cannot_beat_best(card, dev_score, best):
+    """Under select_on=min, min(dev, val) cannot beat best when dev alone fails the gain threshold."""
+    if select_mode(card) != "min" or best is None:
+        return False
+    need = threshold(card.get("min_gain") or "0", best)
+    eps = 1e-12 * max(1.0, abs(best))
+    if card["direction"] == "max":
+        return not (dev_score >= best + need - eps and dev_score > best + eps)
+    return not (dev_score <= best - need + eps and dev_score < best - eps)
+
+
+def _probe_target_failed(card, probe_res):
+    """Return error string if card['probe_target'] is set and probe output regressed below it."""
+    pt = card.get("probe_target")
+    if pt is None or probe_res is None:
+        return None
+    ps = read_score(probe_res, None, score_mode(card))
+    if ps is None or not math.isfinite(ps):
+        return f"probe output had no finite score (required >= {number(pt)})"
+    eps = 1e-12 * max(1.0, abs(float(pt)))
+    direction = card.get("direction") or "max"
+    failed = (ps < float(pt) - eps) if direction == "max" else (ps > float(pt) + eps)
+    if failed:
+        op = "<" if direction == "max" else ">"
+        return f"probe score {number(ps)} {op} probe_target {number(pt)}"
+    return None
+
+
+def _split_tag(card, dev_score, val_score, val_skipped=None):
+    if val_skipped:
+        return f" [select={select_mode(card)} | dev={number(dev_score)}, val=skipped]"
     if val_score is None:
         return ""
     return f" [select={select_mode(card)} | dev={number(dev_score)}, val={number(val_score)}]"
@@ -1247,9 +1289,11 @@ def init_command(meta):
 
 
 def _cache_env(folder, token):
+    use_cassette = os.environ.get("HILLCLIMB_NO_CACHE") != "1"
     return {
         "HILLCLIMB_CACHE_FILE": str(folder / "candidate-cache.json"),
         "HILLCLIMB_CACHE_TOKEN": token,
+        **hc_cassette.cassette_env(folder, enabled=use_cassette),
     }
 
 
@@ -1308,7 +1352,13 @@ def measure_val(card, cwd=None, pstate=None, raw_out=None, eval_cache=None, tree
             if isinstance(raw_out, dict) and hit.get("hashed_text"):
                 raw_out["text"] = str(hit["hashed_text"])
             return float(hit["score"]), 0.0
-    no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
+    use_val_cassette = os.environ.get("HILLCLIMB_NO_CACHE") != "1"
+    val_folder = climbs_dir() / card["name"]
+    no_cache = {
+        "HILLCLIMB_CACHE_FILE": None,
+        "HILLCLIMB_CACHE_TOKEN": None,
+        **hc_cassette.cassette_env(val_folder, enabled=use_val_cassette),
+    }
     objectives = card.get("objectives")
     val_meta = {}
     if objectives:
@@ -1517,7 +1567,11 @@ def run_holdout(folder, card, reason, charge_budget=True, reuse_verified=False):
         except hc_sandbox.SandboxError as err:
             raise Fail(str(err)) from None
     else:
-        no_cache = {"HILLCLIMB_CACHE_FILE": None, "HILLCLIMB_CACHE_TOKEN": None}
+        no_cache = {
+            "HILLCLIMB_CACHE_FILE": None,
+            "HILLCLIMB_CACHE_TOKEN": None,
+            **hc_cassette.cassette_env(folder, enabled=False),
+        }
         if objectives and pstate is not None:
             res, out, err = _run(card["holdout"], card["timeout"], env=no_cache)
             if res is None:
@@ -1686,37 +1740,58 @@ def cmd_init(args):
     init_started = _set_running(folder, "init", phase="check", idea=init_idea)
     _append_run_log(run_log, f"▸ init {args.name}: scoring dev baseline check...")
     init_meta = {}
+    init_val_raw = {}
+    init_serial = bool(getattr(args, "serial_splits", False))
+    run_init_parallel = bool(val_cmd) and not objectives and _splits_parallel({"serial_splits": init_serial})
+    init_split_t0 = time.monotonic()
     try:
-        dev_score, spread, dev_seconds = measure(
-            args.check, args.runs, args.timeout, folder / "best.txt", args.score, mode,
-            env=cache_env, log_path=run_log, meta_out=init_meta, objectives=objectives,
-            score_format=getattr(args, "score_format", None), direction=args.direction,
-        )
-        init_pareto_state = None
-        if objectives:
-            base_vals = init_meta.get("objective_values") or {}
-            init_pareto_state = hc_pareto.init_pareto_state(
-                objectives, base_vals, commit="", tree="", idea=f"baseline: {args.goal[:80]}",
-            )
-            dev_score = float(init_pareto_state["hypervolume"])
-            obj_samps = init_meta.get("objective_samples") or []
-            if len(obj_samps) >= 2:
-                hv_samps = [
-                    float(hc_pareto.compute_hypervolume([s], init_pareto_state["reference"], init_pareto_state.get("scales") or {}, objectives))
-                    for s in obj_samps
-                ]
-                init_meta["samples"] = hv_samps
-                spread = max(hv_samps) - min(hv_samps)
-        _append_run_log(run_log, f"✓ dev baseline={dev_score} ({dev_seconds:.1f}s)")
-        init_val_raw = {}
-        if val_cmd:
-            _set_running(folder, "init", phase="val", idea=init_idea, started_at=init_started)
-            _append_run_log(run_log, "● blind val split running (aggregate-only; per-case stdout suppressed)...")
-            init_val_card = {"name": args.name, "val": val_cmd, "timeout": args.timeout, "score_mode": mode, "objectives": objectives}
-            val_score, val_seconds = measure_val(init_val_card, pstate=init_pareto_state, raw_out=init_val_raw)
+        if run_init_parallel:
+            _set_running(folder, "init", phase="check+val", idea=init_idea, started_at=init_started)
+            _append_run_log(run_log, f"▸ init {args.name}: scoring dev + blind val baselines in parallel...")
+            init_val_card = {"name": args.name, "val": val_cmd, "timeout": args.timeout, "score_mode": mode, "objectives": None}
+            with ThreadPoolExecutor(max_workers=2) as split_pool:
+                dev_fut = split_pool.submit(
+                    measure,
+                    args.check, args.runs, args.timeout, folder / "best.txt", args.score, mode,
+                    env=cache_env, log_path=run_log, meta_out=init_meta, objectives=None,
+                    score_format=getattr(args, "score_format", None), direction=args.direction,
+                )
+                val_fut = split_pool.submit(measure_val, init_val_card, raw_out=init_val_raw)
+                dev_score, spread, dev_seconds = dev_fut.result()
+                val_score, val_seconds = val_fut.result()
+            init_pareto_state = None
+            _append_run_log(run_log, f"✓ dev baseline={dev_score} ({dev_seconds:.1f}s)")
             _append_run_log(run_log, f"✓ blind val baseline={val_score} ({val_seconds:.1f}s)")
+        else:
+            dev_score, spread, dev_seconds = measure(
+                args.check, args.runs, args.timeout, folder / "best.txt", args.score, mode,
+                env=cache_env, log_path=run_log, meta_out=init_meta, objectives=objectives,
+                score_format=getattr(args, "score_format", None), direction=args.direction,
+            )
+            init_pareto_state = None
+            if objectives:
+                base_vals = init_meta.get("objective_values") or {}
+                init_pareto_state = hc_pareto.init_pareto_state(
+                    objectives, base_vals, commit="", tree="", idea=f"baseline: {args.goal[:80]}",
+                )
+                dev_score = float(init_pareto_state["hypervolume"])
+                obj_samps = init_meta.get("objective_samples") or []
+                if len(obj_samps) >= 2:
+                    hv_samps = [
+                        float(hc_pareto.compute_hypervolume([s], init_pareto_state["reference"], init_pareto_state.get("scales") or {}, objectives))
+                        for s in obj_samps
+                    ]
+                    init_meta["samples"] = hv_samps
+                    spread = max(hv_samps) - min(hv_samps)
+            _append_run_log(run_log, f"✓ dev baseline={dev_score} ({dev_seconds:.1f}s)")
+            if val_cmd:
+                _set_running(folder, "init", phase="val", idea=init_idea, started_at=init_started)
+                _append_run_log(run_log, "● blind val split running (aggregate-only; per-case stdout suppressed)...")
+                init_val_card = {"name": args.name, "val": val_cmd, "timeout": args.timeout, "score_mode": mode, "objectives": objectives}
+                val_score, val_seconds = measure_val(init_val_card, pstate=init_pareto_state, raw_out=init_val_raw)
+                _append_run_log(run_log, f"✓ blind val baseline={val_score} ({val_seconds:.1f}s)")
         score = select_score({"direction": args.direction, "select_on": sel_mode}, dev_score, val_score)
-        seconds = dev_seconds + val_seconds
+        seconds = (time.monotonic() - init_split_t0) if run_init_parallel else (dev_seconds + val_seconds)
         if args.paired and score == 0:
             raise Fail("--paired needs a score that is never 0")
         target = bar(args.target, score, args.direction)
@@ -1754,8 +1829,10 @@ def cmd_init(args):
         "goal": args.goal,
         "check": args.check,
         "probe": args.probe,
+        "probe_target": getattr(args, "probe_target", None),
         "val": val_cmd,
         "select_on": sel_mode,
+        "serial_splits": bool(getattr(args, "serial_splits", False)),
         "score": args.score or [],
         "score_mode": mode,
         "score_format": getattr(args, "score_format", None),
@@ -2009,34 +2086,75 @@ def cmd_try(args):
         if probe_cmd:
             _set_running(folder, "try", phase="probe", step=step, idea=args.idea, started_at=started_at)
             _append_run_log(run_log, f"● running fast slice probe: {probe_cmd[:120]}")
+            probe_t0 = time.monotonic()
             probe_res, probe_out, probe_err = _run(probe_cmd, card["timeout"], env=cache_env, log_path=run_log, log_prefix="probe  ")
-            if probe_res is None or probe_res.returncode:
-                _append_run_log(run_log, "✗ pre-check probe failed")
+            probe_sec = time.monotonic() - probe_t0
+            probe_target_err = _probe_target_failed(card, probe_res) if (probe_res is not None and probe_res.returncode == 0) else None
+            if probe_res is None or probe_res.returncode or probe_target_err:
+                _append_run_log(run_log, f"✗ pre-check probe failed{f': {probe_target_err}' if probe_target_err else ''}")
                 undo(card)
                 detail = (
                     f"timed out after {card['timeout']}s\n{tail(probe_out + probe_err)}"
                     if probe_res is None
-                    else failure_excerpt(probe_res)
+                    else (probe_target_err if probe_target_err else failure_excerpt(probe_res))
                 )
-                logged = append(folder, {**row, "result": "undone", "why": f"probe failed (pre-check): {probe_cmd}"})
+                logged = append(folder, {**row, "result": "undone", "why": f"probe failed (pre-check): {probe_target_err or probe_cmd}"})
                 print(
-                    f"step {step} undone  (pre-check probe failed: {probe_cmd})\n"
+                    f"step {step} undone  (pre-check probe failed: {probe_target_err or probe_cmd})\n"
                     f"{detail}\nUndone before running full check."
                 )
                 for warning in stall_and_notes_warnings(folder, card, steps + [logged]):
                     print(warning)
                 return
-            _append_run_log(run_log, "✓ fast slice probe passed")
-        _set_running(folder, "try", phase="check", step=step, idea=args.idea, started_at=started_at)
-        _append_run_log(run_log, "● dev check running...")
+            _append_run_log(run_log, f"✓ fast slice probe passed ({probe_sec:.1f}s)")
+            if probe_sec >= 20.0:
+                print(
+                    f"Slow probe warning: --probe took {probe_sec:.0f}s (target <15s and must exit non-zero on regression). "
+                    f"Shrink or clear it via `climb.py budget {card['name']} --probe ''` so it doesn't tax every step."
+                )
         val_score = None
+        val_skipped = None
         measure_meta = {}
         objectives = card.get("objectives")
         pareto_eval = None
+        val_seconds = 0.0
+        val_raw = {}
+        run_splits_parallel = bool(card.get("val")) and not card.get("paired") and _splits_parallel(card)
+        split_t0 = time.monotonic()
         try:
-            if card.get("paired"):
+            if run_splits_parallel:
+                _set_running(folder, "try", phase="check+val", step=step, idea=args.idea, started_at=started_at)
+                _append_run_log(run_log, "● dev check + blind val split running in parallel...")
+                es_incumbent = card["best"].get("dev_score", best)
+                es_cfg = (
+                    (es_incumbent, card["direction"], threshold(card["min_gain"], es_incumbent))
+                    if card.get("race_early_stop") and card["runs"] >= 3 and not args.fix and not objectives
+                    else None
+                )
+                pstate_for_val = hc_pareto.load_pareto(folder) if objectives else None
+                with ThreadPoolExecutor(max_workers=2) as split_pool:
+                    dev_fut = split_pool.submit(
+                        measure,
+                        card["check"], card["runs"], card["timeout"], folder / "last.txt",
+                        card["score"], score_mode(card), env=cache_env, log_path=run_log, log_prefix="dev    ",
+                        early_stop=es_cfg, meta_out=measure_meta, objectives=objectives,
+                        score_format=card.get("score_format"), direction=card["direction"],
+                        eval_cache=eval_cache, tree_fp=tree_fp, lock_fp=lock_fp_str,
+                    )
+                    val_fut = split_pool.submit(
+                        measure_val,
+                        card, pstate=pstate_for_val, raw_out=val_raw,
+                        eval_cache=eval_cache, tree_fp=tree_fp, lock_fp=lock_fp_str,
+                    )
+                    dev_score, _, dev_seconds = dev_fut.result()
+                    val_score, val_seconds = val_fut.result()
+            elif card.get("paired"):
+                _set_running(folder, "try", phase="check", step=step, idea=args.idea, started_at=started_at)
+                _append_run_log(run_log, "● dev check running...")
                 dev_score, row["pair"], dev_seconds = paired(folder, card, cache_env=cache_env, meta_out=measure_meta)
             else:
+                _set_running(folder, "try", phase="check", step=step, idea=args.idea, started_at=started_at)
+                _append_run_log(run_log, "● dev check running...")
                 es_incumbent = card["best"].get("dev_score", best)
                 es_cfg = (
                     (es_incumbent, card["direction"], threshold(card["min_gain"], es_incumbent))
@@ -2074,19 +2192,33 @@ def cmd_try(args):
                 row["early_stopped"] = True
                 row["runs_saved"] = measure_meta.get("runs_saved", 0)
             _append_run_log(run_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
-            val_seconds = 0.0
-            val_raw = {}
-            if card.get("val"):
-                _set_running(folder, "try", phase="val", step=step, idea=args.idea, started_at=started_at)
-                _append_run_log(run_log, "● blind val split running (aggregate-only — per-case output suppressed)")
-                pstate_for_val = hc_pareto.load_pareto(folder) if objectives else None
-                val_score, val_seconds = measure_val(
-                    card, pstate=pstate_for_val, raw_out=val_raw,
-                    eval_cache=eval_cache, tree_fp=tree_fp, lock_fp=lock_fp_str,
-                )
+            if run_splits_parallel:
                 _append_run_log(run_log, f"✓ blind val split finished ({val_seconds:.1f}s)")
-            score = select_score(card, dev_score, val_score)
-            seconds = dev_seconds + val_seconds
+            elif card.get("val"):
+                if (
+                    not args.fix
+                    and not objectives
+                    and not card.get("prefer_simpler")
+                    and _dev_cannot_beat_best(card, dev_score, best)
+                ):
+                    val_skipped = "dev_below_best"
+                    row["val_skipped"] = val_skipped
+                    row["dev_score"] = dev_score
+                    _append_run_log(
+                        run_log,
+                        f"↷ skipped blind val split (select_on=min and dev {number(dev_score)} cannot beat best {number(best)})",
+                    )
+                else:
+                    _set_running(folder, "try", phase="val", step=step, idea=args.idea, started_at=started_at)
+                    _append_run_log(run_log, "● blind val split running (aggregate-only — per-case output suppressed)")
+                    pstate_for_val = hc_pareto.load_pareto(folder) if objectives else None
+                    val_score, val_seconds = measure_val(
+                        card, pstate=pstate_for_val, raw_out=val_raw,
+                        eval_cache=eval_cache, tree_fp=tree_fp, lock_fp=lock_fp_str,
+                    )
+                    _append_run_log(run_log, f"✓ blind val split finished ({val_seconds:.1f}s)")
+            score = dev_score if val_skipped else select_score(card, dev_score, val_score)
+            seconds = (time.monotonic() - split_t0) if run_splits_parallel else (dev_seconds + val_seconds)
         except Fail as error:
             undo(card)
             (folder / "pending-tree").unlink(missing_ok=True)
@@ -2236,7 +2368,7 @@ def cmd_try(args):
                 reason = "no gain"
             logged = append(folder, {**row, "result": "undone", "why": reason})
             extra = f"  [{reason}]" if (stat_rejected or slice_rejected or objectives or (strictly_better and not args.fix)) else ""
-            split_info = _split_tag(card, dev_score, val_score)
+            split_info = _split_tag(card, dev_score, val_score, val_skipped=val_skipped)
             print(f"step {step} undone  {number(score)} (best {number(best)}){split_info}  {args.idea}{extra}{arch_note}\nOutput: {folder / 'last.txt'}")
             if delta_block:
                 print(delta_block)
@@ -2255,6 +2387,11 @@ def cmd_try(args):
             p_warn = probe_warning(card, log_before + [logged])
             if p_warn:
                 print(p_warn)
+            r_warn = race_warning(folder, card, log_before + [logged])
+            if r_warn:
+                print(r_warn)
+            for nw in noise_and_divergence_warnings(card, log_before + [logged]):
+                print(nw)
             return
         if not guards_passed_pre:
             _set_running(folder, "try", phase="guards", step=step, idea=args.idea, started_at=started_at)
@@ -2513,6 +2650,11 @@ def cmd_try(args):
         p_warn = probe_warning(card, log_now)
         if p_warn:
             print(p_warn)
+        r_warn = race_warning(folder, card, log_now)
+        if r_warn:
+            print(r_warn)
+        for nw in noise_and_divergence_warnings(card, log_now):
+            print(nw)
 
 
 _EXCUSE_CLAIM_RE = re.compile(
@@ -3053,6 +3195,89 @@ def probe_warning(card, log):
     )
 
 
+def race_warning(folder, card, log):
+    """Nudge the agent to fan out parallel race lanes when checks average >= SLOW_CHECK_RACE_SECONDS."""
+    if _list_lanes(folder):
+        return None
+    holdouts = [row for row in log if row.get("kind") == "holdout"]
+    if bar_fully_reached(card, card["best"]["score"], holdouts, log):
+        return None
+    timed = [
+        row["seconds"]
+        for row in log
+        if isinstance(row.get("seconds"), (int, float))
+        and row["seconds"] > 0
+        and not row.get("from_cache")
+        and row.get("kind") in ("baseline", "step")
+    ]
+    if len(timed) < 2:
+        return None
+    avg = sum(timed) / len(timed)
+    if avg < SLOW_CHECK_RACE_SECONDS:
+        return None
+    return (
+        f"Race tip: checks average ~{avg / 60:.1f} min with no active race lanes — parallelize 2-3 orthogonal hypotheses via "
+        f"`climb.py race start lane-a lane-b lane-c --name {card['name']}` (1 wall-clock check instead of 3)."
+    )
+
+
+def noise_and_divergence_warnings(card, log):
+    """Warn on unmeasured noise at runs=1 + select_on=val, or Dev↓ / Val↑ split divergence."""
+    out = []
+    if not card.get("val") or select_mode(card) != "val":
+        return out
+    steps = [row for row in log if row.get("kind") == "step"]
+    if (
+        int(card.get("runs") or 1) <= 1
+        and card.get("noise_spread") is None
+        and len(steps) >= 3
+        and threshold(card.get("min_gain") or "0", card.get("baseline") or 0.0) <= 1e-12
+    ):
+        out.append(
+            f"Noise tip: runs=1 with select_on=val and min_gain=0 — run `climb.py check-noise {card['name']}` "
+            "to measure split jitter so variance does not poison best (or switch to --select-on min / raise --min-gain)."
+        )
+    direction = card.get("direction") or "max"
+    def _better(a, b):
+        return (a > b + 1e-9) if direction == "max" else (a < b - 1e-9)
+    def _worse(a, b):
+        return (a < b - 1e-9) if direction == "max" else (a > b + 1e-9)
+    best_dev = card.get("best", {}).get("dev_score")
+    best_val = card.get("best", {}).get("val_score")
+    base_dev = card.get("dev_baseline")
+    base_val = card.get("val_baseline")
+    diverged = None
+    if (
+        isinstance(best_dev, (int, float))
+        and isinstance(best_val, (int, float))
+        and isinstance(base_dev, (int, float))
+        and isinstance(base_val, (int, float))
+        and _better(best_val, base_val)
+        and _worse(best_dev, base_dev)
+    ):
+        diverged = (base_val, best_val, base_dev, best_dev)
+    else:
+        kept_both = [
+            r for r in steps
+            if r.get("result") == "kept"
+            and isinstance(r.get("dev_score"), (int, float))
+            and isinstance(r.get("val_score"), (int, float))
+        ]
+        if len(kept_both) >= 2:
+            prev, cur = kept_both[-2], kept_both[-1]
+            dev_drop = (prev["dev_score"] - cur["dev_score"]) if direction == "max" else (cur["dev_score"] - prev["dev_score"])
+            min_drop = max(3.0, 0.05 * max(1.0, abs(prev["dev_score"])))
+            if _better(cur["val_score"], prev["val_score"]) and dev_drop >= min_drop:
+                diverged = (prev["val_score"], cur["val_score"], prev["dev_score"], cur["dev_score"])
+    if diverged:
+        v0, v1, d0, d1 = diverged
+        out.append(
+            f"SPLIT DIVERGENCE WARNING: val improved ({number(v0)} -> {number(v1)}) while dev regressed ({number(d0)} -> {number(d1)}) — "
+            f"possible small-split jitter or winner's curse. Run `climb.py check-noise {card['name']}` or switch to `--select-on min`."
+        )
+    return out
+
+
 def spark(values, direction):
     if len(values) < 2:
         return ""
@@ -3248,7 +3473,8 @@ def detect_thrash(steps, best_step):
             "message": (
                 f"THRASH DETECTED: last {STALL} undone steps repeat the same approach ({label}). "
                 "STOP tweaking this hypothesis — log it under Dead Ends in notes.md, switch to the largest untouched "
-                "failure bucket (or check for pending contract relock), or fan out 2-3 parallel orthogonal subagents."
+                "failure bucket (or check for pending contract relock), or fan out 2-3 parallel lanes via "
+                "`climb.py race start lane-a lane-b lane-c`."
             ),
         }
     return None
@@ -3295,7 +3521,8 @@ def stall_and_notes_warnings(folder, card, steps):
         elif STALL <= since < PLATEAU:
             out.append(
                 f"STALL: {since} steps without gain. Update notes.md Pareto table, pivot to the largest untouched "
-                "failure bucket (or check for pending contract relock), or fan out 2-3 parallel orthogonal subagents."
+                f"failure bucket (or check for pending contract relock), or fan out 2-3 parallel lanes via "
+                f"`climb.py race start lane-a lane-b lane-c --name {card['name']}`."
             )
     stale_steps = notes_staleness(folder, steps)
     if stale_steps >= NOTES_STALE_STEPS:
@@ -3384,6 +3611,11 @@ def cmd_status(args):
     p_warn = probe_warning(card, log)
     if p_warn:
         print(p_warn)
+    r_warn = race_warning(folder, card, log)
+    if r_warn:
+        print(r_warn)
+    for nw in noise_and_divergence_warnings(card, log):
+        print(nw)
     lanes = _list_lanes(folder)
     if lanes:
         parts = []
@@ -3685,6 +3917,8 @@ def cmd_check_noise(args):
         )
     else:
         print(f"ACCEPTABLE NOISE: spread ({number(spread)}) is below min_gain ({number(need)}), though sub-metrics shifted.")
+    card["noise_spread"] = round(spread, 6)
+    save(folder, card)
 
 
 def cmd_audit(args):
@@ -3705,6 +3939,8 @@ def cmd_audit(args):
     low_tr_warn = low_transfer_warning(card, win_holdouts, min_ratio=min_transfer)
     cp_warn = holdout_checkpoint_warning(card, log)
     p_warn = probe_warning(card, log)
+    r_warn = race_warning(folder, card, log)
+    noise_warns = noise_and_divergence_warnings(card, log)
     thrash = detect_thrash(steps, card["best"]["step"])
     cancel_outs = sum(1 for r in steps if str(r.get("delta_summary") or "").startswith("cancel-out:"))
     zero_changes = sum(1 for r in steps if r.get("delta_summary") == "zero-case-change")
@@ -3925,6 +4161,8 @@ def cmd_audit(args):
         },
         "introspection_actions": introspection_actions,
         "probe_warning": p_warn,
+        "race_warning": r_warn,
+        "noise_warnings": noise_warns,
         "case_id_leaks": leaks,
         "cancel_out_steps": cancel_outs,
         "zero_case_change_steps": zero_changes,
@@ -4011,6 +4249,14 @@ def cmd_budget(args):
         probe_val = args.probe.strip() or None
         card["probe"] = probe_val
         changes.append(f"probe={'none' if probe_val is None else probe_val}")
+    if getattr(args, "probe_target", None) is not None:
+        raw_pt = str(args.probe_target).strip()
+        if not raw_pt or raw_pt.lower() == "none":
+            card["probe_target"] = None
+            changes.append("probe_target=none")
+        else:
+            card["probe_target"] = float(raw_pt)
+            changes.append(f"probe_target={number(card['probe_target'])}")
     if getattr(args, "holdout_every", None) is not None:
         if args.holdout_every < 0:
             raise Fail("--holdout-every must be >= 0 (0 disables automatic checkpoints)")
@@ -4058,6 +4304,12 @@ def cmd_budget(args):
         cleaned = [p.strip() for p in args.race_exclude if p.strip()]
         card["race_exclude"] = cleaned or None
         changes.append(f"race_exclude={','.join(cleaned) if cleaned else 'none'}")
+    if getattr(args, "serial_splits", False):
+        card["serial_splits"] = True
+        changes.append("serial_splits=true")
+    elif getattr(args, "parallel_splits", False):
+        card["serial_splits"] = False
+        changes.append("serial_splits=false")
     save(folder, card)
     limits = [f"{number(card['max_hours'])} hours" if card.get("max_hours") else "",
               f"{card['max_steps']} steps" if card["max_steps"] else ""]
@@ -4674,6 +4926,7 @@ def cmd_race_check(args):
             "HILLCLIMB_CACHE_TOKEN": uuid.uuid4().hex,
             "HILLCLIMB_LANE": lane,
             "PYTHONDONTWRITEBYTECODE": "1",
+            **hc_cassette.cassette_env(folder, enabled=os.environ.get("HILLCLIMB_NO_CACHE") != "1"),
         }
         started_at = time.time()
         lane_log = lane_dir / "running.log"
@@ -4719,42 +4972,92 @@ def cmd_race_check(args):
             _write_lane_meta(lane_dir, meta)
             _append_run_log(lane_log, f"● running fast slice probe: {probe_cmd[:120]}")
             probe_res, probe_out, probe_err = _run(probe_cmd, card["timeout"], env=lane_env, cwd=worktree, log_path=lane_log, log_prefix="probe  ")
-            if probe_res is None or probe_res.returncode:
-                _append_run_log(lane_log, "✗ pre-check probe failed")
+            probe_target_err = _probe_target_failed(card, probe_res) if (probe_res is not None and probe_res.returncode == 0) else None
+            if probe_res is None or probe_res.returncode or probe_target_err:
+                _append_run_log(lane_log, f"✗ pre-check probe failed{f': {probe_target_err}' if probe_target_err else ''}")
                 detail = (
                     f"timed out after {card['timeout']}s\n{tail(probe_out + probe_err)}"
                     if probe_res is None
-                    else failure_excerpt(probe_res)
+                    else (probe_target_err if probe_target_err else failure_excerpt(probe_res))
                 )
                 meta.update({
                     "status": "failed",
                     "phase": "done",
                     "guards_ok": guards_passed_pre if run_guards_first else None,
-                    "why": f"probe failed (pre-check): {probe_cmd}",
+                    "why": f"probe failed (pre-check): {probe_target_err or probe_cmd}",
                     "seconds": round(time.time() - started_at, 2),
                     "finished_at": time.time(),
                     "pid": None,
                 })
                 _write_lane_meta(lane_dir, meta)
-                print(f"lane {lane} failed  (pre-check probe failed: {probe_cmd})\n{detail}")
+                print(f"lane {lane} failed  (pre-check probe failed: {probe_target_err or probe_cmd})\n{detail}")
                 return
             _append_run_log(lane_log, "✓ fast slice probe passed")
 
-        meta["phase"] = "check"
-        _write_lane_meta(lane_dir, meta)
-        _append_run_log(lane_log, "● dev check running...")
         last_out = lane_dir / "last.txt"
         val_score = None
+        val_skipped = None
         lane_measure_meta = {}
         objectives = card.get("objectives")
         pareto_eval = None
+        val_seconds = 0.0
+        lane_val_raw = {}
+        lane_eval_cache = hc_turbo.EvalCache(
+            folder,
+            enabled=not (
+                getattr(args, "no_cache", False)
+                or os.environ.get("HILLCLIMB_NO_CACHE") == "1"
+                or card.get("paired")
+                or card["runs"] > 1
+            ),
+        )
+        lane_tree_fp = (
+            hc_turbo.compute_working_tree_fingerprint([worktree], root_labels=[str(repo())])
+            if lane_eval_cache.enabled
+            else None
+        )
+        lane_lock_fp = str(card.get("fingerprint") or "")
+        run_lane_parallel = bool(card.get("val")) and not card.get("paired") and _splits_parallel(card)
+        lane_split_t0 = time.monotonic()
         try:
-            if card.get("paired"):
+            if run_lane_parallel:
+                meta["phase"] = "check+val"
+                _write_lane_meta(lane_dir, meta)
+                _append_run_log(lane_log, "● dev check + blind val split running in parallel...")
+                es_incumbent = card["best"].get("dev_score", best)
+                es_cfg = (
+                    (es_incumbent, card["direction"], threshold(card["min_gain"], es_incumbent))
+                    if card.get("race_early_stop") and card["runs"] >= 3 and not objectives
+                    else None
+                )
+                with ThreadPoolExecutor(max_workers=2) as split_pool:
+                    dev_fut = split_pool.submit(
+                        measure,
+                        card["check"], card["runs"], card["timeout"], last_out,
+                        card["score"], score_mode(card), env=lane_env, cwd=worktree,
+                        log_path=lane_log, log_prefix="dev    ",
+                        early_stop=es_cfg, meta_out=lane_measure_meta, objectives=objectives,
+                        score_format=card.get("score_format"), direction=card["direction"],
+                        eval_cache=lane_eval_cache, tree_fp=lane_tree_fp, lock_fp=lane_lock_fp,
+                    )
+                    val_fut = split_pool.submit(
+                        measure_val, card, cwd=worktree, raw_out=lane_val_raw,
+                        eval_cache=lane_eval_cache, tree_fp=lane_tree_fp, lock_fp=lane_lock_fp,
+                    )
+                    dev_score, _, dev_seconds = dev_fut.result()
+                    val_score, val_seconds = val_fut.result()
+            elif card.get("paired"):
+                meta["phase"] = "check"
+                _write_lane_meta(lane_dir, meta)
+                _append_run_log(lane_log, "● dev check running...")
                 dev_score, _, dev_seconds = paired(
                     lane_dir, card, cache_env=lane_env, roots=[worktree],
                     last_out=last_out, log_path=lane_log, meta_out=lane_measure_meta,
                 )
             else:
+                meta["phase"] = "check"
+                _write_lane_meta(lane_dir, meta)
+                _append_run_log(lane_log, "● dev check running...")
                 es_incumbent = card["best"].get("dev_score", best)
                 es_cfg = (
                     (es_incumbent, card["direction"], threshold(card["min_gain"], es_incumbent))
@@ -4766,6 +5069,8 @@ def cmd_race_check(args):
                     card["score"], score_mode(card), env=lane_env, cwd=worktree,
                     log_path=lane_log, log_prefix="dev    ",
                     early_stop=es_cfg, meta_out=lane_measure_meta, objectives=objectives,
+                    score_format=card.get("score_format"), direction=card["direction"],
+                    eval_cache=lane_eval_cache, tree_fp=lane_tree_fp, lock_fp=lane_lock_fp,
                 )
             if objectives:
                 cand_vals = lane_measure_meta.get("objective_values") or {}
@@ -4796,17 +5101,33 @@ def cmd_race_check(args):
             except Exception:
                 pass
             _append_run_log(lane_log, f"✓ dev check finished: {number(dev_score)} ({dev_seconds:.1f}s)")
-            val_seconds = 0.0
-            lane_val_raw = {}
-            if card.get("val"):
-                meta["dev_score"] = dev_score
-                meta["phase"] = "val"
-                _write_lane_meta(lane_dir, meta)
-                _append_run_log(lane_log, "● blind val split running (aggregate-only — per-case output suppressed)")
-                val_score, val_seconds = measure_val(card, cwd=worktree, raw_out=lane_val_raw)
+            if run_lane_parallel:
                 _append_run_log(lane_log, f"✓ blind val split finished ({val_seconds:.1f}s)")
-            score = select_score(card, dev_score, val_score)
-            seconds = dev_seconds + val_seconds
+            elif card.get("val"):
+                if (
+                    not objectives
+                    and not card.get("prefer_simpler")
+                    and _dev_cannot_beat_best(card, dev_score, best)
+                ):
+                    val_skipped = "dev_below_best"
+                    meta["val_skipped"] = val_skipped
+                    meta["dev_score"] = dev_score
+                    _append_run_log(
+                        lane_log,
+                        f"↷ skipped blind val split (select_on=min and dev {number(dev_score)} cannot beat best {number(best)})",
+                    )
+                else:
+                    meta["dev_score"] = dev_score
+                    meta["phase"] = "val"
+                    _write_lane_meta(lane_dir, meta)
+                    _append_run_log(lane_log, "● blind val split running (aggregate-only — per-case output suppressed)")
+                    val_score, val_seconds = measure_val(
+                        card, cwd=worktree, raw_out=lane_val_raw,
+                        eval_cache=lane_eval_cache, tree_fp=lane_tree_fp, lock_fp=lane_lock_fp,
+                    )
+                    _append_run_log(lane_log, f"✓ blind val split finished ({val_seconds:.1f}s)")
+            score = dev_score if val_skipped else select_score(card, dev_score, val_score)
+            seconds = (time.monotonic() - lane_split_t0) if run_lane_parallel else (dev_seconds + val_seconds)
         except Fail as error:
             lines = [ln.strip() for ln in str(error).splitlines() if ln.strip()]
             why = lines[0][:180] if lines else "check failed"
@@ -4965,6 +5286,7 @@ def cmd_race_status(args):
 
     enriched.sort(key=sort_key)
 
+    comp = hc_diagnose.analyze_race_complementarity(folder, card, lanes)
     if getattr(args, "json", False):
         print(json.dumps({
             "climb": card["name"],
@@ -4974,6 +5296,7 @@ def cmd_race_status(args):
             "target": card.get("target"),
             "holdout_target": card.get("holdout_target"),
             "lanes": enriched,
+            "complementarity": comp,
         }, indent=2))
         return
 
@@ -5002,6 +5325,21 @@ def cmd_race_status(args):
             print(f"      why: {m['why']}")
         elif m.get("delta_summary"):
             print(f"      diff: {m['delta_summary']}")
+        lcomp = comp["lanes"].get(m["lane"])
+        if lcomp and (lcomp["fixed"] or lcomp["regressed"]):
+            parts = []
+            if lcomp["fixed"]:
+                parts.append(f"+{len(lcomp['fixed'])} fixed ({', '.join(lcomp['fixed'][:3])})")
+            if lcomp["regressed"]:
+                parts.append(f"-{len(lcomp['regressed'])} regressed ({', '.join(lcomp['regressed'][:3])})")
+            print("      cases: " + " | ".join(parts))
+    if comp["graft_pairs"]:
+        print("\nComplementary graft opportunities:")
+        for gp in comp["graft_pairs"][:3]:
+            print(
+                f"  {gp['lane_a']} (+{len(gp['unique_a'])} unique) + {gp['lane_b']} (+{len(gp['unique_b'])} unique) "
+                f"-> {gp['combined_fixes']} combined fixes: `{gp['command']}`"
+            )
     winners = [m for m in enriched if m["beats_current_best"] and m["effective_status"] not in ("promoted", "running")]
     if winners:
         top = winners[0]
@@ -5062,6 +5400,10 @@ def cmd_race_promote(args):
 
     prev_commit = card["best"]["commit"]
     idea = args.idea or meta.get("idea") or f"promote lane {lane}"
+    skip_redundant_probe = (
+        bool(getattr(args, "no_probe", False))
+        or (not getattr(args, "probe", None) and meta.get("base_commit") == prev_commit and meta.get("status") in ("checked", "winner"))
+    )
     try_args = argparse.Namespace(
         name=card["name"],
         idea=idea,
@@ -5070,7 +5412,7 @@ def cmd_race_promote(args):
         guards_first=bool(getattr(args, "guards_first", False)),
         no_guards_first=bool(getattr(args, "no_guards_first", False)),
         probe=getattr(args, "probe", None),
-        no_probe=bool(getattr(args, "no_probe", False)),
+        no_probe=skip_redundant_probe,
     )
     print(f"Promoting race lane {lane!r} onto {card['branch']} via canonical `climb.py try`...")
     try:
@@ -5993,6 +6335,72 @@ def cmd_cache(args):
         )
 
 
+def cmd_cassette(args):
+    folder = resolve(args.name)
+    db_path = folder / hc_cassette.CASSETTE_FILE
+    action = getattr(args, "cassette_action", "status") or "status"
+    ns = getattr(args, "namespace", None)
+    if action == "clear":
+        removed = hc_cassette.clear(db_path, namespace=ns)
+        payload = {"climb": folder.name, "cleared": removed, "namespace": ns}
+    else:
+        payload = {"climb": folder.name, **hc_cassette.stats(db_path)}
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+        return
+    if action == "clear":
+        scope = f" namespace={ns!r}" if ns else ""
+        print(f"Cleared {payload['cleared']} cassette entry(ies){scope} for {folder.name}.")
+    else:
+        print(
+            f"Cassette ({folder.name}): {payload['entries']} entries | "
+            f"{payload['hits']} hits / {payload['misses']} misses ({round(payload['hit_rate'] * 100)}% hit rate) | "
+            f"{payload['seconds_saved']}s saved | env={hc_cassette.CASSETTE_ENV_VAR}"
+        )
+        for name_ns, info in (payload.get("namespaces") or {}).items():
+            print(f"  {name_ns:<20} {info['entries']:>5} entries  ({info['hits']} hits)")
+
+
+def cmd_diagnose(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    log = rows(folder)
+    report = hc_diagnose.diagnose_climb(folder, card, log)
+    report["cassette"] = hc_cassette.stats(folder / hc_cassette.CASSETTE_FILE)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return
+    tgt_str = f" (target {number(report['target'])})" if report.get("target") is not None else ""
+    print(
+        f"Diagnose {report['climb']}: best={number(report['best_score'])}{tgt_str}"
+        f" | avg={report['avg_step_seconds']:.1f}s/step"
+        f" | cases: {report['pass_count']} pass, {report['partial_count']} partial, {report['fail_count']} fail (of {report['total_cases']})"
+    )
+    if report["buckets"]:
+        print("\nRemaining Misses (Pareto):")
+        for b in report["buckets"][:8]:
+            samples = ", ".join(b["sample_ids"][:4])
+            print(f"  {b['count']:>3} ({b['share_pct']:>5.1f}%)  {b['bucket']:<34}  e.g. {samples}")
+    else:
+        print("\nNo per-case misses parsed from best.txt (print one `case_id: status` line per case for automatic Pareto bucketing).")
+    if report["stubborn_cases"]:
+        print(f"\nStubborn misses ({len(report['stubborn_cases'])}): {', '.join(report['stubborn_cases'][:8])}")
+    if report["flaky_cases"]:
+        print(f"Flaky cases ({len(report['flaky_cases'])}): {', '.join(report['flaky_cases'][:8])}")
+    cas = report["cassette"]
+    if report["avg_step_seconds"] >= 45.0 and not cas["entries"]:
+        print(
+            f"\nSpeed unlock: checks average {report['avg_step_seconds']:.0f}s with 0 cassette entries — "
+            f"wrap HTTP/search/API calls with `hc.cassette.Cassette()` (auto-wired via `{hc_cassette.CASSETTE_ENV_VAR}`, bypassed on holdout)."
+        )
+    if report["lane_suggestions"]:
+        print("\nRecommended orthogonal race lanes (keep each <150 lines):")
+        for s in report["lane_suggestions"]:
+            print(f"  {s['lane']:<22} {s['brief']}")
+        if report.get("race_cmd"):
+            print(f"Start: {report['race_cmd']}")
+
+
 def cmd_race_run(args):
     folder = resolve(args.name)
     card = load(folder)
@@ -6106,9 +6514,12 @@ def parse(argv):
     init.add_argument("--check", action="append", required=True,
                       help="command that prints the score (repeatable: they run at once and their scores add)")
     init.add_argument("--probe", help="optional fast (<15s) pre-check command on missed cases that runs before slow full checks on every try")
+    init.add_argument("--probe-target", type=float, default=None, help="fail fast if --probe score regresses below this value (above for min direction)")
     init.add_argument("--val", help="optional blind aggregate-only steering validation command (3-split setup: last line must be the score; never written to last.txt)")
     init.add_argument("--select-on", choices=list(SELECT_MODES), default="dev",
                       help="which split selects Keep/Discard on every try/race: dev (default), val (blind validation — discards dev-only hacks), or min (worst of dev and val — crushes dev-val gap)")
+    init.add_argument("--serial-splits", action="store_true",
+                      help="run --check (dev) and --val sequentially instead of in parallel (enables fail-fast --val skip under --select-on min)")
     init.add_argument("--score", action="append",
                       help="regex for the score in the check output, like '(\\d+) failed'; one for all checks or one per check; the matches on the last matching line add up; a missing match fails the run under numeric and reads as 0 under failure-count")
     init.add_argument("--score-mode", choices=list(SCORE_MODES), default=None,
@@ -6198,12 +6609,15 @@ def parse(argv):
     budget.add_argument("--hours", type=float, help="hours from now")
     budget.add_argument("--steps", type=int, help="steps from now")
     budget.add_argument("--probe", help="set or update fast (<15s) pre-check probe command (pass '' to clear)")
+    budget.add_argument("--probe-target", help="set or update required --probe score floor/ceiling (pass '' or 'none' to clear)")
     budget.add_argument("--holdout-every", type=int, help="set automatic blind holdout cadence in kept steps (0 to disable)")
     budget.add_argument("--holdout-target", help="set or update required blind holdout bar (pass '' or 'none' to clear)")
     budget.add_argument("--holdout-budget", type=int, help="increase or set maximum blind holdout vault queries")
     budget.add_argument("--race-clone", action="append", help="default gitignored dir/file to CoW-clone into parallel race lanes (repeatable; pass '' to clear)")
     budget.add_argument("--race-link", action="append", help="default gitignored dir/file to symlink into parallel race lanes (repeatable; pass '' to clear)")
     budget.add_argument("--race-exclude", action="append", help="default glob to prune inside cloned race dirs, e.g. '*holdout*' (repeatable; pass '' to clear)")
+    budget.add_argument("--serial-splits", action="store_true", help="run --check (dev) and --val sequentially (enables fail-fast --val skip under --select-on min)")
+    budget.add_argument("--parallel-splits", action="store_true", help="run --check (dev) and --val concurrently (default)")
     budget.add_argument("name", nargs="?", default=argparse.SUPPRESS)
     budget.add_argument("--off", action="store_true", help="remove both limits")
     budget.add_argument("--name")
@@ -6385,6 +6799,18 @@ def parse(argv):
     cac.add_argument("cache_action", nargs="?", default="status", choices=["status", "clear"])
     cac.add_argument("--name", help="climb name")
     cac.add_argument("--json", action="store_true", help="print structured JSON cache stats")
+
+    cas = sub.add_parser("cassette", help="inspect or clear the read-through I/O cassette (HILLCLIMB_CASSETTE_DB)")
+    cas.add_argument("cassette_action", nargs="?", default="status", choices=["status", "clear"])
+    cas.add_argument("name", nargs="?", default=argparse.SUPPRESS)
+    cas.add_argument("--name", help="climb name")
+    cas.add_argument("--namespace", help="optional namespace to clear")
+    cas.add_argument("--json", action="store_true", help="print structured JSON cassette stats")
+
+    diag = sub.add_parser("diagnose", help="Pareto failure autopsy of remaining misses + 3 orthogonal race lane briefs")
+    diag.add_argument("name", nargs="?", default=argparse.SUPPRESS)
+    diag.add_argument("--name", help="climb name")
+    diag.add_argument("--json", action="store_true", help="print structured JSON diagnosis")
     return parser.parse_args(argv)
 
 
@@ -6414,7 +6840,7 @@ def main(argv=None):
                 home = Path(".hill-climb/home")
                 if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
                     os.chdir(home.read_text().strip())
-            needs_global_lock = args.command not in ("status", "list", "kits", "audit", "telemetry", "attest", "preflight-adversarial", "check-invariance", "stress-test", "discover", "next", "cache") and not (
+            needs_global_lock = args.command not in ("status", "list", "kits", "audit", "telemetry", "attest", "preflight-adversarial", "check-invariance", "stress-test", "discover", "next", "cache", "cassette", "diagnose") and not (
                 args.command == "race" and getattr(args, "race_action", None) in ("check", "run", "status", "graft")
             ) and not (
                 args.command == "ablate" and not getattr(args, "apply", False)
@@ -6436,7 +6862,7 @@ def main(argv=None):
             "archive": cmd_archive, "pareto": cmd_pareto, "telemetry": cmd_telemetry, "attest": cmd_attest,
             "preflight-adversarial": cmd_preflight_adversarial, "check-invariance": cmd_check_invariance,
             "discover": cmd_discover, "forge": cmd_forge, "next": cmd_next, "ablate": cmd_ablate,
-            "stress-test": cmd_stress_test, "cache": cmd_cache,
+            "stress-test": cmd_stress_test, "cache": cmd_cache, "cassette": cmd_cassette, "diagnose": cmd_diagnose,
         }
         try:
             handlers[args.command](args)

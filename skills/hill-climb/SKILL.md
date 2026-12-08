@@ -114,6 +114,13 @@ From Antigravity, use `hillclimb_status`, `hillclimb_card`, `hillclimb_list`, an
 
 **Small goal (< 1 hour)?** Write failing spec/bug tests (or timing/count script + reference copy), run `python3 "$CLIMB" init <name> --goal "..." --check "..." --lock <check-files>` (adding `--guard` for passing suites and `--repo` for extra checkouts), iterate with `try`, review `git diff`, and report. Skip the full card and holdout when the goal is tiny; see `references/checks.md` for the `cart-audit` worked example.
 
+### Fast Unlock Loop (default for every non-trivial climb)
+
+1. **Diagnose first (`climb.py diagnose <name>`):** Reads `best.txt` and prints the Pareto table of remaining misses, stubborn vs. flaky cases, and 3 concrete orthogonal race lane briefs. Never guess with 300+ line speculative diffs.
+2. **Eliminate live-network latency & jitter (`HILLCLIMB_CASSETTE_DB`):** If checks take ≥ 45s or touch HTTP/search/APIs, wrap upstream I/O in `hc.cassette.Cassette()` (`cached` / `acached`). `climb.py` automatically sets `HILLCLIMB_CASSETTE_DB` on Dev, Val, and `race check` lanes and **explicitly strips it on Holdout** (inspect/clear with `climb.py cassette status|clear`).
+3. **Keep `--probe` fast and gating:** A probe must take < 15s and fail non-zero on regression/non-triggering edits (pass `--probe-target <score>` so `climb.py` fails fast when probe score drops). Drop any ≥ 20s always-passing probe via `climb.py budget --probe ''`.
+4. **Parallelize & instant-promote:** `climb.py init`, `try`, and `race check` run `dev` and `val` in parallel by default (`--serial-splits` opts out and enables fail-fast `val` skip under `--select-on min`). Fan out 2–3 surgical (< 150L) lanes via `climb.py race start`, score concurrently (`race check` populates `EvalCache`), inspect `climb.py race status` for per-lane `+fixed`/`-regressed` cases and complementary **graft opportunities**, promote the top winner in ~1s via `climb.py race promote`, and graft complementary wins via `climb.py race graft`.
+
 ### Work habits
 
 - Do not stop for routine updates. Message the user only for the climb card, a blocking question (`hillclimb_comment` with `options`, or ask directly in chat), or the final report.

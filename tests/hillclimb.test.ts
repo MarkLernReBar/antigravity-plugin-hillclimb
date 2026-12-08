@@ -6127,4 +6127,266 @@ print(app.SCORE)
       rmSync(work, { recursive: true, force: true });
     }
   });
+
+  it("parallel dev+val splits, fail-fast val skip on serial min, race tip + STALL command, and noise/divergence warnings", () => {
+    const work = mkdtempSync(join(tmpdir(), "hc-fast-splits-"));
+    try {
+      const repoDir = join(work, "repo");
+      mkdirSync(repoDir, { recursive: true });
+      const git = (args: string[]) =>
+        execFileSync("git", args, { cwd: repoDir, encoding: "utf8" });
+      git(["init", "-q"]);
+      git(["config", "user.email", "t@example.com"]);
+      git(["config", "user.name", "Test"]);
+
+      const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+      const runClimb = (args: string[], env?: Record<string, string>) =>
+        execFileSync("python3", [climbPy, ...args], {
+          cwd: repoDir,
+          encoding: "utf8",
+          env: { ...process.env, ...env },
+        });
+
+      const valRanMarker = join(work, "val-ran.txt");
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 40, val: 20, sleep: 0.45 }));
+      writeFileSync(
+        join(repoDir, "eval_dev.py"),
+        "import json, time\nd = json.load(open('scores.json'))\ntime.sleep(d.get('sleep', 0))\nprint(d['dev'])\n",
+      );
+      writeFileSync(
+        join(repoDir, "eval_val.py"),
+        `import json, time\nd = json.load(open('scores.json'))\nopen(${JSON.stringify(valRanMarker)}, 'a').write('ran\\n')\ntime.sleep(d.get('sleep', 0))\nprint(d['val'])\n`,
+      );
+      git(["add", "."]);
+      git(["commit", "-q", "-m", "init"]);
+
+      // 1. Parallel dev + val execution (default): two 0.45s splits run concurrently in < 0.85s
+      const t0 = Date.now();
+      runClimb([
+        "init", "fast-par",
+        "--goal", "Verify parallel splits and warnings",
+        "--check", "python3 eval_dev.py",
+        "--val", "python3 eval_val.py",
+        "--select-on", "val",
+        "--direction", "max",
+        "--target", "80",
+      ]);
+      const initElapsed = (Date.now() - t0) / 1000;
+      const initRunLog = readFileSync(join(repoDir, ".hill-climb", "fast-par", "running.log"), "utf8");
+      assert.match(initRunLog, /running in parallel|baselines in parallel/i);
+      assert.ok(initElapsed < 2.5, `expected fast parallel init, got ${initElapsed}s`);
+
+      // Step 1: Val improves (20 -> 50) while Dev regresses (40 -> 25) => triggers SPLIT DIVERGENCE WARNING
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 25, val: 50, sleep: 0.45 }));
+      const tTry = Date.now();
+      const step1Out = runClimb(["try", "Val up dev down"]);
+      const tryElapsed = (Date.now() - tTry) / 1000;
+      assert.match(step1Out, /kept/);
+      assert.match(step1Out, /SPLIT DIVERGENCE WARNING/);
+      const tryRunLog = readFileSync(join(repoDir, ".hill-climb", "fast-par", "running.log"), "utf8");
+      assert.match(tryRunLog, /dev check \+ blind val split running in parallel/);
+      const step1Row = JSON.parse(
+        readFileSync(join(repoDir, ".hill-climb", "fast-par", "log.jsonl"), "utf8").trim().split("\n").pop()!,
+      );
+      assert.ok(step1Row.seconds < 0.85, `parallel try should record wall-clock < 0.85s, got ${step1Row.seconds}s (elapsed ${tryElapsed}s)`);
+
+      // Simulate 3 undone steps with distinct ideas to trigger STALL + Noise tip + Race tip
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 25, val: 40, sleep: 0 }));
+      runClimb(["try", "Alpha parser experiment"]);
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 25, val: 41, sleep: 0 }));
+      runClimb(["try", "Beta crawler timeout"]);
+      // Bump logged durations in log.jsonl so average >= 60s to verify Race tip fires on slow checks
+      const logPath = join(repoDir, ".hill-climb", "fast-par", "log.jsonl");
+      const patchedLines = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((ln) => {
+          const obj = JSON.parse(ln);
+          if (obj.kind === "step") obj.seconds = 120;
+          return JSON.stringify(obj);
+        });
+      writeFileSync(logPath, patchedLines.join("\n") + "\n");
+
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 25, val: 42, sleep: 0 }));
+      const step4Out = runClimb(["try", "Gamma cache eviction"]);
+      assert.match(step4Out, /STALL: 3 steps without gain/);
+      assert.match(step4Out, /climb\.py race start lane-a lane-b lane-c --name fast-par/);
+      assert.match(step4Out, /Race tip: checks average/);
+      assert.match(step4Out, /Noise tip: runs=1 with select_on=val and min_gain=0/);
+
+      // Running check-noise clears Noise tip
+      runClimb(["check-noise", "fast-par", "--runs", "2"]);
+      const statusAfterNoise = runClimb(["status", "fast-par"]);
+      assert.doesNotMatch(statusAfterNoise, /Noise tip:/);
+      assert.match(statusAfterNoise, /SPLIT DIVERGENCE WARNING/);
+
+      // 2. Fail-fast --val skip under --serial-splits + --select-on min
+      git(["switch", "-q", "-"]);
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 50, val: 50, sleep: 0 }));
+      git(["add", "scores.json"]);
+      git(["commit", "-q", "-m", "reset for min-split"]);
+      runClimb([
+        "init", "serial-min",
+        "--goal", "Verify fail-fast val skip",
+        "--check", "python3 eval_dev.py",
+        "--val", "python3 eval_val.py",
+        "--select-on", "min",
+        "--serial-splits",
+        "--direction", "max",
+        "--target", "80",
+      ]);
+      rmSync(valRanMarker, { force: true });
+      writeFileSync(join(repoDir, "scores.json"), JSON.stringify({ dev: 30, val: 90, sleep: 0 }));
+      const ffOut = runClimb(["try", "Dev regresses so skip val"]);
+      assert.match(ffOut, /undone/);
+      assert.match(ffOut, /val=skipped/);
+      assert.equal(existsSync(valRanMarker), false, "val command must not execute when fail-fast skipped");
+      const ffRow = JSON.parse(
+        readFileSync(join(repoDir, ".hill-climb", "serial-min", "log.jsonl"), "utf8").trim().split("\n").pop()!,
+      );
+      assert.equal(ffRow.val_skipped, "dev_below_best");
+
+      // 3. race check populates EvalCache so race promote on unchanged HEAD hits cache (zero double-eval!)
+      runClimb(["race", "start", "lane-cache", "--name", "serial-min"]);
+      const raceStatus = JSON.parse(runClimb(["race", "status", "--name", "serial-min", "--json"]));
+      const laneMeta = raceStatus.lanes.find((l: { lane: string }) => l.lane === "lane-cache");
+      writeFileSync(join(laneMeta.worktree, "scores.json"), JSON.stringify({ dev: 65, val: 65, sleep: 0 }));
+      runClimb(["race", "check", "lane-cache", "Cached lane win", "--name", "serial-min"]);
+      rmSync(valRanMarker, { force: true });
+      const promoteOut = runClimb(["race", "promote", "lane-cache", "--name", "serial-min"]);
+      assert.match(promoteOut, /kept/);
+      assert.equal(existsSync(valRanMarker), false, "race promote on unchanged HEAD must hit EvalCache instead of re-running val");
+      const promotedRow = JSON.parse(
+        readFileSync(join(repoDir, ".hill-climb", "serial-min", "log.jsonl"), "utf8").trim().split("\n").pop()!,
+      );
+      assert.equal(promotedRow.from_cache, true);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("100x unlock loop: HILLCLIMB_CASSETTE_DB (stripped on holdout), climb.py diagnose Pareto, --probe-target gate, and race complementarity", () => {
+    const work = mkdtempSync(join(tmpdir(), "hc-unlock-100x-"));
+    try {
+      const repoDir = join(work, "repo");
+      mkdirSync(repoDir, { recursive: true });
+      const git = (args: string[]) =>
+        execFileSync("git", args, { cwd: repoDir, encoding: "utf8" });
+      git(["init", "-q"]);
+      git(["config", "user.email", "t@example.com"]);
+      git(["config", "user.name", "Test"]);
+
+      const climbPy = join(PLUGIN_ROOT, "assets", "engine", "climb.py");
+      const hcParent = join(PLUGIN_ROOT, "assets", "engine");
+      const runClimb = (args: string[]) =>
+        execFileSync("python3", [climbPy, ...args], {
+          cwd: repoDir,
+          encoding: "utf8",
+          env: { ...process.env, PYTHONPATH: hcParent },
+        });
+
+      const holdoutEnvSeen = join(work, "holdout-cassette-env.txt");
+      writeFileSync(
+        join(repoDir, "state.json"),
+        JSON.stringify({ c1: "fail", c2: "fail", c3: "partial", probe_score: 50 }),
+      );
+      writeFileSync(
+        join(repoDir, "eval_dev.py"),
+        [
+          "import json, os",
+          "from hc.cassette import Cassette",
+          "st = json.load(open('state.json'))",
+          "cas = Cassette()",
+          "calls = 0",
+          "def fetch(k):",
+          "    global calls",
+          "    calls += 1",
+          "    return {'ok': True, 'k': k}",
+          "for k in ('c1', 'c2', 'c3'):",
+          "    cas.cached('http', f'https://example.com/{k}', lambda k=k: fetch(k))",
+          "pts = 0.0",
+          "for k, v in (('c1', st['c1']), ('c2', st['c2']), ('c3', st['c3'])):",
+          "    if v == 'pass':",
+          "        print(f'{k}.com: Alice (CEO) <a@{k}.com> [verified]')",
+          "        pts += 1.0",
+          "    elif v == 'partial':",
+          "        print(f'{k}.com: Bob (Owner) <b@{k}.com> [held_catch_all]')",
+          "        pts += 0.6",
+          "    else:",
+          "        print(f'{k}.com: miss (emails=0, pages=0)')",
+          "print(round(100.0 * pts / 3.0, 2))",
+        ].join("\n") + "\n",
+      );
+      writeFileSync(
+        join(repoDir, "eval_holdout.py"),
+        [
+          "import os",
+          `open(${JSON.stringify(holdoutEnvSeen)}, 'w').write(str(os.environ.get('HILLCLIMB_CASSETTE_DB') or 'UNSET'))`,
+          "print(50.0)",
+        ].join("\n") + "\n",
+      );
+      writeFileSync(
+        join(repoDir, "probe.py"),
+        "import json\nprint(json.load(open('state.json'))['probe_score'])\n",
+      );
+      git(["add", "."]);
+      git(["commit", "-q", "-m", "init"]);
+
+      // 1. Init populates cassette on dev and strips HILLCLIMB_CASSETTE_DB on holdout
+      runClimb([
+        "init", "unlock-test",
+        "--goal", "Verify cassette, diagnose, probe-target, and race complementarity",
+        "--check", "python3 eval_dev.py",
+        "--holdout", "python3 eval_holdout.py",
+        "--probe", "python3 probe.py",
+        "--probe-target", "40",
+        "--direction", "max",
+        "--target", "90",
+      ]);
+      assert.equal(readFileSync(holdoutEnvSeen, "utf8").trim(), "UNSET", "holdout must NEVER see HILLCLIMB_CASSETTE_DB");
+
+      const casStats = JSON.parse(runClimb(["cassette", "status", "unlock-test", "--json"]));
+      assert.equal(casStats.exists, true);
+      assert.equal(casStats.entries, 3);
+      assert.equal(casStats.namespaces.http.entries, 3);
+
+      // 2. climb.py diagnose produces Pareto buckets + 2+ orthogonal race lanes
+      const diag = JSON.parse(runClimb(["diagnose", "unlock-test", "--json"]));
+      assert.equal(diag.total_cases, 3);
+      assert.equal(diag.fail_count, 2);
+      assert.equal(diag.partial_count, 1);
+      assert.ok(diag.buckets.length >= 2);
+      assert.ok(diag.lane_suggestions.length >= 2);
+      assert.match(diag.race_cmd, /^climb\.py race start /);
+
+      // 3. --probe-target fails fast when probe score drops below 40
+      writeFileSync(
+        join(repoDir, "state.json"),
+        JSON.stringify({ c1: "pass", c2: "pass", c3: "pass", probe_score: 10 }),
+      );
+      const probeFailOut = runClimb(["try", "Regressed probe should fail fast"]);
+      assert.match(probeFailOut, /undone.*probe score 10 < probe_target 40/);
+
+      // 4. Race complementarity detects unique fixes across lane-a and lane-b
+      runClimb(["race", "start", "lane-a", "lane-b", "--name", "unlock-test"]);
+      const rs0 = JSON.parse(runClimb(["race", "status", "--name", "unlock-test", "--json"]));
+      const wtA = rs0.lanes.find((l: { lane: string }) => l.lane === "lane-a").worktree;
+      const wtB = rs0.lanes.find((l: { lane: string }) => l.lane === "lane-b").worktree;
+      writeFileSync(join(wtA, "state.json"), JSON.stringify({ c1: "pass", c2: "fail", c3: "partial", probe_score: 50 }));
+      writeFileSync(join(wtB, "state.json"), JSON.stringify({ c1: "fail", c2: "pass", c3: "partial", probe_score: 50 }));
+      runClimb(["race", "check", "lane-a", "Fix c1", "--name", "unlock-test"]);
+      runClimb(["race", "check", "lane-b", "Fix c2", "--name", "unlock-test"]);
+      const rs1 = JSON.parse(runClimb(["race", "status", "--name", "unlock-test", "--json"]));
+      assert.deepEqual(rs1.complementarity.lanes["lane-a"].fixed, ["c1.com"]);
+      assert.deepEqual(rs1.complementarity.lanes["lane-b"].fixed, ["c2.com"]);
+      assert.equal(rs1.complementarity.graft_pairs.length, 1);
+      assert.match(rs1.complementarity.graft_pairs[0].command, /climb\.py race graft lane-a lane-b/);
+
+      // Cassette clear works
+      const cleared = JSON.parse(runClimb(["cassette", "clear", "unlock-test", "--json"]));
+      assert.equal(cleared.cleared, 3);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
 });
